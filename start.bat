@@ -9,8 +9,6 @@ if errorlevel 1 (
   exit /b 1
 )
 
-if not exist "apps\control\data" mkdir "apps\control\data"
-
 echo ======================================
 echo  PostBot Local
 echo  Console:   http://127.0.0.1:17890
