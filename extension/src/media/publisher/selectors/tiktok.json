@@ -1,0 +1,24 @@
+{
+  "platform": "tiktok",
+  "version": 1,
+  "updatedAt": "2026-11-29",
+  "selectors": {
+    "fileInput": "input[type=file][accept*='video'], input[type=file]",
+    "caption": "div[data-e2e='caption-input'] [contenteditable='true'], div[contenteditable='true'][data-contents='true'], div[contenteditable='true']",
+    "coverInput": "input[type=file][accept*='image']",
+    "post": "button[data-e2e='post_video_button'], button[data-e2e='post_video']",
+    "draft": "button[data-e2e='save_draft_button']",
+    "toast": "[data-e2e='toast'], .TUXToast, .tux-toast",
+    "captcha": "#captcha-verify-container, [class*='captcha']"
+  },
+  "texts": {
+    "post": ["Post", "发布"],
+    "draft": ["Save draft", "存草稿"],
+    "success": ["Your video is being uploaded", "已发布", "posted"],
+    "next": ["Next", "下一步"]
+  },
+  "urls": {
+    "publish": "https://www.tiktok.com/tiktokstudio/upload?from=webupload",
+    "check": "https://www.tiktok.com/tiktokstudio"
+  }
+}

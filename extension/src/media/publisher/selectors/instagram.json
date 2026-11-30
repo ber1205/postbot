@@ -1,0 +1,23 @@
+{
+  "platform": "instagram",
+  "version": 1,
+  "updatedAt": "2026-11-29",
+  "selectors": {
+    "fileInput": "input[type=file][accept*='video'], input[type=file]",
+    "caption": "textarea[aria-label*='caption' i], div[contenteditable='true'][aria-label*='caption' i], textarea",
+    "next": "",
+    "share": "",
+    "toast": "div[role='dialog'] img[alt*='preview'], div[role='alert']",
+    "login": "input[name='username'], a[href*='/accounts/login']"
+  },
+  "texts": {
+    "next": ["Next", "下一步"],
+    "share": ["Share", "分享"],
+    "create": ["Create", "新建"],
+    "success": ["Your post has been shared", "已分享"]
+  },
+  "urls": {
+    "publish": "https://www.instagram.com/",
+    "check": "https://www.instagram.com/"
+  }
+}

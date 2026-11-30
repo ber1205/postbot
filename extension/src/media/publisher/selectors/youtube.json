@@ -1,0 +1,26 @@
+{
+  "platform": "youtube",
+  "version": 1,
+  "updatedAt": "2026-11-29",
+  "selectors": {
+    "fileInput": "input[type=file]",
+    "title": "ytcp-social-suggestions-textbox#title-textarea #textbox, #title-textarea #textbox, ytcp-textarea#title-textarea textarea",
+    "description": "#description-textarea #textbox, ytcp-social-suggestions-textbox#description-textarea #textbox, ytcp-textarea#description-textarea textarea",
+    "coverInput": "input[type=file][accept*='image']",
+    "save": "ytcp-button#save-button button, #save-button button",
+    "next": "ytcp-button#next-button button, #next-button button",
+    "publish": "ytcp-button#done-button button, #done-button button",
+    "visibilityPublic": "tp-yt-paper-radio-button[name='PUBLIC']",
+    "toast": "tp-yt-paper-toast, ytcp-toast"
+  },
+  "texts": {
+    "save": ["Save", "保存"],
+    "next": ["Next", "下一步"],
+    "publish": ["Publish", "发布"],
+    "draftSaved": ["Saved", "已保存", "Draft saved"]
+  },
+  "urls": {
+    "publish": "https://studio.youtube.com/",
+    "check": "https://studio.youtube.com/"
+  }
+}

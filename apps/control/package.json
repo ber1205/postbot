@@ -1,0 +1,14 @@
+{
+  "name": "postbot-control",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "PostBot Local 本地控制面（Phase 0）",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "dev": "node --watch src/main.ts"
+  }
+}

@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PostBot Local 控制台</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo">PB</span>
+        <div>
+          <h1>PostBot Local</h1>
+          <p class="muted">本地多平台多账号发布控制台 · Phase 0</p>
+        </div>
+      </div>
+      <div class="server-state">
+        <span id="server-dot" class="dot"></span>
+        <span id="server-text">连接中…</span>
+      </div>
+    </header>
+
+    <main>
+      <section class="panel">
+        <div class="panel-head">
+          <h2>执行端 / Profile</h2>
+          <button class="btn ghost" id="refresh-all">刷新</button>
+        </div>
+        <div id="profiles" class="cards"></div>
+      </section>
+
+      <section class="grid-2">
+        <div class="panel">
+          <div class="panel-head"><h2>内容库</h2><span id="content-count" class="muted"></span></div>
+          <form id="upload-form" class="form">
+            <label>视频文件
+              <input type="file" name="video" accept="video/mp4,video/quicktime,video/webm" required />
+            </label>
+            <label>标题
+              <input type="text" name="title" placeholder="默认取文件名" />
+            </label>
+            <label>描述
+              <textarea name="description" rows="2" placeholder="发布描述 / caption"></textarea>
+            </label>
+            <label>封面（可选）
+              <input type="file" name="cover" accept="image/*" />
+            </label>
+            <button class="btn primary" type="submit">上传到本地内容库</button>
+            <p id="upload-hint" class="muted"></p>
+          </form>
+          <div id="contents"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2>创建批次</h2></div>
+          <form id="batch-form" class="form">
+            <label>批次名称
+              <input type="text" name="name" placeholder="例如 2026-11-29 批量" />
+            </label>
+            <fieldset>
+              <legend>内容（可多选）</legend>
+              <div id="content-options" class="chips"></div>
+            </fieldset>
+            <fieldset>
+              <legend>平台</legend>
+              <div class="chips">
+                <label class="chip"><input type="checkbox" name="platform" value="youtube" checked /> YouTube</label>
+                <label class="chip"><input type="checkbox" name="platform" value="facebook" /> Facebook</label>
+                <label class="chip"><input type="checkbox" name="platform" value="instagram" /> Instagram</label>
+                <label class="chip"><input type="checkbox" name="platform" value="tiktok" /> TikTok</label>
+              </div>
+            </fieldset>
+            <fieldset>
+              <legend>Profile</legend>
+              <div class="chips">
+                <label class="chip"><input type="checkbox" name="profile" value="A" checked /> A</label>
+                <label class="chip"><input type="checkbox" name="profile" value="B" checked /> B</label>
+              </div>
+            </fieldset>
+            <label class="inline"><input type="checkbox" name="autoPublish" /> 自动发布（默认存草稿）</label>
+            <button class="btn primary" type="submit">创建并启动批次</button>
+            <p id="batch-hint" class="muted"></p>
+          </form>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>任务</h2>
+          <select id="job-filter">
+            <option value="">全部状态</option>
+            <option value="PENDING">PENDING</option>
+            <option value="ASSIGNED">ASSIGNED</option>
+            <option value="UPLOADING">UPLOADING</option>
+            <option value="SUCCESS">SUCCESS</option>
+            <option value="FAILED">FAILED</option>
+            <option value="NEEDS_MANUAL">NEEDS_MANUAL</option>
+            <option value="NEEDS_LOGIN">NEEDS_LOGIN</option>
+            <option value="UNVERIFIED">UNVERIFIED</option>
+          </select>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>时间</th><th>内容</th><th>平台</th><th>Profile</th><th>账号</th>
+                <th>状态</th><th>尝试</th><th>错误</th><th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="jobs-body"></tbody>
+          </table>
+        </div>
+        <p class="muted">每 3 秒自动刷新。点击「日志」查看执行过程。</p>
+      </section>
+    </main>
+
+    <dialog id="log-dialog">
+      <div class="dialog-head">
+        <h3>任务日志</h3>
+        <button class="btn ghost" id="close-log">关闭</button>
+      </div>
+      <pre id="log-content"></pre>
+    </dialog>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

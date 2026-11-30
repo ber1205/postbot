@@ -1,0 +1,21 @@
+{
+  "platform": "facebook",
+  "version": 1,
+  "updatedAt": "2026-11-29",
+  "selectors": {
+    "fileInput": "input[type=file][accept*='video'], input[type=file][accept*='mp4'], input[type=file]",
+    "textbox": "div[contenteditable='true'][role='textbox'], div[contenteditable='true'][data-lexical-editor='true'], div[contenteditable='true']",
+    "post": "div[aria-label='Post'][role='button'], div[role='button'][aria-label='Post'], div[role='button'][aria-label='发布']",
+    "toast": "div[role='alert'], div[aria-live='polite']",
+    "login": "#login_form, input[name='email']"
+  },
+  "texts": {
+    "photoVideo": ["Photo/video", "Photo/Video", "照片/视频"],
+    "post": ["Post", "发布"],
+    "success": ["Your post is now live", "Post published", "已发布"]
+  },
+  "urls": {
+    "publish": "https://www.facebook.com/",
+    "check": "https://www.facebook.com/"
+  }
+}
