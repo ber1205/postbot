@@ -169,6 +169,43 @@ async function handleProfiles(
 
 // ---------------- Account ----------------
 
+/** 回收长时间无人领取/执行的检测，避免账号永久停在 CHECKING */
+function recoverOrphanChecks(db: DB) {
+  const ts = nowIso();
+  const recover = (rows: any[], message: string) => {
+    for (const row of rows) {
+      db.prepare(
+        `UPDATE account_check SET status = 'FAILED', finished_at = ?, error_code = 'E_CHECK_ORPHAN',
+           error_message = ?, updated_at = ? WHERE id = ? AND status IN ('PENDING','RUNNING')`
+      ).run(ts, message, ts, row.id);
+      db.prepare(
+        `UPDATE platform_account SET status = 'CHECK_FAILED', last_check_at = ?,
+           last_check_status = 'FAILED', last_error = ?, updated_at = ?
+         WHERE id = ? AND last_check_id = ?`
+      ).run(ts, message, ts, row.account_id, row.id);
+    }
+  };
+
+  recover(
+    db
+      .prepare(
+        `SELECT id, account_id FROM account_check
+         WHERE status = 'PENDING' AND requested_at < ?`
+      )
+      .all(new Date(Date.now() - 120_000).toISOString()) as any[],
+    'Agent 未响应，检测已取消'
+  );
+  recover(
+    db
+      .prepare(
+        `SELECT id, account_id FROM account_check
+         WHERE status = 'RUNNING' AND started_at < ?`
+      )
+      .all(new Date(Date.now() - 300_000).toISOString()) as any[],
+    '检测超时，已取消'
+  );
+}
+
 async function handleAccounts(
   req: IncomingMessage,
   res: ServerResponse,
@@ -178,6 +215,7 @@ async function handleAccounts(
   method: string
 ): Promise<boolean> {
   if (parts.length === 2 && method === 'GET') {
+    recoverOrphanChecks(db);
     const profileId = url.searchParams.get('profileId');
     const rows = profileId
       ? db
@@ -234,6 +272,7 @@ async function handleAccounts(
   }
 
   if (parts.length === 4 && parts[3] === 'check' && method === 'POST') {
+    recoverOrphanChecks(db);
     const row = db.prepare('SELECT * FROM platform_account WHERE id = ?').get(id) as any;
     if (!row) {
       sendError(res, 404, 'E_ACCOUNT_NOT_FOUND', '账号不存在', { id });

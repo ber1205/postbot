@@ -3,8 +3,8 @@
  * 使用 Node 内置 node:sqlite，单文件存储，WAL 模式。
  */
 import { DatabaseSync } from 'node:sqlite';
-import { cpSync, existsSync, mkdirSync } from 'node:fs';
-import { sep } from 'node:path';
+import { cpSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 
@@ -16,13 +16,35 @@ export const sha256 = (value: string | Buffer) =>
 /** 程序自带的旧数据目录（升级前位置） */
 const LEGACY_DATA_DIR = fileURLToPath(new URL('../data/', import.meta.url));
 
+function ensureWritable(dir: string): boolean {
+  try {
+    mkdirSync(dir, { recursive: true });
+    const probe = join(dir, '.postbot-write-test');
+    writeFileSync(probe, '');
+    unlinkSync(probe);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function withSep(dir: string): string {
+  return dir.endsWith(sep) ? dir : `${dir}${sep}`;
+}
+
 function resolveDataDir(): string {
   if (process.env.POSTBOT_DATA_DIR) {
-    return `${process.env.POSTBOT_DATA_DIR.replace(/[\\/]+$/, '')}${sep}`;
+    return withSep(process.env.POSTBOT_DATA_DIR.replace(/[\\/]+$/, ''));
   }
+  const candidates: string[] = [];
   if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
-    return `${process.env.LOCALAPPDATA}${sep}PostBot-Local${sep}data${sep}`;
+    candidates.push(`${process.env.LOCALAPPDATA}${sep}PostBot-Local${sep}data`);
   }
+  candidates.push(LEGACY_DATA_DIR);
+  for (const dir of candidates) {
+    if (ensureWritable(dir)) return withSep(dir);
+  }
+  console.warn('[db] 用户目录不可写，回退到程序目录 data');
   return LEGACY_DATA_DIR;
 }
 
@@ -31,11 +53,15 @@ function resolveDataDir(): string {
  * 首次升级时把旧的 apps/control/data 迁移过去，避免登录态丢失。
  */
 export const DATA_DIR = resolveDataDir();
-if (!existsSync(DATA_DIR) && DATA_DIR !== LEGACY_DATA_DIR && existsSync(LEGACY_DATA_DIR)) {
+if (
+  DATA_DIR !== LEGACY_DATA_DIR &&
+  !existsSync(join(DATA_DIR, 'postbot.db')) &&
+  existsSync(join(LEGACY_DATA_DIR, 'postbot.db'))
+) {
   try {
     cpSync(LEGACY_DATA_DIR, DATA_DIR, { recursive: true });
   } catch (error) {
-    console.warn('[db] 迁移旧数据目录失败', error);
+    console.warn('[db] 迁移旧数据目录失败，继续使用新目录', error);
   }
 }
 
