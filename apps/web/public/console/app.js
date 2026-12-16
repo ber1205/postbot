@@ -717,9 +717,11 @@ function renderBindSessionCard(session) {
     .filter((t) => t && (t.id || t.name))
     .map(
       (t) =>
-        `<option value="${esc(t.id || '')}" data-name="${esc(t.name || '')}">${esc(t.name || t.id || '未命名')}${
-          t.id && t.name ? `（${esc(t.id)}）` : ''
-        }</option>`
+        `<option value="${esc(t.id || '')}" data-name="${esc(t.name || '')}" data-type="${esc(
+          String(t.type || '').toLowerCase()
+        )}">${esc(t.name || t.id || '未命名')}${t.id && t.name ? `（${esc(t.id)}）` : ''} · ${esc(
+          targetTypeLabel(t.type)
+        )}</option>`
     )
     .join('');
   return `
@@ -747,8 +749,8 @@ function renderBindSessionCard(session) {
           canConfirm
             ? `<div class="toolbar" style="margin-top: 10px">
                 ${
-                  targets.length > 1
-                    ? `<label class="field inline">确认身份
+                  targets.length > 0
+                    ? `<label class="field inline">确认身份（个人主页 / 公共主页）
                         <select id="bind-target-${esc(session.id)}">${targetOptions}</select>
                       </label>`
                     : ''
@@ -774,9 +776,22 @@ function renderBindSessionCard(session) {
     </div>`;
 }
 
+function targetTypeLabel(type) {
+  const value = String(type || '').toLowerCase();
+  if (value === 'page') return '公共主页';
+  if (value === 'channel') return '频道';
+  if (value === 'profile') return '个人资料';
+  if (value === 'account') return '个人账号';
+  return '账号';
+}
+
 function renderAccountRow(account) {
   const displayName = account.label || account.targetName || account.targetId || '未命名账号';
-  const sub = [account.targetName && account.targetName !== displayName ? account.targetName : '', account.targetId]
+  const sub = [
+    targetTypeLabel(account.targetType),
+    account.targetName && account.targetName !== displayName ? account.targetName : '',
+    account.targetId,
+  ]
     .filter(Boolean)
     .join(' · ');
   return `
@@ -813,6 +828,19 @@ function openAccountEditModal(accountId) {
     <div class="form-grid">
       <label class="field">账号备注
         <input type="text" id="acc-edit-label" value="${esc(acc.label || '')}" maxlength="60" />
+      </label>
+      <label class="field">目标身份类型
+        <select id="acc-edit-target-type">
+          <option value="account" ${acc.targetType === 'account' ? 'selected' : ''}>个人账号</option>
+          <option value="page" ${acc.targetType === 'page' ? 'selected' : ''}>公共主页</option>
+          <option value="channel" ${acc.targetType === 'channel' ? 'selected' : ''}>频道</option>
+        </select>
+      </label>
+      <label class="field">目标身份 ID
+        <input type="text" id="acc-edit-target-id" value="${esc(acc.targetId || '')}" maxlength="120" placeholder="例如公共主页用户名或 profile.php?id=123" />
+      </label>
+      <label class="field">目标身份名称
+        <input type="text" id="acc-edit-target-name" value="${esc(acc.targetName || '')}" maxlength="120" placeholder="例如公共主页名称" />
       </label>
     </div>
     <div class="modal-actions">
@@ -1605,19 +1633,26 @@ async function confirmBind(sessionId) {
   const select = $(`#bind-target-${sessionId}`);
   let targetId = '';
   let targetName = '';
+  let targetType = '';
   if (select) {
     targetId = select.value || '';
     targetName = select.selectedOptions?.[0]?.dataset?.name || '';
+    targetType = select.selectedOptions?.[0]?.dataset?.type || '';
   }
-  if (!targetId) {
-    targetId = session?.detectedId || (Array.isArray(session?.targets) ? session.targets[0]?.id || '' : '');
-    targetName = session?.detectedName || (Array.isArray(session?.targets) ? session.targets[0]?.name || '' : '');
+  const sessionTargets = Array.isArray(session?.targets) ? session.targets : [];
+  const matchedTarget = sessionTargets.find(
+    (t) => String(t?.id || '') === targetId && (targetId || String(t?.name || '') === targetName)
+  );
+  if (!targetId && !targetName) {
+    targetId = session?.detectedId || sessionTargets[0]?.id || '';
+    targetName = session?.detectedName || sessionTargets[0]?.name || '';
   }
+  if (!targetType) targetType = matchedTarget?.type || sessionTargets[0]?.type || '';
   const label = ($(`#bind-confirm-label-${sessionId}`)?.value || '').trim();
   try {
     await api(`/api/bind-sessions/${encodeURIComponent(sessionId)}/confirm`, {
       method: 'POST',
-      body: { targetId, targetName, label },
+      body: { targetId, targetName, targetType, label },
     });
     toast('账号已确认绑定并上线', 'success');
     refreshCurrent(true);
@@ -1689,8 +1724,14 @@ async function reloginAccount(accountId) {
 
 async function saveAccountEdit(accountId) {
   const label = ($('#acc-edit-label')?.value || '').trim();
+  const targetType = $('#acc-edit-target-type')?.value || '';
+  const targetId = ($('#acc-edit-target-id')?.value || '').trim();
+  const targetName = ($('#acc-edit-target-name')?.value || '').trim();
   try {
-    await api(`/api/accounts/${encodeURIComponent(accountId)}`, { method: 'PATCH', body: { label } });
+    await api(`/api/accounts/${encodeURIComponent(accountId)}`, {
+      method: 'PATCH',
+      body: { label, targetType, targetId, targetName },
+    });
     closeModal();
     toast('账号已更新', 'success');
     refreshCurrent(true);

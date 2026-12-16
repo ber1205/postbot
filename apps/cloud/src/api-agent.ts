@@ -564,8 +564,12 @@ async function agentCheckResult(req: Request, env: Env, device: DeviceRow, check
   if (account) {
     if (mapped === 'ONLINE') {
       const firstTarget = targets[0] || {};
-      const targetId = String(firstTarget.id || body.targetId || account.target_id || '').slice(0, 120);
-      const targetName = String(body.displayName || firstTarget.name || account.target_name || '').slice(0, 120);
+      // 保留用户已选择的目标身份（如 Facebook 公共主页），仅在缺失时用检测结果补全
+      const matchedTarget = account.target_id
+        ? targets.find((t: any) => String(t?.id || '') === String(account.target_id))
+        : null;
+      const targetId = String(account.target_id || firstTarget.id || body.targetId || '').slice(0, 120);
+      const targetName = String(matchedTarget?.name || account.target_name || body.displayName || firstTarget.name || '').slice(0, 120);
       await env.DB.prepare(
         `UPDATE accounts SET status = 'ONLINE', target_id = ?, target_name = ?, last_check_at = ?, last_online_at = ?, last_error = NULL, updated_at = ? WHERE id = ?`
       )

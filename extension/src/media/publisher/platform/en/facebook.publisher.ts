@@ -1,6 +1,8 @@
 /**
  * Facebook 发布器（自包含，供 executeScript 注入）
- * 入口为 facebook.com 首页，使用当前页面/主页身份的视频发布弹窗。
+ * 入口为 facebook.com 首页；若绑定目标是公共主页，执行器会直接打开该主页，
+ * 发布器先校验页面身份，再使用主页身份发布。
+ * 成功判定必须出现明确成功文案，否则返回 UNVERIFIED 并保留页面供人工核对。
  */
 export async function facebookPublish(ctx: any): Promise<any> {
   const logs: string[] = [];
@@ -114,12 +116,92 @@ export async function facebookPublish(ctx: any): Promise<any> {
     input.dispatchEvent(new Event('change', { bubbles: true }));
   };
 
+  /** 收集页面提示文本（toast / aria-live 区域） */
+  const toastTexts = (): string[] => {
+    const s = sel.toast || "div[role='alert'], div[aria-live='polite']";
+    try {
+      return Array.from(document.querySelectorAll(s))
+        .filter((el) => visible(el))
+        .map((el) => ((el as HTMLElement).innerText || el.textContent || '').trim())
+        .filter((t) => t && t.length <= 300);
+    } catch {
+      return [];
+    }
+  };
+  const SUCCESS_RE =
+    /(your post is now live|post (is )?(now )?published|published|发布成功|已发布|帖子已发布|โพสต์แล้ว|เผยแพร่แล้ว)/i;
+  const PROGRESS_RE =
+    /(发布中|正在发布|上传中|正在上传|处理中|publishing|uploading|processing|\d+%|being uploaded)/i;
+  const ERROR_RE =
+    /(couldn'?t|could not|unable to|failed|something went wrong|出错|失败|无法|ไม่สำเร็จ)/i;
+
+  /** 是否存在上传/发布进度提示 */
+  const hasProgress = (): boolean => {
+    try {
+      const bars = Array.from(
+        document.querySelectorAll("[role='progressbar'], progress, [aria-valuenow]")
+      );
+      if (bars.some((el) => visible(el))) return true;
+    } catch {
+      /* ignore */
+    }
+    return toastTexts().some((t) => PROGRESS_RE.test(t));
+  };
+  const findPost = (): HTMLElement | null =>
+    query('post') || byText(texts.post || ['Post', '发布']);
+  const isDisabled = (el: HTMLElement | null): boolean => {
+    if (!el) return true;
+    if (el.getAttribute('aria-disabled') === 'true') return true;
+    if ((el as HTMLButtonElement).disabled === true) return true;
+    if (el.hasAttribute('disabled')) return true;
+    return false;
+  };
+  const isCreatePage = () => location.pathname.includes('/post/create');
+
   try {
     log(`Facebook 发布开始 ${ctx.jobId}`);
     await sleep(1500);
 
     if (location.pathname.includes('/login') || query('login')) {
       return out('NEEDS_LOGIN', { errorCode: 'E_ACCOUNT_OFFLINE', errorMessage: 'Facebook 未登录' });
+    }
+
+    // P3：公共主页目标身份校验（执行器应已打开该主页地址）
+    const target = ctx.target || {};
+    const targetType = String(target.type || '').toLowerCase();
+    const targetId = String(target.id || '').trim();
+    const targetName = String(target.name || '').trim();
+    if (targetType === 'page' && targetId) {
+      log(`目标公共主页：${targetName || '(未命名)'} (${targetId})`);
+      let matched = false;
+      let lastHay = '';
+      const start = Date.now();
+      while (Date.now() - start < 20000) {
+        const title = document.title || '';
+        const og = (document.querySelector('meta[property="og:title"]') as HTMLMetaElement | null)?.content || '';
+        const headings = Array.from(document.querySelectorAll('h1, h2, [role="heading"]'))
+          .slice(0, 10)
+          .map((el) => (el.textContent || '').trim())
+          .join(' ');
+        const hay = `${title} ${og} ${headings} ${location.href}`;
+        lastHay = `${title} | ${location.href}`;
+        const urlHit = location.href.includes(targetId);
+        const nameHit = !!targetName && hay.includes(targetName);
+        if (urlHit || nameHit) {
+          matched = true;
+          break;
+        }
+        await sleep(500);
+      }
+      if (!matched) {
+        log(`页面身份不匹配：${lastHay.slice(0, 160)}`);
+        return out('NEEDS_MANUAL', {
+          errorCode: 'E_TARGET_MISMATCH',
+          errorMessage: `未能确认当前页面为公共主页 ${targetName || targetId}（${lastHay.slice(0, 100)}）`,
+          resultUrl: location.href,
+        });
+      }
+      log(`已确认目标主页身份：${location.href}`);
     }
 
     let input = anyFileInput();
@@ -135,7 +217,7 @@ export async function facebookPublish(ctx: any): Promise<any> {
     assign(input as HTMLInputElement, video);
 
     const textbox = await waitFor(() => query('textbox'), 300000, 'textbox');
-    log('视频处理完成，进入编辑区');
+    log('已进入编辑区（上传可能仍在进行）');
     const text = [ctx.title, ctx.description].filter(Boolean).join('\n').slice(0, 5000);
     if (text) await fill(textbox, text);
 
@@ -143,17 +225,79 @@ export async function facebookPublish(ctx: any): Promise<any> {
       log('Facebook 封面由平台自动截取，跳过自定义封面');
     }
 
-    const post = query('post') || byText(texts.post || ['Post', '发布']);
+    // 等待上传/处理真正完成：发布按钮可用且没有进度提示连续出现
+    const uploadDeadline = Date.now() + 10 * 60 * 1000;
+    let quiet = 0;
+    let ready = false;
+    while (Date.now() < uploadDeadline) {
+      const btn = findPost();
+      const progress = hasProgress();
+      if (btn && !isDisabled(btn) && !progress) quiet += 1;
+      else quiet = 0;
+      if (quiet >= 3) {
+        ready = true;
+        break;
+      }
+      await sleep(2000);
+    }
+    if (!ready) {
+      log('警告：未确认视频上传完成，仍尝试点击发布（结果以页面提示为准）');
+    } else {
+      log('视频上传/处理已完成，准备发布');
+    }
+
+    const post = findPost();
     await click(post, 'post');
     log('已点击发布');
-    await sleep(8000);
+    await sleep(800);
 
-    const toast = query('toast');
-    if (toast) {
-      log(`页面提示：${(toast.textContent || '').slice(0, 120)}`);
-      return out('SUCCESS', { resultUrl: location.href });
+    // 发布后等待明确的成功/失败提示（最多 120 秒），不再仅凭 toast 存在判成功
+    const resultDeadline = Date.now() + 120000;
+    const seen = new Set<string>();
+    let leftAt = 0;
+    while (Date.now() < resultDeadline) {
+      const textsNow = toastTexts();
+      for (const t of textsNow) {
+        if (!seen.has(t)) {
+          seen.add(t);
+          log(`页面提示：${t.slice(0, 160)}`);
+        }
+      }
+      const success = textsNow.find((t) => SUCCESS_RE.test(t));
+      if (success) {
+        const url = isCreatePage() ? '' : location.href;
+        log(`检测到发布成功提示：${success.slice(0, 120)}`);
+        return out('SUCCESS', { resultUrl: url || undefined, message: '发布成功' });
+      }
+      const failure = textsNow.find((t) => ERROR_RE.test(t));
+      if (failure) {
+        return out('FAILED', {
+          errorCode: 'E_PLATFORM_ERROR',
+          errorMessage: failure.slice(0, 300),
+          resultUrl: isCreatePage() ? undefined : location.href,
+        });
+      }
+      if (!isCreatePage()) {
+        if (!leftAt) {
+          leftAt = Date.now();
+          log(`已离开发布页：${location.href}`);
+        }
+        // 离开发布页后再多等 6 秒看成功提示，仍无明确提示则保持待核对
+        if (Date.now() - leftAt > 6000) {
+          return out('UNVERIFIED', {
+            resultUrl: location.pathname === '/' ? undefined : location.href,
+            message: '已离开发布页，但未捕获明确成功提示，请人工确认',
+          });
+        }
+      } else {
+        leftAt = 0;
+      }
+      await sleep(700);
     }
-    return out('UNVERIFIED', { resultUrl: location.href, message: '已提交，请在 Facebook 主页确认' });
+    return out('UNVERIFIED', {
+      resultUrl: isCreatePage() ? undefined : location.href,
+      message: '已提交发布，但未检测到明确成功提示，请在 Facebook 确认',
+    });
   } catch (error: any) {
     log(`执行失败：${error?.message || error}`);
     const code = error?.code || 'E_PUBLISHER';

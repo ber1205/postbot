@@ -18,7 +18,7 @@ import facebookSelectors from '~media/publisher/selectors/facebook.json';
 import instagramSelectors from '~media/publisher/selectors/instagram.json';
 import xSelectors from '~media/publisher/selectors/x.json';
 
-import { youtubePublish } from '~media/publisher/platform/en/youtube.publisher';
+import { youtubePublish, youtubeVerify } from '~media/publisher/platform/en/youtube.publisher';
 import { tiktokPublish } from '~media/publisher/platform/en/tiktok.publisher';
 import { facebookPublish } from '~media/publisher/platform/en/facebook.publisher';
 import { instagramPublish } from '~media/publisher/platform/en/instagram.publisher';
@@ -36,10 +36,11 @@ interface Adapter {
   selectors: any;
   publish: (ctx: any) => Promise<any>;
   meta: (ctx: any) => Promise<any>;
+  verify?: (ctx: any) => Promise<any>;
 }
 
 const ADAPTERS: Record<string, Adapter> = {
-  youtube: { selectors: youtubeSelectors, publish: youtubePublish, meta: youtubeMeta },
+  youtube: { selectors: youtubeSelectors, publish: youtubePublish, meta: youtubeMeta, verify: youtubeVerify },
   tiktok: { selectors: tiktokSelectors, publish: tiktokPublish, meta: tiktokMeta },
   facebook: { selectors: facebookSelectors, publish: facebookPublish, meta: facebookMeta },
   instagram: { selectors: instagramSelectors, publish: instagramPublish, meta: instagramMeta },
@@ -164,20 +165,39 @@ async function shrinkJpeg(dataUrl: string, maxBytes = 76 * 1024): Promise<string
   return null;
 }
 
-/** 截图证据：JPEG 缩略图 ≤80KB；失败不阻塞任务 */
-async function captureEvidence(env: EnvConfig, jobId: string, tabId: number) {
-  try {
-    await focusTab(tabId);
-    await sleep(400);
-    const tab = await chrome.tabs.get(tabId);
-    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 82 });
-    const base64 = await shrinkJpeg(dataUrl);
-    if (base64) {
+/** 截图证据：JPEG 缩略图 ≤80KB；失败会重试并把原因写入任务日志 */
+async function captureEvidence(
+  env: EnvConfig,
+  jobId: string,
+  tabId: number
+): Promise<{ ok: boolean; error?: string }> {
+  let lastError = '';
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await focusTab(tabId);
+      await sleep(500 + attempt * 500);
+      const tab = await chrome.tabs.get(tabId);
+      if (!tab.windowId) throw new Error('E_NO_WINDOW');
+      const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 82 });
+      const base64 = await shrinkJpeg(dataUrl);
+      if (!base64) throw new Error('E_SHRINK_FAILED');
       await reportEvidence(env, jobId, 'SCREENSHOT', 'image/jpeg', base64);
+      await reportLog(env, jobId, 'info', 'EVIDENCE', '已保存核对截图').catch(() => undefined);
+      return { ok: true };
+    } catch (error: any) {
+      lastError = String(error?.message || error);
+      await sleep(700);
     }
-  } catch (error) {
-    console.warn('[streamx] screenshot failed', error);
   }
+  console.warn('[streamx] screenshot failed', lastError);
+  await reportLog(
+    env,
+    jobId,
+    'warn',
+    'EVIDENCE',
+    `截图证据保存失败：${lastError.slice(0, 200)}`
+  ).catch(() => undefined);
+  return { ok: false, error: lastError };
 }
 
 function normalizeLogLevel(level?: string): string {
@@ -219,6 +239,22 @@ function buildJobContext(cmd: JobCommand, adapter: Adapter) {
   };
 }
 
+/** Facebook 指定公共主页时直接打开该主页，其余平台使用默认发布入口 */
+function publishUrlFor(job: JobCommand['job'], adapter: Adapter): string {
+  const base = adapter.selectors.urls?.publish || 'https://www.google.com/';
+  if (job.platform === 'facebook') {
+    const account = job.account || ({} as any);
+    const type = String(account.targetType || '').toLowerCase();
+    const id = String(account.targetId || '').trim();
+    if (type === 'page' && id) {
+      if (/^profile\.php\?id=\d+$/i.test(id)) return `https://www.facebook.com/${id}`;
+      if (/^\d+$/.test(id)) return `https://www.facebook.com/profile.php?id=${id}`;
+      return `https://www.facebook.com/${encodeURIComponent(id)}`;
+    }
+  }
+  return base;
+}
+
 /** 执行一条发布任务，完整上报状态；异常也转成 FAILED 上报 */
 export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void> {
   const job = cmd.job;
@@ -246,7 +282,8 @@ export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void>
       leaseId,
     }).catch(() => undefined);
 
-    const publishUrl = adapter.selectors.urls?.publish || 'https://www.google.com/';
+    const ctx = buildJobContext(cmd, adapter);
+    const publishUrl = publishUrlFor(job, adapter);
     tabId = await openTab(publishUrl, true);
     await waitForTab(tabId);
 
@@ -258,46 +295,137 @@ export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void>
       leaseId,
     }).catch(() => undefined);
 
-    const ctx = buildJobContext(cmd, adapter);
-    const output = await withTimeout(
-      inject(tabId, adapter.publish, [ctx]),
-      Math.min(Number(job.timeoutMs) || 30 * 60 * 1000, 30 * 60 * 1000)
-    );
+    let output: any;
+    try {
+      output = await withTimeout(
+        inject(tabId, adapter.publish, [ctx]),
+        Math.min(Number(job.timeoutMs) || 30 * 60 * 1000, 30 * 60 * 1000)
+      );
+    } catch (injectError: any) {
+      const reason = String(injectError?.message || injectError);
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      // YouTube 点击发布后页面跳转可能销毁注入上下文，转为核验流程而不是直接判失败
+      if (
+        job.platform === 'youtube' &&
+        tab &&
+        /(frame|context|navigat|destroyed|closed|cannot access|no tab|receiving end|ipc)/i.test(reason)
+      ) {
+        output = {
+          status: 'UNVERIFIED',
+          logs: [`${new Date().toISOString()} 发布脚本因页面跳转中断：${reason.slice(0, 160)}`],
+          message: '页面在提交过程中跳转，转入结果核验',
+        };
+      } else {
+        throw injectError;
+      }
+    }
 
-    const logs: string[] = Array.isArray(output?.logs) ? output.logs.slice(0, 300) : [];
+    let logs: string[] = Array.isArray(output?.logs) ? output.logs.slice(0, 300) : [];
+    if (output === undefined || output === null) {
+      logs.push(
+        `${new Date().toISOString()} 警告：发布脚本未返回值（页面可能已跳转），转入结果核验`
+      );
+    }
+
+    let status = String(output?.status || 'UNVERIFIED').toUpperCase();
+    let resultUrl: string | undefined = output?.resultUrl;
+    let errorCode: string | undefined = output?.errorCode;
+    let errorMessage: string | undefined = output?.errorMessage || output?.message;
+    let message: string | undefined = output?.message;
+    if (!message) {
+      if (status === 'UNVERIFIED') message = '发布脚本未返回明确结果，等待人工核对';
+      else if (status === 'SUCCESS') message = '发布成功';
+      else message = status;
+    }
+
+    // YouTube：提交后在 Studio 内容管理页按标题核验视频是否真实存在
+    const skipVerify =
+      !adapter.verify ||
+      status === 'SUCCESS' ||
+      status === 'FAILED' ||
+      status === 'NEEDS_LOGIN' ||
+      (status === 'NEEDS_MANUAL' && !!output?.errorCode);
+    if (adapter.verify && !skipVerify) {
+      try {
+        await sleep(6000);
+        const targetId = String(ctx.target?.id || '').trim();
+        const verifyUrl = targetId
+          ? `https://studio.youtube.com/channel/${encodeURIComponent(targetId)}/videos/upload`
+          : 'https://studio.youtube.com/';
+        if (tabId !== null) {
+          await chrome.tabs.update(tabId, { url: verifyUrl });
+          await waitForTab(tabId, 60000, verifyUrl);
+        }
+        await sleep(4000);
+        const verified =
+          tabId !== null
+            ? await withTimeout(inject(tabId, adapter.verify, [ctx]), 90000)
+            : null;
+        if (Array.isArray(verified?.logs)) {
+          logs = logs.concat(verified.logs.slice(0, 100)).slice(0, 300);
+        }
+        if (verified?.status === 'SUCCESS') {
+          status = 'SUCCESS';
+          resultUrl = verified.resultUrl || resultUrl;
+          message = verified.message || '核验成功';
+          errorCode = undefined;
+          errorMessage = undefined;
+        } else if (verified?.status === 'NEEDS_LOGIN') {
+          status = 'NEEDS_LOGIN';
+          errorCode = verified.errorCode || 'E_ACCOUNT_OFFLINE';
+          errorMessage = verified.errorMessage || verified.message || '核验时未登录';
+          message = errorMessage;
+        } else {
+          status = 'UNVERIFIED';
+          resultUrl = verified?.resultUrl || resultUrl;
+          message = verified?.message || '发布后核验未确认成功，请人工查看 YouTube Studio';
+          errorCode = verified?.errorCode;
+          errorMessage = verified?.errorMessage || message;
+        }
+      } catch (verifyError: any) {
+        const reason = String(verifyError?.message || verifyError).slice(0, 160);
+        logs.push(`${new Date().toISOString()} 发布后核验失败：${reason}`);
+        status = 'UNVERIFIED';
+        message = `发布后核验失败：${reason}，请人工确认`;
+        errorMessage = message;
+      }
+    }
+
     for (const line of logs) {
       await reportLog(env, jobId, 'info', 'PUBLISHER', String(line).slice(0, 480)).catch(() => undefined);
     }
 
-    const status = String(output?.status || 'UNVERIFIED').toUpperCase();
+    // 先截图再上报终态，避免 Agent 收到终态后最小化窗口导致截图失败
+    if (status !== 'SUCCESS' && tabId !== null) {
+      await captureEvidence(env, jobId, tabId);
+    }
+
     await reportStatus(env, jobId, {
       status,
       progress: status === 'SUCCESS' ? 100 : 90,
       step: status === 'SUCCESS' ? '发布成功' : '等待处理',
-      resultUrl: output?.resultUrl,
-      errorCode: output?.errorCode,
-      errorMessage: output?.errorMessage || output?.message,
-      message: output?.message,
+      resultUrl,
+      errorCode,
+      errorMessage,
+      message,
       leaseId,
     }).catch(() => undefined);
 
-    if (status !== 'SUCCESS') await captureEvidence(env, jobId, tabId);
-    if (status === 'NEEDS_LOGIN' || status === 'NEEDS_MANUAL') {
+    if (status !== 'SUCCESS') {
       keepTab = true;
-      keepTabs.set(tabKey(env, job.platform), tabId);
-      await focusTab(tabId);
+      keepTabs.set(tabKey(env, job.platform), tabId as number);
     } else {
       keepTabs.delete(tabKey(env, job.platform));
     }
   } catch (error: any) {
     const code = error?.code || (String(error?.message).startsWith('E_') ? error.message : 'E_EXECUTOR');
+    if (tabId !== null) await captureEvidence(env, jobId, tabId);
     await reportStatus(env, jobId, {
       status: 'FAILED',
       errorCode: code,
       errorMessage: String(error?.message || error),
       leaseId,
     }).catch(() => undefined);
-    if (tabId !== null) await captureEvidence(env, jobId, tabId);
   } finally {
     if (tabId !== null && !keepTab) await closeTab(tabId);
   }

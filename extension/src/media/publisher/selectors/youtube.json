@@ -10,7 +10,7 @@
     "save": "ytcp-button#save-button button, #save-button button",
     "next": "ytcp-button#next-button button, #next-button button",
     "publish": "ytcp-button#done-button button, #done-button button",
-    "visibilityPublic": "tp-yt-paper-radio-button[name='PUBLIC']",
+    "visibilityPublic": "tp-yt-paper-radio-button[name='PUBLIC'], ytcp-radio-button[name='PUBLIC'], [role='radio'][name='PUBLIC']",
     "toast": "tp-yt-paper-toast, ytcp-toast"
   },
   "texts": {

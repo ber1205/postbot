@@ -312,8 +312,25 @@ export async function handleConsoleApi(
       const body = await readJson<any>(req);
       const label = body.label !== undefined ? String(body.label || '').trim().slice(0, 60) : existing.label;
       const enabled = body.enabled !== undefined ? (body.enabled ? 1 : 0) : existing.enabled;
-      await env.DB.prepare(`UPDATE accounts SET label = ?, enabled = ?, updated_at = ? WHERE id = ? AND owner_id = ?`)
-        .bind(label, enabled, nowIso(), accountId, ownerId)
+      const targetTypes = ['account', 'page', 'channel', 'profile'];
+      const requestedType = body.targetType !== undefined ? String(body.targetType || '').trim().toLowerCase() : '';
+      const targetType = body.targetType !== undefined
+        ? (targetTypes.includes(requestedType) ? requestedType : existing.target_type || 'account')
+        : existing.target_type;
+      const targetId = body.targetId !== undefined ? (String(body.targetId || '').trim().slice(0, 120) || null) : existing.target_id;
+      const targetName = body.targetName !== undefined ? (String(body.targetName || '').trim().slice(0, 120) || null) : existing.target_name;
+      if (targetId && (targetId !== existing.target_id || targetType !== existing.target_type)) {
+        const dup = await env.DB.prepare(
+          `SELECT id FROM accounts WHERE owner_id = ? AND device_id = ? AND platform = ? AND target_id = ? AND id != ? LIMIT 1`
+        )
+          .bind(ownerId, existing.device_id, existing.platform, targetId, accountId)
+          .first<any>();
+        if (dup) return fail(409, 'E_CONFLICT', '该目标身份已绑定到当前设备的其他账号');
+      }
+      await env.DB.prepare(
+        `UPDATE accounts SET label = ?, enabled = ?, target_type = ?, target_id = ?, target_name = ?, updated_at = ? WHERE id = ? AND owner_id = ?`
+      )
+        .bind(label, enabled, targetType, targetId, targetName, nowIso(), accountId, ownerId)
         .run();
       await notifyOwner(env, ownerId, 'accounts', existing.device_id);
       return json({ ok: true });
@@ -454,21 +471,38 @@ export async function handleConsoleApi(
       const body = await readJson<any>(req).catch(() => ({}));
       const now = nowIso();
       const targets = parseJsonSafe<any[]>(session.targets_json, []);
-      const target = targets[0] || {};
-      const targetId = String(body.targetId || session.detected_id || target.id || '').trim().slice(0, 120);
-      const detectedName = String(body.targetName || session.detected_name || target.name || '').trim().slice(0, 120);
+      const bodyTargetId = String(body.targetId || '').trim();
+      const bodyTargetName = String(body.targetName || '').trim();
+      const bodyTargetType = String(body.targetType || '').trim().toLowerCase();
+      // 按控制台选择的身份在 targets 中定位（优先 id，其次 type+name）
+      const matched =
+        targets.find((t) => bodyTargetId && String(t?.id || '') === bodyTargetId) ||
+        targets.find(
+          (t) =>
+            (bodyTargetType ? String(t?.type || '').toLowerCase() === bodyTargetType : true) &&
+            bodyTargetName &&
+            String(t?.name || '') === bodyTargetName
+        ) ||
+        targets[0] ||
+        {};
+      const targetId = String(bodyTargetId || matched.id || session.detected_id || '').trim().slice(0, 120);
+      const detectedName = String(bodyTargetName || matched.name || session.detected_name || '').trim().slice(0, 120);
       const label = String(body.label || session.label || detectedName || targetId || '未命名账号').trim().slice(0, 60);
-      const targetType = TARGET_TYPE[session.platform] || 'account';
+      const allowedTargetTypes = ['account', 'page', 'channel', 'profile'];
+      const candidateType = String(bodyTargetType || matched.type || '').trim().toLowerCase();
+      const targetType = allowedTargetTypes.includes(candidateType)
+        ? candidateType
+        : TARGET_TYPE[session.platform] || 'account';
 
       let account: any;
       if (session.kind === 'RELOGIN' && session.account_id) {
         account = await env.DB.prepare(`SELECT * FROM accounts WHERE id = ? AND owner_id = ?`).bind(session.account_id, ownerId).first<any>();
         if (!account) return fail(404, 'E_NOT_FOUND', '原账号不存在');
         await env.DB.prepare(
-          `UPDATE accounts SET label = ?, target_id = ?, target_name = ?, status = 'ONLINE', env_id = COALESCE(?, env_id),
+          `UPDATE accounts SET label = ?, target_type = ?, target_id = ?, target_name = ?, status = 'ONLINE', env_id = COALESCE(?, env_id),
            last_check_at = ?, last_online_at = ?, last_error = NULL, updated_at = ? WHERE id = ?`
         )
-          .bind(label, targetId || account.target_id, detectedName || account.target_name, session.env_id, now, now, now, account.id)
+          .bind(label, targetType || account.target_type, targetId || account.target_id, detectedName || account.target_name, session.env_id, now, now, now, account.id)
           .run();
       } else {
         if (targetId) {
@@ -503,7 +537,7 @@ export async function handleConsoleApi(
       await resumeNeedsLoginJobs(env, ownerId, account.id);
 
       await notifyOwner(env, ownerId, 'accounts', session.device_id, { sessionId, accountId: account.id });
-      return json({ ok: true, account: { id: account.id, platform: account.platform, label, targetId, targetName: detectedName, status: 'ONLINE', deviceId: session.device_id } });
+      return json({ ok: true, account: { id: account.id, platform: account.platform, label, targetType, targetId, targetName: detectedName, status: 'ONLINE', deviceId: session.device_id } });
     }
     if (parts.length === 4 && parts[3] === 'cancel' && method === 'POST') {
       const sessionId = parts[2];

@@ -1,6 +1,7 @@
 /**
  * TikTok 登录态检测（自包含）
- * Studio 登录页与工作台应用壳分离判断。
+ * 只认 Studio 专属元素，不再用泛化的 header 判 ONLINE；
+ * 显示名只取账号元素或主页链接中的 handle，不退回页面标题。
  */
 export async function tiktokMeta(ctx: any): Promise<any> {
   const logs: string[] = [];
@@ -14,7 +15,7 @@ export async function tiktokMeta(ctx: any): Promise<any> {
     Array.from(document.querySelectorAll(selector)).some((el) => visible(el));
   const appRoot = () =>
     document.querySelector(
-      '[data-e2e="user-name"], [data-e2e="profile-icon"], [data-e2e="upload-icon"], header'
+      '[data-e2e="user-name"], [data-e2e="profile-icon"], [data-e2e="upload-icon"], [data-e2e="upload-btn"], a[href*="/tiktokstudio/upload"]'
     ) as HTMLElement | null;
   const loginForm = () =>
     location.pathname.includes('/login') ||
@@ -36,19 +37,28 @@ export async function tiktokMeta(ctx: any): Promise<any> {
         status: 'INCONCLUSIVE',
         logs,
         errorCode: 'E_CHECK_INCONCLUSIVE',
-        errorMessage: '页面未出现 TikTok Studio 应用壳，可能仍在加载',
+        errorMessage: `页面未出现 TikTok Studio 元素（当前 ${location.pathname}），可能未登录或仍在加载`,
       };
     }
 
     const nameEl = document.querySelector('[data-e2e="user-name"], [data-e2e="profile-icon"]');
     let displayName = (nameEl?.textContent || '').trim();
     const avatar = document.querySelector(
-      '[data-e2e="profile-icon"] img, header img'
+      '[data-e2e="profile-icon"] img, a[href^="/@"] img'
     ) as HTMLImageElement | null;
     if (!displayName) displayName = avatar?.alt || '';
-    if (!displayName) displayName = (document.title || '').replace(/\s*-\s*TikTok.*$/i, '').trim();
+    let handle = '';
+    try {
+      const href = Array.from(document.querySelectorAll('a[href^="/@"]'))
+        .map((a) => a.getAttribute('href') || '')
+        .find(Boolean);
+      handle = href?.match(/^\/@([^/?#]+)/)?.[1] || '';
+    } catch {
+      /* ignore */
+    }
+    if (!displayName) displayName = handle;
 
-    logs.push(`displayName=${displayName || '(empty)'}`);
+    logs.push(`displayName=${displayName || '(empty)'} handle=${handle || '(empty)'}`);
     return {
       status: 'ONLINE',
       displayName: displayName || 'TikTok 账号',
@@ -56,6 +66,7 @@ export async function tiktokMeta(ctx: any): Promise<any> {
         {
           type: 'account',
           name: displayName || 'TikTok 账号',
+          id: handle || undefined,
           avatar: avatar?.src,
         },
       ],

@@ -1,6 +1,7 @@
 /**
- * Facebook 登录态检测（自包含）
- * 只使用可见登录表单与导航壳判断，避免把隐藏文案当成未登录。
+ * Facebook 登录态检测与可发布身份枚举（自包含）
+ * - 只使用可见登录表单与导航壳判断登录态
+ * - 打开账号切换菜单，枚举个人主页（type=account）与可管理的公共主页（type=page）
  */
 export async function facebookMeta(ctx: any): Promise<any> {
   const logs: string[] = [];
@@ -14,12 +15,48 @@ export async function facebookMeta(ctx: any): Promise<any> {
     Array.from(document.querySelectorAll(selector)).some((el) => visible(el));
   const appRoot = () =>
     document.querySelector(
-      '[aria-label="Your profile"], div[role="navigation"], div[role="feed"], div[role="main"]'
+      '[aria-label="Your profile"], [aria-label="你的个人主页"], div[role="navigation"], div[role="feed"], div[role="main"]'
     ) as HTMLElement | null;
   const loginForm = () =>
     location.pathname.includes('/login') ||
     (visibleInput('input[name="email"]') && visibleInput('input[name="pass"]')) ||
     (visibleInput('input[name="email"]') && visibleInput('input[type="password"]'));
+
+  const RESERVED_PATHS = new Set([
+    'login', 'login.php', 'logout', 'logout.php', 'settings', 'friends', 'messages',
+    'notifications', 'watch', 'marketplace', 'groups', 'gaming', 'video', 'reels',
+    'pages', 'bookmarks', 'memories', 'events', 'stories', 'feed', 'home.php',
+    'photo.php', 'photos', 'about', 'help', 'privacy', 'policies', 'ads', 'business',
+    'share', 'sharer', 'share.php', 'dialog', 'plugins', 'search', 'hashtag', 'profile.php',
+    'people', 'places', 'saved', 'offers', 'fundraisers', 'live', 'p', 'permalink.php',
+    'story.php', 'checkpoint', 'recover', 'r.php', 'reg', 'signup', 'mobile', 'lite',
+  ]);
+
+  /** 从 href 解析可发布身份 id：profile.php?id=123 保留完整形式，其余取第一段路径 */
+  const idFromHref = (href: string): string => {
+    try {
+      const u = new URL(href, location.origin);
+      if (!/(^|\.)facebook\.com$/i.test(u.hostname)) return '';
+      if (u.pathname === '/profile.php') {
+        const id = u.searchParams.get('id') || '';
+        return /^\d+$/.test(id) ? `profile.php?id=${id}` : '';
+      }
+      const seg = u.pathname.replace(/^\/+|\/+$/g, '').split('/');
+      if (seg.length !== 1) return '';
+      const first = seg[0];
+      if (!first || RESERVED_PATHS.has(first.toLowerCase())) return '';
+      if (!/^[A-Za-z0-9._-]{2,80}$/.test(first)) return '';
+      return first;
+    } catch {
+      return '';
+    }
+  };
+
+  const nameOfAnchor = (a: HTMLAnchorElement): string => {
+    const img = a.querySelector('img[alt]') as HTMLImageElement | null;
+    const raw = (img?.alt || a.getAttribute('aria-label') || a.textContent || '').trim();
+    return raw.replace(/\s+/g, ' ').slice(0, 80);
+  };
 
   try {
     logs.push(`url=${location.href}`);
@@ -41,25 +78,82 @@ export async function facebookMeta(ctx: any): Promise<any> {
     }
 
     const profileBtn = document.querySelector(
-      '[aria-label="Your profile"], [aria-label="你的个人主页"]'
+      '[aria-label="Your profile"], [aria-label="你的个人主页"], [aria-label="您的个人主页"]'
     ) as HTMLElement | null;
     const avatar = (
       profileBtn?.querySelector('img') ||
       document.querySelector('div[role="navigation"] img[alt]')
     ) as HTMLImageElement | null;
-    const displayName = (avatar?.alt || '').trim();
+    const displayName = (avatar?.alt || '').trim().slice(0, 80);
 
-    logs.push(`displayName=${displayName || '(empty)'}`);
+    const targets: Array<{ type: string; id?: string; name: string; avatar?: string }> = [];
+    const seen = new Set<string>();
+    const addTarget = (t: { type: string; id?: string; name: string; avatar?: string }) => {
+      const id = (t.id || '').trim();
+      const name = (t.name || '').trim();
+      const key = `${t.type}:${id || name.toLowerCase()}`;
+      if (!id && !name) return;
+      if (seen.has(key)) return;
+      seen.add(key);
+      targets.push({ ...t, id: id || undefined, name: name || id || 'Facebook 身份' });
+    };
+
+    // 个人主页始终作为可选项
+    addTarget({ type: 'account', name: displayName || 'Facebook 个人主页', avatar: avatar?.src });
+
+    /** 打开身份切换菜单并扫描公共主页条目 */
+    try {
+      const clickable = (profileBtn?.closest('[role="button"], a') || profileBtn) as HTMLElement | null;
+      if (clickable && visible(clickable)) {
+        clickable.click();
+        await sleep(1500);
+      }
+      const scopeNodes = Array.from(
+        document.querySelectorAll(
+          '[role="menu"] a[href], [role="dialog"] a[href], [aria-label*="profile"] a[href], [data-pagelet*="Profile"] a[href]'
+        )
+      ) as HTMLAnchorElement[];
+      const anchors = scopeNodes.length
+        ? scopeNodes
+        : (Array.from(document.querySelectorAll('a[href]')) as HTMLAnchorElement[]);
+      for (const a of anchors) {
+        if (!visible(a)) continue;
+        const href = a.getAttribute('href') || '';
+        const id = idFromHref(href);
+        if (!id) continue;
+        const name = nameOfAnchor(a);
+        if (!name) continue;
+        // 当前个人主页链接（名称与头像一致或位于个人主页区域）不重复加为 page
+        if (displayName && name.toLowerCase() === displayName.toLowerCase()) {
+          addTarget({ type: 'account', id, name: displayName, avatar: avatar?.src });
+          continue;
+        }
+        const containerText = (a.parentElement?.parentElement?.textContent || '').toLowerCase();
+        const looksPage =
+          /(page|主页|專頁|专页|粉丝页)/i.test(containerText) ||
+          Boolean(a.querySelector('img[alt]')) ||
+          /^[A-Za-z0-9._-]+$/.test(id);
+        if (!looksPage) continue;
+        const img = a.querySelector('img') as HTMLImageElement | null;
+        addTarget({ type: 'page', id, name, avatar: img?.src || undefined });
+      }
+      // 关闭菜单，避免遮挡后续操作
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      (document.body as HTMLElement | null)?.click();
+      await sleep(300);
+    } catch (error: any) {
+      logs.push(`switcher=${String(error?.message || error)}`);
+    }
+
+    // 去重排序：account 在前，page 在后
+    targets.sort((a, b) => (a.type === 'account' ? -1 : 0) - (b.type === 'account' ? -1 : 0));
+    const limited = targets.slice(0, 20);
+    logs.push(`targets=${limited.map((t) => `${t.type}:${t.name}${t.id ? `(${t.id})` : ''}`).join(',')}`);
+
     return {
       status: 'ONLINE',
-      displayName: displayName || 'Facebook 账号',
-      targets: [
-        {
-          type: 'account',
-          name: displayName || 'Facebook 账号',
-          avatar: avatar?.src,
-        },
-      ],
+      displayName: displayName || limited[0]?.name || 'Facebook 账号',
+      targets: limited,
       logs,
     };
   } catch (error: any) {
