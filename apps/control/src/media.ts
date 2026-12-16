@@ -47,7 +47,9 @@ export function serveMedia(
     return;
   }
 
-  applyCors(res);
+  applyCors(res, req.headers.origin);
+  // 媒体需要被各平台 HTTPS 页面内的 publisher 拉取，允许任意来源读取
+  res.setHeader('Access-Control-Allow-Origin', '*');
   const total = stat.size;
   const mime = MIME[extname(filePath).toLowerCase()] || 'application/octet-stream';
   const etag = `"${row.video_hash}-${type}"`;
@@ -61,9 +63,24 @@ export function serveMedia(
   if (range) {
     const match = /bytes=(\d*)-(\d*)/.exec(range);
     if (match) {
-      const start = match[1] ? Number(match[1]) : 0;
-      const end = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
-      if (start > end || start >= total) {
+      let start: number;
+      let end: number;
+      if (match[1] === '') {
+        // 后缀范围 bytes=-N：取末尾 N 字节
+        const suffix = Number(match[2] || 0);
+        if (!suffix) {
+          res.statusCode = 416;
+          res.setHeader('Content-Range', `bytes */${total}`);
+          res.end();
+          return;
+        }
+        start = Math.max(0, total - suffix);
+        end = total - 1;
+      } else {
+        start = Number(match[1]);
+        end = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
         res.statusCode = 416;
         res.setHeader('Content-Range', `bytes */${total}`);
         res.end();
@@ -73,7 +90,10 @@ export function serveMedia(
       res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
       res.setHeader('Content-Length', String(end - start + 1));
       if (req.method === 'HEAD') return void res.end();
-      createReadStream(filePath, { start, end }).pipe(res);
+      const stream = createReadStream(filePath, { start, end });
+      stream.on('error', () => res.destroy());
+      res.on('close', () => stream.destroy());
+      stream.pipe(res);
       return;
     }
   }
@@ -81,5 +101,8 @@ export function serveMedia(
   res.statusCode = 200;
   res.setHeader('Content-Length', String(total));
   if (req.method === 'HEAD') return void res.end();
-  createReadStream(filePath).pipe(res);
+  const stream = createReadStream(filePath);
+  stream.on('error', () => res.destroy());
+  res.on('close', () => stream.destroy());
+  stream.pipe(res);
 }

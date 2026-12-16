@@ -93,7 +93,12 @@ async function claimLoop(): Promise<void> {
       let data: any = null;
       try {
         data = await claim(config, 25);
-      } catch (error) {
+      } catch (error: any) {
+        if (error?.code === 'E_AGENT_DUPLICATE') {
+          console.error('[agent] 领取任务失败：当前 Profile 已被另一个浏览器实例占用');
+          await sleep(15000);
+          continue;
+        }
         console.warn('[agent] 领取任务失败', error);
         await sleep(5000);
         continue;
@@ -118,11 +123,20 @@ async function claimLoop(): Promise<void> {
     }
   } finally {
     claimBusy = false;
-    setTimeout(async () => {
-      const config = await loadAgentConfig();
-      if (config.enabled) void claimLoop();
-    }, 5000);
+    scheduleRetry(claimLoop);
   }
+}
+
+/** 仅在 Agent 处于启用状态时安排重试，禁用后不再空转定时器 */
+async function scheduleRetry(fn: () => Promise<void>) {
+  const config = await loadAgentConfig();
+  if (!config.enabled) return;
+  setTimeout(() => {
+    void (async () => {
+      const latest = await loadAgentConfig();
+      if (latest.enabled) await fn();
+    })();
+  }, 5000);
 }
 
 /** 检测任务独立领取，不再依赖心跳批量下发 */
@@ -174,9 +188,6 @@ async function checkLoop(): Promise<void> {
     }
   } finally {
     checkLoopBusy = false;
-    setTimeout(async () => {
-      const config = await loadAgentConfig();
-      if (config.enabled) void checkLoop();
-    }, 5000);
+    scheduleRetry(checkLoop);
   }
 }

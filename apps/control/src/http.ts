@@ -4,16 +4,35 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 export const CORS_HEADERS: Record<string, string> = {
-  'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS, HEAD',
   'Access-Control-Allow-Headers':
-    'Content-Type, Authorization, X-Agent-Token, X-Profile-Id, Idempotency-Key, Range',
+    'Content-Type, Authorization, X-Agent-Token, X-Agent-Instance, X-Profile-Id, Idempotency-Key, Range',
   'Access-Control-Expose-Headers':
     'Content-Length, Content-Range, Accept-Ranges, ETag, X-Trace-Id',
+  'Access-Control-Max-Age': '600',
+  // Chrome 私有网络访问（公网页面/扩展访问 127.0.0.1）预检需要
+  'Access-Control-Allow-Private-Network': 'true',
 };
 
-export function applyCors(res: ServerResponse) {
+/** 仅允许本机页面与浏览器扩展携带跨域凭据访问控制面 API */
+export function isAllowedOrigin(origin: string): boolean {
+  return (
+    /^chrome-extension:\/\//i.test(origin) ||
+    /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin)
+  );
+}
+
+export function applyCors(res: ServerResponse, origin?: string) {
+  const requestOrigin = origin ?? (res as any).__corsOrigin;
   for (const [k, v] of Object.entries(CORS_HEADERS)) res.setHeader(k, v);
+  if (!requestOrigin) {
+    // 非浏览器请求（curl / 本地脚本）无需 CORS 头
+    return;
+  }
+  if (isAllowedOrigin(requestOrigin)) {
+    res.setHeader('Access-Control-Allow-Origin', requestOrigin);
+    res.setHeader('Vary', 'Origin');
+  }
 }
 
 export function sendJson(res: ServerResponse, status: number, body: any, traceId?: string) {

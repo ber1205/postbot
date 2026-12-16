@@ -93,7 +93,8 @@ CREATE TABLE IF NOT EXISTS profile (
   browser_path TEXT,
   status TEXT NOT NULL DEFAULT 'OFFLINE',
   concurrency INTEGER NOT NULL DEFAULT 1,
-  daily_limit INTEGER NOT NULL DEFAULT 10,
+  daily_limit INTEGER NOT NULL DEFAULT 0,
+  debug_port INTEGER,
   proxy_url TEXT,
   last_check_at TEXT,
   created_at TEXT NOT NULL,
@@ -291,6 +292,12 @@ function migrate(db: DB) {
   ensureColumn('platform_account', 'last_check_id', 'TEXT');
   ensureColumn('platform_account', 'last_check_status', 'TEXT');
   ensureColumn('agent_session', 'instance_id', 'TEXT');
+  ensureColumn('profile', 'debug_port', 'INTEGER');
+  // 旧版本 daily_limit=10 从未真正生效，升级后默认视为不限制（0），避免突然被拦截
+  if (getSetting(db, 'migration:daily_limit_unlimited') === null) {
+    db.prepare('UPDATE profile SET daily_limit = 0 WHERE daily_limit = 10').run();
+    setSetting(db, 'migration:daily_limit_unlimited', true);
+  }
   db.exec(
     `INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, '${nowIso()}');`
   );
@@ -307,7 +314,7 @@ function seed(db: DB) {
   const insertProfile = db.prepare(
     `INSERT OR IGNORE INTO profile
      (id, name, user_data_dir, status, concurrency, daily_limit, created_at, updated_at)
-     VALUES (?, ?, ?, 'OFFLINE', 1, 10, ?, ?)`
+     VALUES (?, ?, ?, 'OFFLINE', 1, 0, ?, ?)`
   );
   const insertAccount = db.prepare(
     `INSERT OR IGNORE INTO platform_account
@@ -396,9 +403,61 @@ export function refreshBatch(db: DB, batchId: string) {
   db.prepare(
     `UPDATE batch SET total_jobs = ?, success_jobs = ?, failed_jobs = ?, status = ?,
        started_at = COALESCE(started_at, CASE WHEN ? = 'RUNNING' THEN ? ELSE NULL END),
-       finished_at = CASE WHEN ? IN ('COMPLETED','PARTIAL_FAILED','FAILED','CANCELLED') THEN ? ELSE finished_at END
+       finished_at = CASE
+         WHEN ? IN ('COMPLETED','PARTIAL_FAILED','FAILED','CANCELLED') THEN ?
+         WHEN ? IN ('RUNNING','QUEUED') THEN NULL
+         ELSE finished_at END
      WHERE id = ?`
-  ).run(total, success, failed, status, status, nowIso(), status, nowIso(), batchId);
+  ).run(total, success, failed, status, status, nowIso(), status, nowIso(), status, batchId);
+}
+
+/** 本地自然日 00:00 的 ISO 时间，用于每日上限统计 */
+export function todayStartIso(): string {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  return d.toISOString();
+}
+
+/**
+ * 回收卡死的任务：扩展或浏览器被关闭后，任务可能永远停留在执行中。
+ * - ASSIGNED（已领取但未开始）超过 5 分钟 → 视为丢失
+ * - 执行中状态超过 40 分钟（单任务上限 30 分钟）→ 视为超时
+ * 不自动重试，避免在平台侧已经发布成功时重复发布；转为 NEEDS_MANUAL 供人工确认。
+ */
+export function recoverStaleJobs(db: DB): number {
+  const now = Date.now();
+  const assignedCut = new Date(now - 5 * 60 * 1000).toISOString();
+  const activeCut = new Date(now - 40 * 60 * 1000).toISOString();
+  const stale = db
+    .prepare(
+      `SELECT id, batch_id, status FROM job
+       WHERE (status = 'ASSIGNED' AND updated_at < ?)
+          OR (status IN ('OPENING','UPLOADING','FILLING','SUBMITTING','VERIFYING') AND updated_at < ?)`
+    )
+    .all(assignedCut, activeCut) as any[];
+  if (!stale.length) return 0;
+
+  const ts = nowIso();
+  const batches = new Set<string>();
+  for (const job of stale) {
+    const message =
+      job.status === 'ASSIGNED'
+        ? '扩展未确认领取（可能浏览器或扩展已关闭），已转为人工处理'
+        : '任务执行超时或扩展中断，请先确认平台侧是否已发布，再决定是否重试';
+    const changed = db
+      .prepare(
+        `UPDATE job SET status = 'NEEDS_MANUAL', error_code = 'E_JOB_TIMEOUT', error_message = ?,
+           finished_at = ?, updated_at = ?
+         WHERE id = ? AND status = ?`
+      )
+      .run(message, ts, ts, job.id, job.status);
+    if (Number(changed.changes) > 0) {
+      addLog(db, job.id, 'ERROR', 'TIMEOUT', message);
+      batches.add(job.batch_id);
+    }
+  }
+  for (const batchId of batches) refreshBatch(db, batchId);
+  return stale.length;
 }
 
 export function addLog(

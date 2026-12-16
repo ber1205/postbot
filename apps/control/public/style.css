@@ -104,8 +104,11 @@ main { padding: 24px 28px 60px; display: flex; flex-direction: column; gap: 20px
 .badge.FAILED, .badge.NEEDS_LOGIN, .badge.OFFLINE { color: var(--danger); border-color: #6f2f2f; }
 .badge.NEEDS_MANUAL, .badge.UNVERIFIED, .badge.PAUSED, .badge.PARTIAL_FAILED { color: var(--warn); border-color: #6f552f; }
 .badge.RUNNING, .badge.UPLOADING, .badge.ASSIGNED, .badge.PENDING, .badge.CHECKING { color: #8fa8ff; border-color: #38476f; }
-.badge.UNKNOWN { color: var(--muted); }
+.badge.UNKNOWN, .badge.DRAFT, .badge.CANCELLED, .badge.DISABLED { color: var(--muted); }
 .badge.CHECK_FAILED { color: var(--warn); border-color: #6f552f; }
+.badge.OPENING, .badge.FILLING, .badge.SUBMITTING, .badge.VERIFYING, .badge.STARTING, .badge.QUEUED {
+  color: #8fa8ff; border-color: #38476f;
+}
 .small { font-size: 11px; }
 .account-left { min-width: 0; }
 .account-left .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 360px; }
@@ -178,3 +181,100 @@ dialog pre {
 .log-line .lvl.WARN { color: var(--warn); }
 .log-line .lvl.INFO { color: var(--primary-2); }
 .log-line .step { color: #8fa8ff; margin-right: 8px; }
+
+/* ---- 优化后的交互与布局 ---- */
+[hidden] { display: none !important; }
+
+.actions { display: flex; align-items: center; gap: 8px; }
+.row-actions { display: flex; align-items: center; gap: 6px; }
+
+.profile-card.disabled { opacity: 0.65; }
+.profile-top { gap: 10px; flex-wrap: wrap; }
+.profile-name { flex-wrap: wrap; }
+
+.meta-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin: 8px 0;
+  padding: 8px 10px;
+  background: #0c0e13;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.meta-grid b { color: var(--text); font-weight: 600; }
+.accounts { margin-top: 8px; }
+.row-actions .btn:disabled { pointer-events: none; }
+
+.progress-wrap { margin: 2px 0; }
+.progress {
+  height: 8px;
+  background: #0c0e13;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.progress-bar {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, var(--primary), var(--primary-2));
+  transition: width 0.15s ease;
+}
+
+.result-cell { max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
+.result-link { color: #8fa8ff; text-decoration: none; margin-right: 6px; }
+.result-link:hover { text-decoration: underline; }
+.err-text { color: var(--danger); }
+.result-cell .err-text { display: inline-block; max-width: 200px; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+
+.dialog-body {
+  padding: 16px 18px;
+  max-height: 70vh;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.form.dialog-body { display: flex; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.form input[type="number"] {
+  background: #0c0e13; border: 1px solid var(--border); border-radius: 8px;
+  color: var(--text); padding: 8px 10px; font-size: 13px; font-family: inherit;
+}
+
+.detail-block {
+  background: #0c0e13;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+.detail-title { margin: 4px 0 0; font-size: 12.5px; color: var(--muted); font-weight: 500; }
+.log-lines { display: flex; flex-direction: column; gap: 2px; }
+.log-line { display: block; font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; }
+
+.evidence-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 10px;
+}
+.ev-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: #0c0e13;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+  text-decoration: none;
+  color: var(--text);
+  font-size: 11.5px;
+}
+.ev-item:hover { border-color: var(--primary); }
+.ev-item img { width: 100%; height: 92px; object-fit: cover; border-radius: 6px; background: #000; }
+.ev-item span { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ev-item.file { padding: 12px; color: #8fa8ff; }

@@ -1,7 +1,8 @@
 /**
  * 任务执行器：开标签页 -> 注入对应平台 publisher -> 回收结果 -> 上报状态/日志/证据。
  */
-import type { AccountCheck, AgentConfig, ClaimedJob } from './client';
+import type { AccountCheck, ClaimedJob } from './client';
+import type { AgentConfig } from './config';
 import {
   reportCheckEvidence,
   reportCheckResult,
@@ -40,18 +41,30 @@ const ADAPTERS: Record<string, Adapter> = {
   instagram: { selectors: instagramSelectors, publish: instagramPublish, meta: instagramMeta },
 };
 
-async function openTab(url: string): Promise<number> {
-  const tab = await chrome.tabs.create({ url, active: false });
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return '';
+  }
+}
+
+async function openTab(url: string, active = false): Promise<number> {
+  const tab = await chrome.tabs.create({ url, active });
   if (!tab.id) throw Object.assign(new Error('E_TAB_CREATE'), { code: 'E_EXECUTOR' });
   return tab.id;
 }
 
-async function waitForTab(tabId: number, timeoutMs = 60000): Promise<void> {
+async function waitForTab(tabId: number, timeoutMs = 60000, expectUrl?: string): Promise<void> {
   const start = Date.now();
+  const expectHost = expectUrl ? hostOf(expectUrl) : '';
   while (Date.now() - start < timeoutMs) {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     if (!tab) throw Object.assign(new Error('E_TAB_CLOSED'), { code: 'E_EXECUTOR' });
-    if (tab.status === 'complete') return;
+    if (tab.status === 'complete') {
+      // 复用标签页时，必须确认已经导航到目标站点，避免把旧页面的 complete 当成加载完成
+      if (!expectHost || !tab.url || hostOf(tab.url) === expectHost) return;
+    }
     await sleep(500);
   }
   throw Object.assign(new Error('E_PAGE_LOAD_TIMEOUT'), { code: 'E_TIMEOUT' });
@@ -162,7 +175,15 @@ export async function executeJob(config: AgentConfig, job: ClaimedJob): Promise<
     });
 
     if (status !== 'SUCCESS') await captureEvidence(config, job.id, tabId);
-    if (status !== 'NEEDS_MANUAL') await closeTab(tabId);
+    if (status === 'NEEDS_LOGIN') {
+      // 保留登录页并置前，用户登录后下次任务/检测可复用同一标签页
+      loginTabs.set(job.platform, tabId);
+      await chrome.tabs.update(tabId, { active: true }).catch(() => undefined);
+    } else if (status === 'NEEDS_MANUAL') {
+      await chrome.tabs.update(tabId, { active: true }).catch(() => undefined);
+    } else {
+      await closeTab(tabId);
+    }
     tabId = null;
   } catch (error: any) {
     const code = error?.code || (String(error?.message).startsWith('E_') ? error.message : 'E_EXECUTOR');
@@ -186,13 +207,15 @@ async function openCheckTab(platform: string, url: string): Promise<number> {
   if (existing) {
     try {
       await chrome.tabs.get(existing);
-      await chrome.tabs.update(existing, { url });
+      // 更新后等待导航真正开始，避免 waitForTab 读到旧页面的 complete 状态
+      await chrome.tabs.update(existing, { url, active: true });
+      await sleep(400);
       return existing;
     } catch {
       loginTabs.delete(platform);
     }
   }
-  return openTab(url);
+  return openTab(url, true);
 }
 
 async function captureCheckEvidence(config: AgentConfig, checkId: string, tabId: number) {
@@ -254,11 +277,10 @@ export async function checkAccount(config: AgentConfig, check: AccountCheck): Pr
   let tabId: number | null = null;
   let keepTab = false;
   try {
-    tabId = await openCheckTab(
-      check.platform,
-      adapter.selectors.urls?.check || adapter.selectors.urls?.publish
-    );
-    await waitForTab(tabId);
+    const checkUrl = adapter.selectors.urls?.check || adapter.selectors.urls?.publish;
+    tabId = await openCheckTab(check.platform, checkUrl);
+    await waitForTab(tabId, 60000, checkUrl);
+    await chrome.tabs.update(tabId, { active: true }).catch(() => undefined);
     const output = await withTimeout(
       inject(tabId, adapter.meta, [{ platform: check.platform }]),
       90000

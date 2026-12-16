@@ -43,9 +43,9 @@
 
         <div v-if="accounts.length" class="accounts">
           <div v-for="account in accounts" :key="account.id" class="account">
-            <span>{{ account.platform }}</span>
-            <Tag :color="account.status === 'ONLINE' ? 'green' : 'default'">
-              {{ account.status }}
+            <span>{{ platformLabel(account.platform) }}</span>
+            <Tag :color="statusColor(account.status)">
+              {{ statusLabel(account.status) }}
             </Tag>
             <span class="muted">{{ account.display_name || '' }}</span>
           </div>
@@ -56,7 +56,7 @@
 </template>
 
 <script lang="ts" setup>
-  import { reactive, ref, onMounted } from 'vue';
+  import { reactive, ref, onMounted, onUnmounted } from 'vue';
   import { Card, Input, Switch, Button, Tag } from 'ant-design-vue';
   import { loadAgentConfig, saveAgentConfig } from '~agent/config';
 
@@ -77,6 +77,28 @@
     await refreshStatus();
   };
 
+  const platformLabel = (platform: string) =>
+    ({ youtube: 'YouTube', facebook: 'Facebook', instagram: 'Instagram', tiktok: 'TikTok' } as Record<string, string>)[platform] || platform;
+  const statusLabel = (status: string) =>
+    ({
+      ONLINE: '已登录',
+      NEEDS_LOGIN: '需要登录',
+      CHECKING: '检测中',
+      CHECK_FAILED: '检测失败',
+      UNKNOWN: '未检测',
+      OFFLINE: '离线',
+    } as Record<string, string>)[status] || status;
+  const statusColor = (status: string) => {
+    if (status === 'ONLINE') return 'green';
+    if (status === 'NEEDS_LOGIN' || status === 'CHECK_FAILED') return 'orange';
+    if (status === 'CHECKING') return 'blue';
+    return 'default';
+  };
+  const profileStatusLabel = (status: string) =>
+    ({ RUNNING: '浏览器已启动', OFFLINE: '浏览器未启动', STARTING: '浏览器启动中', DISABLED: '已禁用' } as Record<string, string>)[status] || status;
+
+  let timer: any = null;
+
   const refreshStatus = async () => {
     try {
       const base = form.baseUrl.replace(/\/+$/, '');
@@ -88,7 +110,7 @@
       const profile = await profileRes.json();
       const accountData = accountRes.ok ? await accountRes.json() : { items: [] };
       accounts.value = accountData.items || [];
-      statusText.value = `控制面已连接 · 状态 ${profile.status}`;
+      statusText.value = `控制面已连接 · ${profileStatusLabel(profile.status)}`;
     } catch (error: any) {
       accounts.value = [];
       statusText.value = `未连接控制面：${error?.message || error}`;
@@ -105,7 +127,13 @@
     }
   };
 
-  onMounted(load);
+  onMounted(async () => {
+    await load();
+    timer = setInterval(() => { if (form.enabled) void refreshStatus(); }, 5000);
+  });
+  onUnmounted(() => {
+    if (timer) clearInterval(timer);
+  });
 </script>
 
 <style scoped>

@@ -13,6 +13,7 @@ import {
   nowIso,
   refreshBatch,
   sha256,
+  todayStartIso,
   uuid,
 } from './db.ts';
 import {
@@ -46,17 +47,22 @@ function authorize(req: IncomingMessage, db: DB): string | null {
 function resumeJobsForAccount(db: DB, accountId: string) {
   const staleBatches = db
     .prepare(
-      `SELECT DISTINCT batch_id FROM job WHERE platform_account_id = ? AND status = 'NEEDS_LOGIN'`
+      `SELECT DISTINCT j.batch_id FROM job j
+       JOIN batch b ON b.id = j.batch_id
+       WHERE j.platform_account_id = ? AND j.status = 'NEEDS_LOGIN' AND b.status != 'CANCELLED'`
     )
     .all(accountId) as any[];
   db.prepare(
     `UPDATE job SET status = 'PENDING', error_code = NULL, error_message = NULL,
        finished_at = NULL, updated_at = ?
-     WHERE platform_account_id = ? AND status = 'NEEDS_LOGIN'`
+     WHERE platform_account_id = ? AND status = 'NEEDS_LOGIN'
+       AND batch_id IN (SELECT id FROM batch WHERE status != 'CANCELLED')`
   ).run(nowIso(), accountId);
   for (const row of staleBatches) {
+    // 批次此时可能已是 PARTIAL_FAILED / FAILED / COMPLETED，需要重新打开才能被领取
     db.prepare(
-      `UPDATE batch SET status = 'RUNNING' WHERE id = ? AND status IN ('QUEUED','PAUSED','RUNNING')`
+      `UPDATE batch SET status = 'RUNNING', finished_at = NULL
+       WHERE id = ? AND status != 'CANCELLED'`
     ).run(row.batch_id);
     refreshBatch(db, row.batch_id);
   }
@@ -194,11 +200,8 @@ export async function handleAgent(
       nowIso(),
       nowIso()
     );
-    db.prepare(`UPDATE profile SET status = 'ONLINE', updated_at = ? WHERE id = ?`).run(
-      nowIso(),
-      profileId
-    );
-
+    // 注意：profile.status 表示浏览器进程状态（OFFLINE/RUNNING/DISABLED），
+    // Agent 是否在线由 agent_session.last_seen_at 计算，不能在这里覆盖浏览器状态。
     sendJson(res, 200, {
       ok: true,
       profileId,
@@ -227,10 +230,6 @@ export async function handleAgent(
       return true;
     }
     db.prepare('UPDATE agent_session SET last_seen_at = ? WHERE profile_id = ?').run(
-      nowIso(),
-      profileId
-    );
-    db.prepare(`UPDATE profile SET status = 'ONLINE', updated_at = ? WHERE id = ?`).run(
       nowIso(),
       profileId
     );
@@ -456,6 +455,24 @@ export async function handleAgent(
       const backoffSeconds = Math.min(60 * Math.pow(3, Math.max(0, Number(job.attempts) - 1)), 600);
       const nextStatus = shouldRetry ? 'PENDING' : normalizedStatus;
       const isTerminal = terminal.includes(nextStatus);
+
+      // 终态保护：已成功的任务不接受迟到的失败上报；已取消的任务不接受重新进入执行中
+      if (
+        (job.status === 'SUCCESS' && nextStatus !== 'SUCCESS') ||
+        (job.status === 'CANCELLED' && !isTerminal)
+      ) {
+        sendJson(res, 200, {
+          ok: true,
+          jobId,
+          status: job.status,
+          ignored: true,
+        });
+        return true;
+      }
+      if (job.status === 'SUCCESS' && nextStatus === 'SUCCESS') {
+        sendJson(res, 200, { ok: true, jobId, status: 'SUCCESS', ignored: true });
+        return true;
+      }
       const scheduledAt = shouldRetry ? new Date(Date.now() + backoffSeconds * 1000).toISOString() : null;
 
       db.prepare(
@@ -562,7 +579,9 @@ export async function handleAgent(
     }
     const targets = Array.isArray(body.targets) ? body.targets : [];
     const first = targets[0];
-    const nextStatus = String(body.status || 'UNKNOWN').toUpperCase();
+    const REPORTABLE = ['UNKNOWN', 'ONLINE', 'NEEDS_LOGIN', 'CHECK_FAILED', 'OFFLINE'];
+    const rawStatus = String(body.status || 'UNKNOWN').toUpperCase();
+    const nextStatus = REPORTABLE.includes(rawStatus) ? rawStatus : 'UNKNOWN';
     db.prepare(
       `UPDATE platform_account SET status = ?, display_name = COALESCE(?, display_name),
          target_type = COALESCE(?, target_type), target_id = COALESCE(?, target_id),
@@ -581,24 +600,7 @@ export async function handleAgent(
     );
 
     // 账号恢复在线后，把此前因掉线而暂停的任务重新入队
-    if (nextStatus === 'ONLINE') {
-      const staleBatches = db
-        .prepare(
-          `SELECT DISTINCT batch_id FROM job WHERE platform_account_id = ? AND status = 'NEEDS_LOGIN'`
-        )
-        .all(account.id) as any[];
-      db.prepare(
-        `UPDATE job SET status = 'PENDING', error_code = NULL, error_message = NULL,
-           finished_at = NULL, updated_at = ?
-         WHERE platform_account_id = ? AND status = 'NEEDS_LOGIN'`
-      ).run(nowIso(), account.id);
-      for (const row of staleBatches) {
-        db.prepare(`UPDATE batch SET status = 'RUNNING' WHERE id = ? AND status IN ('QUEUED','PAUSED','RUNNING')`).run(
-          row.batch_id
-        );
-        refreshBatch(db, row.batch_id);
-      }
-    }
+    if (nextStatus === 'ONLINE') resumeJobsForAccount(db, account.id);
 
     sendJson(res, 200, { ok: true, accountId: account.id, status: nextStatus });
     return true;
@@ -630,10 +632,22 @@ function extForType(mime: string) {
   return '.png';
 }
 
-/** 尝试领取一个任务；内部处理账号未登录的情况 */
+/** 尝试领取一个任务；内部处理账号未登录/达到每日上限的情况 */
 function tryClaim(db: DB, profileId: string, origin: string) {
   const profile = db.prepare('SELECT * FROM profile WHERE id = ?').get(profileId) as any;
-  if (!profile || profile.status === 'DISABLED' || profile.status === 'NEEDS_LOGIN') return null;
+  if (!profile || profile.status === 'DISABLED') return null;
+
+  // 每日上限：0 表示不限制；统计当天已开始执行且未被取消的任务数
+  const dailyLimit = Number(profile.daily_limit || 0);
+  if (dailyLimit > 0) {
+    const today = db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM job
+         WHERE profile_id = ? AND started_at IS NOT NULL AND started_at >= ? AND status != 'CANCELLED'`
+      )
+      .get(profileId, todayStartIso()) as any;
+    if (Number(today?.c ?? 0) >= dailyLimit) return { blocked: true };
+  }
 
   const active = db
     .prepare(
@@ -644,6 +658,8 @@ function tryClaim(db: DB, profileId: string, origin: string) {
     .get(profileId, ...ACTIVE_STATUSES) as any;
   if (Number(active?.c ?? 0) >= (profile.concurrency || 1)) return null;
 
+  const activeMarks = ACTIVE_STATUSES.map(() => '?').join(',');
+  const now = nowIso();
   const job = db
     .prepare(
       `SELECT j.*, c.title, c.description, c.video_path, c.cover_path,
@@ -656,19 +672,32 @@ function tryClaim(db: DB, profileId: string, origin: string) {
          AND j.status = 'PENDING'
          AND b.status IN ('QUEUED','RUNNING')
          AND (j.scheduled_at IS NULL OR j.scheduled_at <= ?)
+         AND a.status = 'ONLINE'
          AND NOT EXISTS (
            SELECT 1 FROM job j2 WHERE j2.platform_account_id = j.platform_account_id
-             AND j2.status IN (${ACTIVE_STATUSES.map(() => '?').join(',')})
+             AND j2.status IN (${activeMarks})
          )
        ORDER BY j.priority ASC, j.created_at ASC
        LIMIT 1`
     )
-    .get(profileId, nowIso(), ...ACTIVE_STATUSES) as any;
+    .get(profileId, now, ...ACTIVE_STATUSES) as any;
 
-  if (!job) return null;
-
-  // 账号不可用时只阻塞领取，不消耗任务；登录体检通过后任务仍可继续
-  if (job.account_status !== 'ONLINE') return { blocked: true };
+  if (!job) {
+    // 没有可领取的任务时，若存在因账号未登录而无法领取的任务，告知调用方放慢轮询
+    const blocked = db
+      .prepare(
+        `SELECT 1 AS b FROM job j
+         JOIN platform_account a ON a.id = j.platform_account_id
+         JOIN batch b ON b.id = j.batch_id
+         WHERE j.profile_id = ? AND j.status = 'PENDING'
+           AND b.status IN ('QUEUED','RUNNING')
+           AND (j.scheduled_at IS NULL OR j.scheduled_at <= ?)
+           AND a.status != 'ONLINE'
+         LIMIT 1`
+      )
+      .get(profileId, now) as any;
+    return blocked ? { blocked: true } : null;
+  }
 
   const options = getSetting(db, `batch_options:${job.batch_id}`) || {};
   db.prepare(

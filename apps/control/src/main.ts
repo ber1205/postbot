@@ -6,9 +6,9 @@ import { createServer } from 'node:http';
 import { readFileSync, statSync } from 'node:fs';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DATA_DIR, openDb } from './db.ts';
-import { applyCors, sendError } from './http.ts';
-import { handleApi } from './api.ts';
+import { DATA_DIR, openDb, recoverStaleJobs } from './db.ts';
+import { applyCors, sendError, sendJson } from './http.ts';
+import { handleApi, recoverOrphanChecks } from './api.ts';
 import { handleAgent } from './agent.ts';
 import { serveMedia } from './media.ts';
 
@@ -54,13 +54,25 @@ function serveStatic(res: any, pathname: string) {
 
 const server = createServer(async (req, res) => {
   const started = Date.now();
+  (res as any).__corsOrigin = req.headers.origin;
   const url = new URL(req.url || '/', `http://${req.headers.host || `${HOST}:${PORT}`}`);
 
   try {
     if (req.method === 'OPTIONS') {
-      applyCors(res);
+      applyCors(res, req.headers.origin);
       res.statusCode = 204;
       res.end();
+      return;
+    }
+
+    if (url.pathname === '/api/health') {
+      sendJson(res, 200, {
+        ok: true,
+        name: 'postbot-local',
+        version: '0.2.0',
+        time: new Date().toISOString(),
+        dataDir: DATA_DIR,
+      });
       return;
     }
 
@@ -95,6 +107,36 @@ const server = createServer(async (req, res) => {
       console.log(`[control] ${req.method} ${url.pathname} ${res.statusCode} ${Date.now() - started}ms`);
     }
   }
+});
+
+function recoverAll() {
+  try {
+    const jobs = recoverStaleJobs(db);
+    if (jobs > 0) console.warn(`[control] 回收超时/卡死任务 ${jobs} 个`);
+  } catch (error) {
+    console.warn('[control] recoverStaleJobs failed', error);
+  }
+  try {
+    recoverOrphanChecks(db);
+  } catch (error) {
+    console.warn('[control] recoverOrphanChecks failed', error);
+  }
+}
+
+// 启动时先回收一次，之后每 30 秒巡检
+recoverAll();
+const recoverTimer = setInterval(recoverAll, 30 * 1000);
+recoverTimer.unref();
+
+server.on('error', (error: any) => {
+  if (error?.code === 'EADDRINUSE') {
+    console.error(`[control] 端口 ${PORT} 已被占用。`);
+    console.error(`[control] 如果 PostBot 已在运行，请直接打开 http://${HOST}:${PORT}`);
+    console.error('[control] 否则请关闭占用端口的程序，或设置环境变量 POSTBOT_PORT 换端口。');
+  } else {
+    console.error('[control] 服务启动失败', error);
+  }
+  process.exit(1);
 });
 
 server.listen(PORT, HOST, () => {
