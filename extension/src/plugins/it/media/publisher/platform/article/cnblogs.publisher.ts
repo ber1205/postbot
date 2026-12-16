@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { state } from "~contents/components/postbot.data";
+import { state } from "~contents/components/streamx.data";
 
 export const cnblogsArticlePublisher = async (data) => {
     console.log('cnblogsArticlePublisher data', data);

@@ -13,9 +13,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { state } from "~contents/components/postbot.data";
+import { state } from "~contents/components/streamx.data";
 
-import { POSTBOT_ACTION } from "../message/postbot.action";
+import { STREAMX_ACTION } from "../message/streamx.action";
 
 // import { checkExtensionStatus } from "~utils/extenstion";
 
@@ -28,14 +28,14 @@ export const handleMessage = async (request, sender, sendResponse) => {
     let message = {};
     const data = request?.data;
     switch (request.action) {
-        case POSTBOT_ACTION.CHECK_EXTENSION:
+        case STREAMX_ACTION.CHECK_EXTENSION:
             message = {
                 extensionId: chrome.runtime.id,
                 // enabled: enabled,
             };
             sendResponse(message);
             break;
-        case POSTBOT_ACTION.PLATFORM_LIST:
+        case STREAMX_ACTION.PLATFORM_LIST:
             const platforms = getPlatforms();
             console.log('platforms', platforms);
             message = {
@@ -43,7 +43,7 @@ export const handleMessage = async (request, sender, sendResponse) => {
             }
             sendResponse(message);
             break;
-        case POSTBOT_ACTION.META_INFO_LIST:
+        case STREAMX_ACTION.META_INFO_LIST:
 
             // chrome.runtime.sendMessage({ action: 'getMetaInfoList' }, (response) => {
             //   console.log('response', response);
@@ -57,11 +57,11 @@ export const handleMessage = async (request, sender, sendResponse) => {
             // return true;
             // });
             break;
-        case POSTBOT_ACTION.PUBLISH_SYNC_DATA:
+        case STREAMX_ACTION.PUBLISH_SYNC_DATA:
             console.debug('request.data', request.data);
             state.contentData = request.data;
             break;
-        case POSTBOT_ACTION.PUBLISH_SYNC_CONTENT:
+        case STREAMX_ACTION.PUBLISH_SYNC_CONTENT:
             console.debug('state.contentData', state.contentData);
             message = state.contentData;
 
@@ -69,7 +69,7 @@ export const handleMessage = async (request, sender, sendResponse) => {
 
             state.contentData = null;
             break;
-        case POSTBOT_ACTION.PUBLISH_NOW:
+        case STREAMX_ACTION.PUBLISH_NOW:
             const mediaType = data.mediaType || 'article'
             const platformCodes = data.platformCodes;
             console.debug('platformCodes', platformCodes);

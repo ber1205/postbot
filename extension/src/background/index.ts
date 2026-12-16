@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { initPostBot } from "~api"
+import { initStreamX } from "~api"
 import { startAgent } from "~agent"
 
 // 初始化插件系统
@@ -31,14 +31,14 @@ console.log(
   "Live now; make now always the most precious time. Now will never come again."
 )
 
-initPostBot();
+initStreamX();
 
 // 启动本地 Agent（注册 + 心跳 + 领取任务）
 startAgent();
 
 initEvents();
 
-console.log('PostBot chrome.runtime.onMessage.addListener');
+console.log('StreamX chrome.runtime.onMessage.addListener');
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   console.debug('request', request);
   console.log('addListener request.action', request.action);

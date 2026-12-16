@@ -15,7 +15,7 @@
  */
 import { Readability } from "@mozilla/readability";
 
-import { state } from "~contents/components/postbot.data";
+import { state } from "~contents/components/streamx.data";
 
 import { getImgElements } from "~media/handler/image.handler";
 
@@ -30,9 +30,9 @@ const readerContent = () => {
     try {
         const documentClone = document.cloneNode(true);
         // 移除扩展自身的元素
-        const postbotContainer = documentClone.getElementById('postbot-container');
-        if (postbotContainer) {
-            postbotContainer.remove();
+        const streamxContainer = documentClone.getElementById('streamx-container');
+        if (streamxContainer) {
+            streamxContainer.remove();
         }
         const readability = new Readability(documentClone);
         const parsedData = readability.parse();

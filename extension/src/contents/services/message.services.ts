@@ -15,7 +15,7 @@
  */
 import { getReaderData } from "~media/parser";
 
-import { state } from "../components/postbot.data";
+import { state } from "../components/streamx.data";
 
 import { LOCAL_CONTROL_URL } from '~config/config';
 

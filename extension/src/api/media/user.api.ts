@@ -13,11 +13,11 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { getPostBotBaseUrl } from "~config/config";
+import { getStreamXBaseUrl } from "~config/config";
 import { getHeaders } from "../index";
 
 export const isLoginApi = async(params) => {
-    const response = await fetch(`${getPostBotBaseUrl()}/exmay/api/ums/member/islogin`, {
+    const response = await fetch(`${getStreamXBaseUrl()}/exmay/api/ums/member/islogin`, {
         method: 'POST',
         headers: getHeaders(),
         credentials: 'include',
@@ -31,7 +31,7 @@ export const isLoginApi = async(params) => {
 }
 
 export const userInfoApi = async(params) => {
-  const response = await fetch(`${getPostBotBaseUrl()}/exmay/api/member/center/info`, {
+  const response = await fetch(`${getStreamXBaseUrl()}/exmay/api/member/center/info`, {
       method: 'GET',
       headers: getHeaders(),
       credentials: 'include',

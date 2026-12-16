@@ -1,0 +1,822 @@
+import type { Env } from './env';
+import {
+  getDeviceByAuth,
+  getDeviceSettings,
+  notifyOwner,
+  parseJsonSafe,
+  wakeWait,
+  type DeviceRow,
+} from './context';
+import { ensureSchema, hashToken, issueDeviceToken, newIdSafe } from './schema';
+import { refreshBatch, resumeNeedsLoginJobs } from './api-console';
+import {
+  addMs,
+  base64ToBytes,
+  bytesToBase64,
+  clampInt,
+  fail,
+  json,
+  normalizePairingCode,
+  nowIso,
+  readJson,
+  sha256Hex,
+} from './util';
+
+const ACTIVE_STATUSES = ['ASSIGNED', 'OPENING', 'UPLOADING', 'FILLING', 'SUBMITTING', 'VERIFYING'];
+const INCOMING_JOB_STATUSES = ['OPENING', 'UPLOADING', 'FILLING', 'SUBMITTING', 'VERIFYING', 'SUCCESS', 'FAILED', 'NEEDS_MANUAL', 'NEEDS_LOGIN', 'UNVERIFIED'];
+const TERMINAL = ['SUCCESS', 'FAILED', 'NEEDS_MANUAL', 'NEEDS_LOGIN', 'UNVERIFIED', 'CANCELLED'];
+
+function deviceViewPublic(row: any) {
+  return {
+    id: row.id,
+    name: row.name,
+    platform: row.platform || '',
+    settings: getDeviceSettings(row),
+    createdAt: row.created_at,
+  };
+}
+
+async function handlePair(req: Request, env: Env): Promise<Response> {
+  const body = await readJson<any>(req);
+  const code = normalizePairingCode(body.code);
+  const name = String(body.name || '').trim().slice(0, 60) || 'StreamX Agent';
+  if (code.length !== 8) return fail(400, 'E_PAIRING_CODE', '配对码格式不正确');
+  const codeHash = await sha256Hex(`streamx-pair:${code}`);
+  const now = nowIso();
+  const row = await env.DB.prepare(
+    `SELECT * FROM pairing_codes WHERE code_hash = ? AND used_at IS NULL AND expires_at > ?`
+  )
+    .bind(codeHash, now)
+    .first<any>();
+  if (!row) return fail(401, 'E_PAIRING_CODE', '配对码无效、已使用或已过期');
+  const deviceId = newIdSafe('dev');
+  const { token, tokenHash } = await issueDeviceToken();
+  await env.DB.prepare(
+    `INSERT INTO devices (id, owner_id, name, token_hash, platform, agent_version, extension_version, status, last_seen_at,
+     settings_json, capabilities_json, info_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'ONLINE', ?, '{}', '{}', '{}', ?, ?)`
+  )
+    .bind(
+      deviceId,
+      row.owner_id,
+      name,
+      tokenHash,
+      String(body.os || '').slice(0, 40),
+      String(body.agentVersion || '').slice(0, 40),
+      String(body.extensionVersion || '').slice(0, 40),
+      now,
+      now,
+      now
+    )
+    .run();
+  await env.DB.prepare(`UPDATE pairing_codes SET used_at = ?, used_by_device = ? WHERE id = ?`).bind(now, deviceId, row.id).run();
+  await notifyOwner(env, row.owner_id, 'devices', deviceId);
+  const device = await env.DB.prepare(`SELECT * FROM devices WHERE id = ?`).bind(deviceId).first<any>();
+  return json({ ok: true, deviceId, deviceToken: token, device: deviceViewPublic(device) }, 201);
+}
+
+export async function handleAgentApi(req: Request, env: Env, url: URL, parts: string[]): Promise<Response> {
+  await ensureSchema(env);
+  const method = req.method || 'GET';
+
+  if (parts[2] === 'pair' && method === 'POST') return handlePair(req, env);
+
+  const device = await getDeviceByAuth(req, env);
+  if (!device) return fail(401, 'E_DEVICE_AUTH', '设备未配对或凭证无效');
+  const ownerId = device.owner_id;
+
+  const action = parts[2] || '';
+
+  if (action === 'heartbeat' && method === 'POST') {
+    return agentHeartbeat(req, env, url, device);
+  }
+
+  if (action === 'sync' && method === 'POST') {
+    return agentSync(req, env, url, device);
+  }
+
+  if (action === 'jobs' && parts.length >= 5) {
+    const jobId = parts[3];
+    const sub = parts[4];
+    if (sub === 'status' && method === 'POST') return agentJobStatus(req, env, device, jobId);
+    if (sub === 'log' && method === 'POST') return agentJobLog(req, env, device, jobId);
+    if (sub === 'evidence' && method === 'POST') return agentJobEvidence(req, env, device, jobId);
+  }
+
+  if (action === 'checks' && parts.length === 5 && parts[4] === 'result' && method === 'POST') {
+    return agentCheckResult(req, env, device, parts[3]);
+  }
+
+  if (action === 'bind-sessions' && parts[3]) {
+    const sessionId = parts[3];
+    if (parts.length === 4 && method === 'GET') return agentBindGet(env, device, sessionId);
+    if (parts.length === 5 && parts[4] === 'update' && method === 'POST') return agentBindUpdate(req, env, device, sessionId);
+  }
+
+  if (action === 'contents' && parts.length === 3 && method === 'POST') {
+    return agentRegisterContent(req, env, device);
+  }
+
+  if (action === 'relay' && parts[3]) {
+    return handleRelay(req, env, url, parts, device, ownerId, method);
+  }
+
+  return fail(404, 'E_NOT_FOUND', '接口不存在');
+}
+
+async function touchDevice(env: Env, device: DeviceRow, patch: Record<string, any> = {}) {
+  const now = nowIso();
+  const fields: string[] = ['status = ?', 'last_seen_at = ?', 'updated_at = ?'];
+  const binds: any[] = ['ONLINE', now, now];
+  if (patch.platform !== undefined) {
+    fields.push('platform = ?');
+    binds.push(String(patch.platform || '').slice(0, 60));
+  }
+  if (patch.agentVersion !== undefined) {
+    fields.push('agent_version = ?');
+    binds.push(String(patch.agentVersion || '').slice(0, 40));
+  }
+  if (patch.extensionVersion !== undefined) {
+    fields.push('extension_version = ?');
+    binds.push(String(patch.extensionVersion || '').slice(0, 40));
+  }
+  if (patch.info !== undefined) {
+    fields.push('info_json = ?');
+    binds.push(JSON.stringify(patch.info || {}).slice(0, 4000));
+  }
+  if (patch.capabilities !== undefined) {
+    fields.push('capabilities_json = ?');
+    binds.push(JSON.stringify(patch.capabilities || {}).slice(0, 2000));
+  }
+  binds.push(device.id);
+  await env.DB.prepare(`UPDATE devices SET ${fields.join(', ')} WHERE id = ?`).bind(...binds).run();
+  device.status = 'ONLINE';
+  device.last_seen_at = now;
+}
+
+async function agentHeartbeat(req: Request, env: Env, url: URL, device: DeviceRow): Promise<Response> {
+  const body = await readJson<any>(req).catch(() => ({}));
+  await touchDevice(env, device, {
+    platform: body.platform,
+    agentVersion: body.agentVersion,
+    extensionVersion: body.extensionVersion,
+    info: body.info,
+    capabilities: body.capabilities,
+  });
+  const fresh = await env.DB.prepare(`SELECT * FROM devices WHERE id = ?`).bind(device.id).first<any>();
+  return json({
+    ok: true,
+    serverTime: nowIso(),
+    device: deviceViewPublic(fresh),
+    host: url.origin,
+  });
+}
+
+export async function recoverStale(env: Env, ownerId: string): Promise<void> {
+  const now = nowIso();
+  const staleJobs = (await env.DB.prepare(
+    `SELECT * FROM jobs WHERE owner_id = ? AND status IN ('ASSIGNED','OPENING','UPLOADING','FILLING','SUBMITTING','VERIFYING')
+     AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? LIMIT 50`
+  )
+    .bind(ownerId, now)
+    .all<any>()).results || [];
+  const touchedBatches = new Set<string>();
+  for (const job of staleJobs) {
+    if (job.status === 'SUBMITTING' || job.status === 'VERIFYING') {
+      // 提交阶段失联：绝不自动重发，转待人工核对
+      await env.DB.prepare(
+        `UPDATE jobs SET status = 'UNVERIFIED', step = '设备失联', message = '提交阶段设备失联，请人工核对平台是否已发布',
+         error_code = 'E_LEASE_EXPIRED', error_message = '提交阶段设备失联，请人工核对后决定是否重试', lease_id = NULL, lease_expires_at = NULL,
+         finished_at = ?, updated_at = ? WHERE id = ? AND status = ?`
+      )
+        .bind(now, now, job.id, job.status)
+        .run();
+      touchedBatches.add(job.batch_id);
+    } else if (Number(job.attempt) < Number(job.max_attempts)) {
+      await env.DB.prepare(
+        `UPDATE jobs SET status = 'PENDING', step = '设备失联，重新排队', message = NULL, lease_id = NULL, lease_expires_at = NULL,
+         not_before = ?, updated_at = ? WHERE id = ? AND status = ?`
+      )
+        .bind(addMs(5000 + Math.floor(Math.random() * 10000)), now, job.id, job.status)
+        .run();
+      touchedBatches.add(job.batch_id);
+    } else {
+      await env.DB.prepare(
+        `UPDATE jobs SET status = 'FAILED', step = '设备失联', error_code = 'E_LEASE_EXPIRED', error_message = '设备失联导致任务失败',
+         lease_id = NULL, lease_expires_at = NULL, finished_at = ?, updated_at = ? WHERE id = ? AND status = ?`
+      )
+        .bind(now, now, job.id, job.status)
+        .run();
+      touchedBatches.add(job.batch_id);
+    }
+  }
+
+  const staleBinds = (await env.DB.prepare(
+    `SELECT id, device_id FROM bind_sessions WHERE owner_id = ? AND status IN ('PENDING','OPENING','WAITING_LOGIN','DETECTED') AND expires_at <= ? LIMIT 50`
+  )
+    .bind(ownerId, now)
+    .all<any>()).results || [];
+  for (const b of staleBinds) {
+    await env.DB.prepare(`UPDATE bind_sessions SET status = 'EXPIRED', error = COALESCE(error, '会话超时'), updated_at = ? WHERE id = ?`).bind(now, b.id).run();
+    await notifyOwner(env, ownerId, 'bind', b.device_id, { sessionId: b.id, status: 'EXPIRED' });
+  }
+
+  const staleChecks = (await env.DB.prepare(
+    `SELECT * FROM account_checks WHERE owner_id = ? AND status = 'RUNNING' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ? LIMIT 50`
+  )
+    .bind(ownerId, now)
+    .all<any>()).results || [];
+  for (const c of staleChecks) {
+    await env.DB.prepare(
+      `UPDATE account_checks SET status = 'FAILED', error_code = 'E_LEASE_EXPIRED', error_message = '设备失联导致检测超时',
+       finished_at = ?, updated_at = ? WHERE id = ? AND status = 'RUNNING'`
+    )
+      .bind(now, now, c.id)
+      .run();
+    await env.DB.prepare(
+      `UPDATE accounts SET status = 'CHECK_FAILED', last_check_at = ?, last_error = ?, updated_at = ? WHERE id = ? AND status = 'CHECKING'`
+    )
+      .bind(now, '设备失联导致检测超时', now, c.account_id)
+      .run();
+    await notifyOwner(env, ownerId, 'accounts', c.device_id, { checkId: c.id });
+  }
+
+  for (const batchId of touchedBatches) await refreshBatch(env, batchId);
+}
+
+async function claimTask(env: Env, device: DeviceRow): Promise<any | null> {
+  const ownerId = device.owner_id;
+  const settings = getDeviceSettings(device);
+  const now = nowIso();
+
+  const activeJobs = await env.DB.prepare(
+    `SELECT COUNT(*) AS c FROM jobs WHERE device_id = ? AND status IN ('ASSIGNED','OPENING','UPLOADING','FILLING','SUBMITTING','VERIFYING') AND lease_expires_at > ?`
+  )
+    .bind(device.id, now)
+    .first<any>();
+  const activeBinds = await env.DB.prepare(
+    `SELECT COUNT(*) AS c FROM bind_sessions WHERE device_id = ? AND status IN ('OPENING','WAITING_LOGIN','DETECTED') AND expires_at > ?`
+  )
+    .bind(device.id, now)
+    .first<any>();
+  const activeChecks = await env.DB.prepare(
+    `SELECT COUNT(*) AS c FROM account_checks WHERE device_id = ? AND status = 'RUNNING' AND lease_expires_at > ?`
+  )
+    .bind(device.id, now)
+    .first<any>();
+  const active = Number(activeJobs?.c || 0) + Number(activeBinds?.c || 0) + Number(activeChecks?.c || 0);
+  if (active >= settings.maxConcurrent) return null;
+
+  // 1) 绑定/重登会话优先
+  const bind = await env.DB.prepare(
+    `SELECT * FROM bind_sessions WHERE device_id = ? AND status = 'PENDING' AND expires_at > ? ORDER BY created_at ASC LIMIT 1`
+  )
+    .bind(device.id, now)
+    .first<any>();
+  if (bind) {
+    const res = await env.DB.prepare(
+      `UPDATE bind_sessions SET status = 'OPENING', updated_at = ? WHERE id = ? AND status = 'PENDING'`
+    )
+      .bind(now, bind.id)
+      .run();
+    if (Number(res.meta?.changes || 0) === 1) {
+      await notifyOwner(env, ownerId, 'bind', device.id, { sessionId: bind.id });
+      return {
+        kind: 'BIND',
+        bindSession: {
+          id: bind.id,
+          kind: bind.kind,
+          platform: bind.platform,
+          label: bind.label || '',
+          accountId: bind.account_id || null,
+          expiresAt: bind.expires_at,
+        },
+      };
+    }
+  }
+
+  // 2) 账号检测
+  const check = await env.DB.prepare(
+    `SELECT c.id, c.account_id, c.platform, a.label, a.target_id, a.target_name, a.env_id
+     FROM account_checks c JOIN accounts a ON a.id = c.account_id
+     WHERE c.device_id = ? AND c.status = 'PENDING' AND a.enabled = 1 ORDER BY c.requested_at ASC LIMIT 1`
+  )
+    .bind(device.id)
+    .first<any>();
+  if (check) {
+    const lease = addMs(3 * 60 * 1000);
+    const res = await env.DB.prepare(
+      `UPDATE account_checks SET status = 'RUNNING', lease_expires_at = ?, started_at = ?, updated_at = ? WHERE id = ? AND status = 'PENDING'`
+    )
+      .bind(lease, now, now, check.id)
+      .run();
+    if (Number(res.meta?.changes || 0) === 1) {
+      await notifyOwner(env, ownerId, 'accounts', device.id, { checkId: check.id });
+      return {
+        kind: 'CHECK',
+        check: {
+          id: check.id,
+          checkId: check.id,
+          accountId: check.account_id,
+          platform: check.platform,
+          label: check.label || '',
+          targetId: check.target_id || '',
+          targetName: check.target_name || '',
+          envId: check.env_id || null,
+        },
+      };
+    }
+  }
+
+  // 3) 发布任务
+  const job = await env.DB.prepare(
+    `SELECT j.* FROM jobs j JOIN accounts a ON a.id = j.account_id
+     WHERE j.owner_id = ? AND j.device_id = ? AND j.status = 'PENDING'
+       AND (j.not_before IS NULL OR j.not_before <= ?)
+       AND a.enabled = 1 AND a.status = 'ONLINE' AND a.owner_id = j.owner_id
+       AND (a.next_allowed_at IS NULL OR a.next_allowed_at <= ?)
+       AND NOT EXISTS (SELECT 1 FROM jobs j2 WHERE j2.account_id = j.account_id AND j2.status IN ('ASSIGNED','OPENING','UPLOADING','FILLING','SUBMITTING','VERIFYING'))
+       AND NOT EXISTS (SELECT 1 FROM bind_sessions b WHERE b.account_id = j.account_id AND b.status IN ('PENDING','OPENING','WAITING_LOGIN','DETECTED'))
+       AND NOT EXISTS (SELECT 1 FROM account_checks c WHERE c.account_id = j.account_id AND c.status IN ('PENDING','RUNNING'))
+     ORDER BY j.priority DESC, j.created_at ASC LIMIT 1`
+  )
+    .bind(ownerId, device.id, now, now)
+    .first<any>();
+  if (job) {
+    const leaseId = newIdSafe('lease');
+    const leaseExpires = addMs(25 * 60 * 1000);
+    const res = await env.DB.prepare(
+      `UPDATE jobs SET status = 'ASSIGNED', progress = 0, step = '设备已接单', message = NULL, attempt = attempt + 1,
+       lease_id = ?, lease_expires_at = ?, started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ? AND status = 'PENDING'`
+    )
+      .bind(leaseId, leaseExpires, now, now, job.id)
+      .run();
+    if (Number(res.meta?.changes || 0) === 1) {
+      const updated = await env.DB.prepare(`SELECT * FROM jobs WHERE id = ?`).bind(job.id).first<any>();
+      const content = await env.DB.prepare(`SELECT * FROM contents WHERE id = ?`).bind(updated.content_id).first<any>();
+      const account = await env.DB.prepare(`SELECT * FROM accounts WHERE id = ?`).bind(updated.account_id).first<any>();
+      await refreshBatch(env, updated.batch_id);
+      await notifyOwner(env, ownerId, 'job', device.id, { jobId: updated.id });
+      return {
+        kind: 'JOB',
+        job: {
+          id: updated.id,
+          batchId: updated.batch_id,
+          platform: updated.platform,
+          attempt: Number(updated.attempt || 1),
+          traceId: updated.trace_id,
+          leaseId,
+          leaseExpiresAt: leaseExpires,
+          timeoutMs: 25 * 60 * 1000,
+          content: content
+            ? {
+                id: content.id,
+                title: content.title,
+                description: content.description || '',
+                filename: content.filename || '',
+                mime: content.mime || '',
+                size: Number(content.size || 0),
+                hash: content.hash,
+                durationMs: content.duration_ms || null,
+                deviceId: content.device_id,
+                relayStatus: content.relay_status,
+              }
+            : null,
+          account: account
+            ? {
+                id: account.id,
+                label: account.label || '',
+                targetType: account.target_type,
+                targetId: account.target_id || '',
+                targetName: account.target_name || '',
+                envId: account.env_id || null,
+                status: account.status || '',
+              }
+            : null,
+          options: parseJsonSafe(updated.options_json, {}),
+          expectedIdentity: parseJsonSafe(updated.expected_identity_json, {}),
+        },
+      };
+    }
+  }
+
+  return null;
+}
+
+async function agentSync(req: Request, env: Env, url: URL, device: DeviceRow): Promise<Response> {
+  const body = await readJson<any>(req).catch(() => ({}));
+  const waitSec = clampInt(body.waitSeconds, 0, 25, 25);
+  await touchDevice(env, device, {
+    platform: body.platform,
+    agentVersion: body.agentVersion,
+    extensionVersion: body.extensionVersion,
+    info: body.info,
+  });
+  await recoverStale(env, device.owner_id);
+  const deadline = Date.now() + waitSec * 1000;
+  let loops = 0;
+  while (true) {
+    const task = await claimTask(env, device);
+    if (task) return json({ ok: true, task, serverTime: nowIso() });
+    const remaining = deadline - Date.now();
+    if (remaining < 300 || waitSec <= 0) return json({ ok: true, task: null, serverTime: nowIso() });
+    if (loops >= 2) return json({ ok: true, task: null, serverTime: nowIso() });
+    loops += 1;
+    await wakeWait(env, device.owner_id, device.id, Math.min(25000, remaining));
+    if (Date.now() >= deadline) {
+      const lastChance = await claimTask(env, device);
+      return json({ ok: true, task: lastChance, serverTime: nowIso() });
+    }
+  }
+}
+
+async function agentJobStatus(req: Request, env: Env, device: DeviceRow, jobId: string): Promise<Response> {
+  const body = await readJson<any>(req);
+  const status = String(body.status || '');
+  if (!INCOMING_JOB_STATUSES.includes(status)) return fail(400, 'E_VALIDATION', '不支持的任务状态');
+  const job = await env.DB.prepare(`SELECT * FROM jobs WHERE id = ? AND device_id = ? AND owner_id = ?`)
+    .bind(jobId, device.id, device.owner_id)
+    .first<any>();
+  if (!job) return fail(404, 'E_NOT_FOUND', '任务不存在');
+  if (TERMINAL.includes(job.status)) {
+    if (job.status === status) return json({ ok: true, duplicate: true });
+    return fail(409, 'E_CONFLICT', '任务已结束');
+  }
+  if (job.lease_id && body.leaseId && body.leaseId !== job.lease_id) return fail(409, 'E_CONFLICT', '租约不匹配');
+  const now = nowIso();
+  const progress = status === 'SUCCESS' ? 100 : clampInt(body.progress, 0, 99, Number(job.progress) || 0);
+  const step = String(body.step || body.message || status).slice(0, 120);
+  const message = body.message !== undefined ? String(body.message || '').slice(0, 500) : job.message;
+  const isTerminal = TERMINAL.includes(status);
+
+  if (isTerminal) {
+    const resultUrl = body.resultUrl !== undefined ? String(body.resultUrl || '').slice(0, 500) : job.result_url;
+    const errorCode = body.errorCode !== undefined ? String(body.errorCode || '').slice(0, 80) : null;
+    const errorMessage = body.errorMessage !== undefined ? String(body.errorMessage || '').slice(0, 1000) : null;
+    await env.DB.prepare(
+      `UPDATE jobs SET status = ?, progress = ?, step = ?, message = ?, result_url = ?, error_code = ?, error_message = ?,
+       lease_id = NULL, lease_expires_at = NULL, finished_at = ?, updated_at = ? WHERE id = ?`
+    )
+      .bind(status, progress, step, message || null, resultUrl || null, errorCode, errorMessage, now, now, jobId)
+      .run();
+
+    const settings = getDeviceSettings(device);
+    const waitMs = (settings.intervalMin + Math.floor(Math.random() * (settings.intervalMax - settings.intervalMin + 1))) * 1000;
+    const nextAllowed = addMs(waitMs);
+    const accountFields = ['last_job_at = ?', 'next_allowed_at = ?', 'updated_at = ?'];
+    const accountBinds: any[] = [now, nextAllowed, now];
+    if (status === 'SUCCESS') {
+      accountFields.push('last_online_at = ?');
+      accountBinds.push(now);
+    }
+    if (status === 'NEEDS_LOGIN') {
+      accountFields.push(`status = 'NEEDS_LOGIN'`, 'last_error = ?');
+      accountBinds.push(errorMessage || '发布时需要重新登录');
+    }
+    accountBinds.push(job.account_id, device.owner_id);
+    await env.DB.prepare(`UPDATE accounts SET ${accountFields.join(', ')} WHERE id = ? AND owner_id = ?`)
+      .bind(...accountBinds)
+      .run();
+    await refreshBatch(env, job.batch_id);
+    await notifyOwner(env, device.owner_id, 'job', device.id, { jobId, status });
+  } else {
+    await env.DB.prepare(
+      `UPDATE jobs SET status = ?, progress = ?, step = ?, message = ?, lease_expires_at = ?, updated_at = ? WHERE id = ?`
+    )
+      .bind(status, progress, step, message || null, addMs(25 * 60 * 1000), now, jobId)
+      .run();
+    await notifyOwner(env, device.owner_id, 'job', device.id, { jobId, status });
+  }
+  return json({ ok: true });
+}
+
+async function agentJobLog(req: Request, env: Env, device: DeviceRow, jobId: string): Promise<Response> {
+  const body = await readJson<any>(req).catch(() => ({}));
+  const job = await env.DB.prepare(`SELECT id, owner_id, device_id FROM jobs WHERE id = ? AND device_id = ?`)
+    .bind(jobId, device.id)
+    .first<any>();
+  if (!job) return fail(404, 'E_NOT_FOUND', '任务不存在');
+  const level = String(body.level || 'INFO').toUpperCase().slice(0, 10);
+  const step = body.step ? String(body.step).slice(0, 60) : null;
+  const message = String(body.message || '').slice(0, 1500);
+  if (!message) return fail(400, 'E_VALIDATION', '日志内容不能为空');
+  await env.DB.prepare(
+    `INSERT INTO job_events (id, owner_id, job_id, level, step, message, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(newIdSafe('evt'), job.owner_id, jobId, level, step, message, body.detail ? JSON.stringify(body.detail).slice(0, 2000) : null, nowIso())
+    .run();
+  return json({ ok: true });
+}
+
+async function agentJobEvidence(req: Request, env: Env, device: DeviceRow, jobId: string): Promise<Response> {
+  const body = await readJson<any>(req);
+  const job = await env.DB.prepare(`SELECT id, owner_id, device_id FROM jobs WHERE id = ? AND device_id = ?`)
+    .bind(jobId, device.id)
+    .first<any>();
+  if (!job) return fail(404, 'E_NOT_FOUND', '任务不存在');
+  const mime = String(body.mime || 'image/jpeg').toLowerCase();
+  if (!['image/jpeg', 'image/png', 'image/webp'].includes(mime)) return fail(400, 'E_VALIDATION', '仅支持图片缩略证据');
+  const b64 = String(body.dataBase64 || '');
+  if (!b64) return fail(400, 'E_VALIDATION', '缺少证据数据');
+  const bytes = base64ToBytes(b64);
+  if (bytes.length > 80 * 1024) return json({ ok: true, stored: false, reason: 'TOO_LARGE' });
+  const count = await env.DB.prepare(`SELECT COUNT(*) AS c FROM evidence WHERE job_id = ?`).bind(jobId).first<any>();
+  if (Number(count?.c || 0) >= 12) return json({ ok: true, stored: false, reason: 'LIMIT' });
+  await env.DB.prepare(
+    `INSERT INTO evidence (id, owner_id, job_id, type, mime, data_base64, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(newIdSafe('evd'), job.owner_id, jobId, String(body.type || 'SCREENSHOT').slice(0, 40), mime, bytesToBase64(bytes), bytes.length, nowIso())
+    .run();
+  await notifyOwner(env, job.owner_id, 'evidence', device.id, { jobId });
+  return json({ ok: true, stored: true });
+}
+
+async function agentCheckResult(req: Request, env: Env, device: DeviceRow, checkId: string): Promise<Response> {
+  const body = await readJson<any>(req);
+  const incoming = String(body.status || '').toUpperCase();
+  const mapped = incoming === 'ONLINE' ? 'ONLINE' : incoming === 'NEEDS_LOGIN' ? 'NEEDS_LOGIN' : incoming === 'INCONCLUSIVE' ? 'INCONCLUSIVE' : 'FAILED';
+  const check = await env.DB.prepare(`SELECT * FROM account_checks WHERE id = ? AND device_id = ? AND owner_id = ?`)
+    .bind(checkId, device.id, device.owner_id)
+    .first<any>();
+  if (!check) return fail(404, 'E_NOT_FOUND', '检测任务不存在');
+  if (['ONLINE', 'NEEDS_LOGIN', 'INCONCLUSIVE', 'FAILED'].includes(check.status)) {
+    return json({ ok: true, duplicate: true });
+  }
+  const now = nowIso();
+  const targets = Array.isArray(body.targets) ? body.targets.slice(0, 20) : [];
+  const resultJson = JSON.stringify({ status: mapped, displayName: body.displayName || '', targets, errorCode: body.errorCode || '', errorMessage: body.errorMessage || '' }).slice(0, 6000);
+  await env.DB.prepare(
+    `UPDATE account_checks SET status = ?, result_json = ?, error_code = ?, error_message = ?, lease_expires_at = NULL,
+     finished_at = ?, updated_at = ? WHERE id = ?`
+  )
+    .bind(
+      mapped,
+      resultJson,
+      mapped === 'INCONCLUSIVE' || mapped === 'FAILED' ? String(body.errorCode || 'E_CHECK_INCONCLUSIVE').slice(0, 80) : null,
+      mapped === 'INCONCLUSIVE' || mapped === 'FAILED' ? String(body.errorMessage || '检测未得到明确结果').slice(0, 500) : null,
+      now,
+      now,
+      checkId
+    )
+    .run();
+
+  const account = await env.DB.prepare(`SELECT * FROM accounts WHERE id = ? AND owner_id = ?`).bind(check.account_id, device.owner_id).first<any>();
+  if (account) {
+    if (mapped === 'ONLINE') {
+      const firstTarget = targets[0] || {};
+      const targetId = String(firstTarget.id || body.targetId || account.target_id || '').slice(0, 120);
+      const targetName = String(body.displayName || firstTarget.name || account.target_name || '').slice(0, 120);
+      await env.DB.prepare(
+        `UPDATE accounts SET status = 'ONLINE', target_id = ?, target_name = ?, last_check_at = ?, last_online_at = ?, last_error = NULL, updated_at = ? WHERE id = ?`
+      )
+        .bind(targetId || null, targetName || null, now, now, now, account.id)
+        .run();
+      await resumeNeedsLoginJobs(env, device.owner_id, account.id);
+    } else if (mapped === 'NEEDS_LOGIN') {
+      await env.DB.prepare(
+        `UPDATE accounts SET status = 'NEEDS_LOGIN', last_check_at = ?, last_error = ?, updated_at = ? WHERE id = ?`
+      )
+        .bind(now, '需要重新登录', now, account.id)
+        .run();
+    } else {
+      await env.DB.prepare(
+        `UPDATE accounts SET status = 'CHECK_FAILED', last_check_at = ?, last_error = ?, updated_at = ? WHERE id = ?`
+      )
+        .bind(now, String(body.errorMessage || '检测未得到明确结果').slice(0, 300), now, account.id)
+        .run();
+    }
+  }
+  await notifyOwner(env, device.owner_id, 'accounts', device.id, { checkId, accountId: check.account_id });
+  return json({ ok: true });
+}
+
+async function agentBindUpdate(req: Request, env: Env, device: DeviceRow, sessionId: string): Promise<Response> {
+  const body = await readJson<any>(req);
+  const session = await env.DB.prepare(`SELECT * FROM bind_sessions WHERE id = ? AND device_id = ? AND owner_id = ?`)
+    .bind(sessionId, device.id, device.owner_id)
+    .first<any>();
+  if (!session) return fail(404, 'E_NOT_FOUND', '绑定会话不存在');
+  if (['CONFIRMED', 'CANCELLED', 'EXPIRED', 'FAILED'].includes(session.status)) {
+    return json({ ok: true, session: { id: session.id, status: session.status } });
+  }
+  const incoming = String(body.status || '').toUpperCase();
+  const allowed = ['OPENING', 'WAITING_LOGIN', 'DETECTED', 'FAILED'];
+  if (!allowed.includes(incoming)) return fail(400, 'E_VALIDATION', '不支持的绑定状态');
+  const now = nowIso();
+  const fields = ['status = ?', 'updated_at = ?'];
+  const binds: any[] = [incoming, now];
+  if (body.envId !== undefined) {
+    fields.push('env_id = ?');
+    binds.push(String(body.envId || '').slice(0, 80) || null);
+  }
+  if (body.detectedId !== undefined) {
+    fields.push('detected_id = ?');
+    binds.push(String(body.detectedId || '').slice(0, 120) || null);
+  }
+  if (body.detectedName !== undefined) {
+    fields.push('detected_name = ?');
+    binds.push(String(body.detectedName || '').slice(0, 120) || null);
+  }
+  if (body.targets !== undefined) {
+    fields.push('targets_json = ?');
+    binds.push(JSON.stringify(body.targets || []).slice(0, 4000));
+  }
+  if (body.error !== undefined) {
+    fields.push('error = ?');
+    binds.push(String(body.error || '').slice(0, 500) || null);
+  }
+  binds.push(sessionId);
+  await env.DB.prepare(`UPDATE bind_sessions SET ${fields.join(', ')} WHERE id = ?`).bind(...binds).run();
+  await notifyOwner(env, device.owner_id, 'bind', device.id, { sessionId, status: incoming });
+  return json({ ok: true });
+}
+
+async function agentBindGet(env: Env, device: DeviceRow, sessionId: string): Promise<Response> {
+  const session = await env.DB.prepare(`SELECT * FROM bind_sessions WHERE id = ? AND device_id = ? AND owner_id = ?`)
+    .bind(sessionId, device.id, device.owner_id)
+    .first<any>();
+  if (!session) return fail(404, 'E_NOT_FOUND', '绑定会话不存在');
+  let account = null;
+  if (session.account_id) {
+    const a = await env.DB.prepare(`SELECT * FROM accounts WHERE id = ?`).bind(session.account_id).first<any>();
+    if (a) {
+      account = {
+        id: a.id,
+        platform: a.platform,
+        label: a.label || '',
+        targetId: a.target_id || '',
+        targetName: a.target_name || '',
+        status: a.status,
+        envId: a.env_id || null,
+      };
+    }
+  }
+  return json({
+    ok: true,
+    bindSession: {
+      id: session.id,
+      kind: session.kind,
+      platform: session.platform,
+      label: session.label || '',
+      accountId: session.account_id || null,
+      status: session.status,
+      envId: session.env_id || null,
+      detectedId: session.detected_id || '',
+      detectedName: session.detected_name || '',
+      targets: parseJsonSafe(session.targets_json, []),
+      error: session.error,
+      expiresAt: session.expires_at,
+      account,
+    },
+  });
+}
+
+async function agentRegisterContent(req: Request, env: Env, device: DeviceRow): Promise<Response> {
+  const body = await readJson<any>(req);
+  const id = String(body.id || '');
+  if (!/^[A-Za-z0-9_-]{8,64}$/.test(id)) return fail(400, 'E_VALIDATION', '内容 ID 格式不正确');
+  const title = String(body.title || '').trim().slice(0, 200) || '未命名视频';
+  const description = String(body.description || '').trim().slice(0, 10000);
+  const filename = String(body.filename || '').slice(0, 200);
+  const mime = String(body.mime || '').slice(0, 80);
+  const size = Math.max(0, Math.round(Number(body.size) || 0));
+  const hash = String(body.hash || '').slice(0, 128);
+  const durationMs = body.durationMs ? Math.max(0, Math.round(Number(body.durationMs))) : null;
+  if (!hash) return fail(400, 'E_VALIDATION', '缺少文件哈希');
+  const existing = await env.DB.prepare(`SELECT * FROM contents WHERE id = ?`).bind(id).first<any>();
+  const now = nowIso();
+  if (existing) {
+    if (existing.owner_id !== device.owner_id || existing.device_id !== device.id) {
+      return fail(409, 'E_CONFLICT', '内容 ID 已被占用');
+    }
+    await env.DB.prepare(
+      `UPDATE contents SET title = ?, description = ?, filename = ?, mime = ?, size = ?, hash = ?, duration_ms = ?, updated_at = ? WHERE id = ?`
+    )
+      .bind(title, description, filename, mime, size, hash, durationMs, now, id)
+      .run();
+  } else {
+    await env.DB.prepare(
+      `INSERT INTO contents (id, owner_id, device_id, title, description, filename, mime, size, hash, duration_ms, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(id, device.owner_id, device.id, title, description, filename, mime, size, hash, durationMs, now, now)
+      .run();
+  }
+  const row = await env.DB.prepare(`SELECT * FROM contents WHERE id = ?`).bind(id).first<any>();
+  await notifyOwner(env, device.owner_id, 'contents', device.id, { contentId: id });
+  return json({ ok: true, content: { id: row.id, title: row.title, size: Number(row.size), hash: row.hash, relayStatus: row.relay_status } }, existing ? 200 : 201);
+}
+
+async function handleRelay(
+  req: Request,
+  env: Env,
+  url: URL,
+  parts: string[],
+  device: DeviceRow,
+  ownerId: string,
+  method: string
+): Promise<Response> {
+  const contentId = parts[3];
+  const action = parts[4] || '';
+  if (!env.RELAY) {
+    if (action === 'status') return json({ ok: true, available: false });
+    return fail(501, 'E_RELAY_UNAVAILABLE', '云端未配置 R2 临时中转（默认关闭）');
+  }
+  const content = await env.DB.prepare(`SELECT * FROM contents WHERE id = ? AND owner_id = ?`).bind(contentId, ownerId).first<any>();
+  if (!content) return fail(404, 'E_NOT_FOUND', '内容不存在');
+
+  if (action === 'status' && method === 'GET') {
+    return json({ ok: true, available: true, relayStatus: content.relay_status });
+  }
+
+  if (action === 'init' && method === 'POST') {
+    if (content.device_id !== device.id) return fail(403, 'E_CONFLICT', '只有上传该视频的原始设备可以发起中转上传');
+    const body = await readJson<any>(req);
+    const size = Math.max(0, Math.round(Number(body.size) || 0));
+    const chunks = Math.round(Number(body.chunks) || 0);
+    if (size <= 0 || chunks < 1 || chunks > 500) return fail(400, 'E_VALIDATION', '分片参数不正确');
+    const now = nowIso();
+    await env.DB.prepare(
+      `INSERT INTO relay_uploads (content_id, owner_id, size, chunks, hash, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'UPLOADING', ?, ?)
+       ON CONFLICT(content_id) DO UPDATE SET size = excluded.size, chunks = excluded.chunks, hash = excluded.hash, status = 'UPLOADING', updated_at = excluded.updated_at`
+    )
+      .bind(contentId, ownerId, size, chunks, String(body.hash || ''), now, now)
+      .run();
+    await env.DB.prepare(`UPDATE contents SET relay_status = 'UPLOADING', relay_chunks = ?, updated_at = ? WHERE id = ?`).bind(chunks, now, contentId).run();
+    return json({ ok: true, chunkSize: 5 * 1024 * 1024 });
+  }
+
+  if (action === 'chunk' && method === 'PUT') {
+    if (content.device_id !== device.id) return fail(403, 'E_CONFLICT', '无权上传该内容分片');
+    const upload = await env.DB.prepare(`SELECT * FROM relay_uploads WHERE content_id = ?`).bind(contentId).first<any>();
+    if (!upload || upload.status === 'DELETED') return fail(409, 'E_CONFLICT', '请先初始化中转上传');
+    const index = Number(url.searchParams.get('index'));
+    if (!Number.isInteger(index) || index < 0 || index >= Number(upload.chunks)) return fail(400, 'E_VALIDATION', '分片序号不正确');
+    const buf = await req.arrayBuffer();
+    if (buf.byteLength > 8 * 1024 * 1024) return fail(413, 'E_VALIDATION', '分片过大');
+    await env.RELAY!.put(`relay/${contentId}/${index}`, buf);
+    return json({ ok: true, index, size: buf.byteLength });
+  }
+
+  if (action === 'complete' && method === 'POST') {
+    if (content.device_id !== device.id) return fail(403, 'E_CONFLICT', '无权完成该内容中转上传');
+    const upload = await env.DB.prepare(`SELECT * FROM relay_uploads WHERE content_id = ?`).bind(contentId).first<any>();
+    if (!upload) return fail(409, 'E_CONFLICT', '请先初始化中转上传');
+    for (let i = 0; i < Number(upload.chunks); i++) {
+      const head = await env.RELAY!.head(`relay/${contentId}/${i}`);
+      if (!head) return fail(409, 'E_VALIDATION', `缺少分片 ${i}`);
+    }
+    const now = nowIso();
+    await env.DB.prepare(`UPDATE relay_uploads SET status = 'READY', updated_at = ? WHERE content_id = ?`).bind(now, contentId).run();
+    await env.DB.prepare(`UPDATE contents SET relay_status = 'READY', updated_at = ? WHERE id = ?`).bind(now, contentId).run();
+    await notifyOwner(env, ownerId, 'contents', null, { contentId });
+    return json({ ok: true });
+  }
+
+  if (action === 'meta' && method === 'GET') {
+    const upload = await env.DB.prepare(`SELECT * FROM relay_uploads WHERE content_id = ?`).bind(contentId).first<any>();
+    if (!upload || upload.status !== 'READY') return fail(409, 'E_CONFLICT', '中转文件尚未就绪');
+    return json({
+      ok: true,
+      meta: {
+        contentId,
+        title: content.title,
+        description: content.description || '',
+        filename: content.filename || '',
+        mime: content.mime || '',
+        size: Number(upload.size || content.size || 0),
+        chunks: Number(upload.chunks || 0),
+        hash: upload.hash || content.hash,
+      },
+    });
+  }
+
+  if (action === 'chunk' && method === 'GET') {
+    const upload = await env.DB.prepare(`SELECT * FROM relay_uploads WHERE content_id = ?`).bind(contentId).first<any>();
+    if (!upload || upload.status !== 'READY') return fail(409, 'E_CONFLICT', '中转文件尚未就绪');
+    const index = Number(url.searchParams.get('index'));
+    if (!Number.isInteger(index) || index < 0 || index >= Number(upload.chunks)) return fail(400, 'E_VALIDATION', '分片序号不正确');
+    const obj = await env.RELAY!.get(`relay/${contentId}/${index}`);
+    if (!obj) return fail(404, 'E_NOT_FOUND', '分片不存在或已清理');
+    return new Response(obj.body, {
+      headers: { 'content-type': 'application/octet-stream', 'content-length': String(obj.size), 'cache-control': 'no-store' },
+    });
+  }
+
+  if (action === 'cleanup' && method === 'POST') {
+    let cursor: string | undefined;
+    do {
+      const listed = await env.RELAY!.list({ prefix: `relay/${contentId}/`, cursor, limit: 500 });
+      if (listed.objects.length > 0) await env.RELAY!.delete(listed.objects.map((o: any) => o.key));
+      cursor = listed.truncated ? listed.cursor : undefined;
+    } while (cursor);
+    const now = nowIso();
+    await env.DB.prepare(`UPDATE relay_uploads SET status = 'DELETED', updated_at = ? WHERE content_id = ?`).bind(now, contentId).run().catch(() => undefined);
+    await env.DB.prepare(`UPDATE contents SET relay_status = 'DELETED', relay_chunks = 0, updated_at = ? WHERE id = ?`).bind(now, contentId).run().catch(() => undefined);
+    await notifyOwner(env, ownerId, 'contents', null, { contentId });
+    return json({ ok: true });
+  }
+
+  return fail(404, 'E_NOT_FOUND', '接口不存在');
+}

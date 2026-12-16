@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { getPostBotBaseUrl } from "~config/config";
+import { getStreamXBaseUrl } from "~config/config";
 
 export interface ImageData {
   src: string;
@@ -201,7 +201,7 @@ export const syncImagesToMediaLibrary = async (images: ImageData[], tabId: numbe
       );
     });
 
-    const mediaLibraryUrl = `${getPostBotBaseUrl()}/exmay/postbot/file/list?syncId=${syncId}`;
+    const mediaLibraryUrl = `${getStreamXBaseUrl()}/exmay/streamx/file/list?syncId=${syncId}`;
 
     console.log('[MediaSync] 打开素材库页面:', mediaLibraryUrl);
     const tab = await chrome.tabs.create({ url: mediaLibraryUrl });

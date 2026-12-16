@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { state } from "~contents/components/postbot.data";
+import { state } from "~contents/components/streamx.data";
 import { content } from "~utils/content";
 
 const getToken = () => {

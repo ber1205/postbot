@@ -21,7 +21,7 @@
         <div style="margin:20px 0;">
           <Switch v-model:checked="showFlowButton" checked-children="显示同步浮动按钮" un-checked-children="隐藏同步浮动按钮" @change="onShowSwitchChange" />
         </div>
-        <div class="postbot-ui-main">
+        <div class="streamx-ui-main">
             
             <div style="width:100%;">
                 <!-- <Divider orientation="left">同步任务</Divider> -->
@@ -466,7 +466,7 @@
     lineHeight: 64px;
   }
 
-  .postbot-ui-main {
+  .streamx-ui-main {
     margin-top: 20px;
     display: flex;
     flex-direction: column;

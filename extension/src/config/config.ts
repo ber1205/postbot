@@ -13,13 +13,13 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-/** 本地控制面地址（PostBot Local） */
-export const LOCAL_CONTROL_URL = 'http://127.0.0.1:17890';
+/** 本地控制面地址（StreamX Local） */
+export const LOCAL_CONTROL_URL = 'http://127.0.0.1:17892';
 
 export const BASE_URL = LOCAL_CONTROL_URL;
 
-export const appId = "postbot";
+export const appId = "streamx";
 
-export const getPostBotBaseUrl = () => BASE_URL;
+export const getStreamXBaseUrl = () => BASE_URL;
 
-export const getPostBotBaseApi = () => `${BASE_URL}/api`;
+export const getStreamXBaseApi = () => `${BASE_URL}/api`;

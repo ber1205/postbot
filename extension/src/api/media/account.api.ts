@@ -13,11 +13,11 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { getPostBotBaseApi } from "~config/config";
+import { getStreamXBaseApi } from "~config/config";
 import { getHeaders } from "../index";
 
 export const listingApi = async(params) => {
-    const response = await fetch(`${getPostBotBaseApi()}/postbot/media/meta/listing`, {
+    const response = await fetch(`${getStreamXBaseApi()}/streamx/media/meta/listing`, {
         method: 'POST',
         headers: getHeaders(),
         credentials: 'include',

@@ -17,7 +17,7 @@ import { Storage } from '@plasmohq/storage'
 
 const storage = new Storage({ area: 'local' });
 
-const TRUSTE_DOMAINS = 'TPOSTBOT_RUSTE_DOMAINS';
+const TRUSTE_DOMAINS = 'TSTREAMX_RUSTE_DOMAINS';
 
 export const setTrustedDomains = async (domains) => {
   await storage.set(TRUSTE_DOMAINS, domains)

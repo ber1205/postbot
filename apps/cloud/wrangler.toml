@@ -1,0 +1,42 @@
+name = "streamx"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+
+# 官网与控制台唯一入口（不触碰 tokai.cc.cd）
+routes = [
+  { pattern = "streamx.cc.cd", custom_domain = true }
+]
+
+# 静态资源：官网 / 使用指南 / 下载页 / 控制台 SPA
+[assets]
+directory = "../web/public"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+# D1 控制面数据库（部署前执行：wrangler d1 create streamx_control）
+[[d1_databases]]
+binding = "DB"
+database_name = "streamx_control"
+database_id = "89da6643-915d-4334-96be-2aa994f5aa47"
+
+# 租户实时通知 / 长轮询 Room
+[[durable_objects.bindings]]
+name = "ROOM"
+class_name = "Room"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room"]
+
+# 定时清理：过期会话/证据/租约/R2 中转
+[triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+PUBLIC_ORIGIN = "https://streamx.cc.cd"
+ENVIRONMENT = "production"
+
+# 默认不绑定 R2（纯本地媒体、零 R2）。如需跨设备临时中转，可取消注释并创建 bucket：
+# [[r2_buckets]]
+# binding = "RELAY"
+# bucket_name = "streamx-relay"

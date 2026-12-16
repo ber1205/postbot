@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>StreamX 控制台</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/console/style.css" />
+  </head>
+  <body>
+    <div id="login-view" class="login-page hidden">
+      <div class="login-card">
+        <div class="login-brand">
+          <span class="brand-mark">
+            <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path d="M4 7.5L10.5 12L4 16.5V7.5Z" fill="white" />
+              <path d="M12.5 8.2L18.5 12L12.5 15.8V8.2Z" fill="white" fill-opacity="0.72" />
+              <path d="M20 9.5L22 12L20 14.5V9.5Z" fill="white" fill-opacity="0.45" />
+            </svg>
+          </span>
+          <div>
+            <strong>StreamX 控制台</strong>
+            <span>多平台多账号发布控制面</span>
+          </div>
+        </div>
+        <form id="login-form" autocomplete="on">
+          <label>
+            用户名
+            <input id="login-username" name="username" type="text" autocomplete="username" placeholder="请输入用户名" required />
+          </label>
+          <label>
+            密码
+            <input id="login-password" name="password" type="password" autocomplete="current-password" placeholder="请输入密码" required />
+          </label>
+          <div id="login-error" class="form-error hidden"></div>
+          <button class="btn btn-primary btn-block" type="submit" id="login-submit">登录</button>
+        </form>
+        <div class="login-foot">
+          <a href="/">返回官网</a>
+          <span>·</span>
+          <a href="/guide">使用指南</a>
+        </div>
+      </div>
+    </div>
+
+    <div id="app-view" class="app hidden">
+      <aside class="sidebar">
+        <a class="brand sidebar-brand" href="/">
+          <span class="brand-mark">
+            <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path d="M4 7.5L10.5 12L4 16.5V7.5Z" fill="white" />
+              <path d="M12.5 8.2L18.5 12L12.5 15.8V8.2Z" fill="white" fill-opacity="0.72" />
+              <path d="M20 9.5L22 12L20 14.5V9.5Z" fill="white" fill-opacity="0.45" />
+            </svg>
+          </span>
+          StreamX
+        </a>
+        <nav class="side-nav" id="side-nav">
+          <button type="button" class="nav-item active" data-tab="overview">
+            <span class="nav-dot"></span>总览
+          </button>
+          <button type="button" class="nav-item" data-tab="devices">
+            <span class="nav-dot"></span>设备
+            <span class="nav-badge" id="badge-devices"></span>
+          </button>
+          <button type="button" class="nav-item" data-tab="accounts">
+            <span class="nav-dot"></span>账号
+            <span class="nav-badge" id="badge-accounts"></span>
+          </button>
+          <button type="button" class="nav-item" data-tab="contents">
+            <span class="nav-dot"></span>视频内容
+          </button>
+          <button type="button" class="nav-item" data-tab="batches">
+            <span class="nav-dot"></span>发布任务
+            <span class="nav-badge" id="badge-batches"></span>
+          </button>
+          <button type="button" class="nav-item" data-tab="jobs">
+            <span class="nav-dot"></span>任务记录
+          </button>
+        </nav>
+        <div class="sidebar-foot">
+          <div class="user-chip">
+            <span class="user-avatar" id="user-avatar">A</span>
+            <div>
+              <strong id="user-name">-</strong>
+              <span id="user-role">admin</span>
+            </div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm btn-block" id="logout-btn">退出登录</button>
+        </div>
+      </aside>
+
+      <main class="main">
+        <header class="topbar">
+          <div>
+            <h1 id="page-title">总览</h1>
+            <p id="page-subtitle" class="page-subtitle">StreamX 多平台多账号发布控制台</p>
+          </div>
+          <div class="topbar-actions">
+            <span id="ws-pill" class="conn-pill"><i></i><span>实时连接中…</span></span>
+            <button type="button" class="btn btn-ghost btn-sm" id="refresh-btn">刷新</button>
+          </div>
+        </header>
+        <div id="content" class="content"></div>
+      </main>
+    </div>
+
+    <div id="modal-host" class="modal-backdrop hidden"></div>
+    <div id="toast-host" class="toast-host"></div>
+
+    <script type="module" src="/console/app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,898 @@
+import { PLATFORMS, TARGET_TYPE, isPlatform } from '../../../packages/shared/index.js';
+import type { Env } from './env';
+import { getDeviceSettings, getSessionUser, notifyOwner, parseJsonSafe, type SessionUser } from './context';
+import { ensureSchema, hashToken, newIdSafe } from './schema';
+import {
+  addMs,
+  clampInt,
+  fail,
+  json,
+  normalizePairingCode,
+  nowIso,
+  randomToken,
+  readJson,
+  sha256Hex,
+} from './util';
+
+function encodePairingCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  let out = '';
+  for (let i = 0; i < 8; i++) {
+    out += alphabet[bytes[i] % alphabet.length];
+    if (i === 3) out += '-';
+  }
+  return out;
+}
+
+function deviceView(row: any) {
+  const settings = getDeviceSettings(row);
+  const lastSeen = row.last_seen_at ? Date.parse(row.last_seen_at) : 0;
+  const online = Date.now() - lastSeen <= 90 * 1000;
+  return {
+    id: row.id,
+    name: row.name,
+    platform: row.platform || '',
+    agentVersion: row.agent_version || '',
+    extensionVersion: row.extension_version || '',
+    status: online ? 'ONLINE' : 'OFFLINE',
+    online,
+    lastSeenAt: row.last_seen_at,
+    settings,
+    capabilities: parseJsonSafe(row.capabilities_json, {}),
+    info: parseJsonSafe(row.info_json, {}),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export async function refreshBatch(env: Env, batchId: string): Promise<any | null> {
+  const batch = await env.DB.prepare(`SELECT * FROM batches WHERE id = ?`).bind(batchId).first<any>();
+  if (!batch) return null;
+  const rows = (await env.DB.prepare(`SELECT status, COUNT(*) AS c FROM jobs WHERE batch_id = ? GROUP BY status`).bind(batchId).all<any>()).results || [];
+  const counts: Record<string, number> = {};
+  let total = 0;
+  for (const r of rows) {
+    counts[r.status] = Number(r.c) || 0;
+    total += Number(r.c) || 0;
+  }
+  const success = counts.SUCCESS || 0;
+  const failed = counts.FAILED || 0;
+  const needsManual = (counts.NEEDS_MANUAL || 0) + (counts.NEEDS_LOGIN || 0) + (counts.UNVERIFIED || 0);
+  const pending = counts.PENDING || 0;
+  const cancelled = counts.CANCELLED || 0;
+  const active =
+    (counts.ASSIGNED || 0) +
+    (counts.OPENING || 0) +
+    (counts.UPLOADING || 0) +
+    (counts.FILLING || 0) +
+    (counts.SUBMITTING || 0) +
+    (counts.VERIFYING || 0);
+  const startedCount = total - pending - (counts.QUEUED || 0);
+
+  let status = 'QUEUED';
+  if (total === 0) status = 'CANCELLED';
+  else if (active > 0) status = 'RUNNING';
+  else if (pending > 0) status = startedCount > 0 ? 'RUNNING' : 'QUEUED';
+  else if (success === total) status = 'SUCCESS';
+  else if (success > 0) status = 'PARTIAL';
+  else if (cancelled === total) status = 'CANCELLED';
+  else if (needsManual > 0) status = 'NEEDS_MANUAL';
+  else status = 'FAILED';
+
+  const now = nowIso();
+  const startedAt = batch.started_at || (startedCount > 0 ? now : null);
+  const finishedAt = pending === 0 && active === 0 ? batch.finished_at || now : null;
+  await env.DB.prepare(
+    `UPDATE batches SET status = ?, total_jobs = ?, success_jobs = ?, failed_jobs = ?, needs_manual_jobs = ?,
+     started_at = ?, finished_at = ?, updated_at = ? WHERE id = ?`
+  )
+    .bind(status, total, success, failed, needsManual, startedAt, finishedAt, now, batchId)
+    .run();
+  return { ...batch, status, total_jobs: total, success_jobs: success, failed_jobs: failed, needs_manual_jobs: needsManual, started_at: startedAt, finished_at: finishedAt, updated_at: now };
+}
+
+export async function handleConsoleApi(
+  req: Request,
+  env: Env,
+  url: URL,
+  parts: string[]
+): Promise<Response> {
+  await ensureSchema(env);
+  const user = await getSessionUser(req, env);
+  if (!user) return fail(401, 'E_AUTH_REQUIRED', '未登录或会话已过期');
+  const method = req.method || 'GET';
+  const ownerId = user.id;
+  const resource = parts[1] || '';
+
+  if (resource === 'ws') {
+    if ((req.headers.get('upgrade') || '').toLowerCase() !== 'websocket') {
+      return fail(400, 'E_VALIDATION', '需要 WebSocket 升级');
+    }
+    const id = env.ROOM.idFromName(`owner:${ownerId}`);
+    const stub = env.ROOM.get(id);
+    const roomReq = new Request(`https://room.internal/ws?ownerId=${encodeURIComponent(ownerId)}`, {
+      method: 'GET',
+      headers: { Upgrade: 'websocket' },
+    });
+    return stub.fetch(roomReq);
+  }
+
+  if (resource === 'overview' && method === 'GET') {
+    const devices = (await env.DB.prepare(`SELECT * FROM devices WHERE owner_id = ?`).bind(ownerId).all<any>()).results || [];
+    const onlineDevices = devices.filter((d) => d.last_seen_at && Date.now() - Date.parse(d.last_seen_at) <= 90 * 1000).length;
+    const accounts = (await env.DB.prepare(`SELECT status, COUNT(*) AS c FROM accounts WHERE owner_id = ? AND enabled = 1 GROUP BY status`).bind(ownerId).all<any>()).results || [];
+    const accountCounts: Record<string, number> = {};
+    let accountTotal = 0;
+    for (const r of accounts) {
+      accountCounts[r.status] = Number(r.c) || 0;
+      accountTotal += Number(r.c) || 0;
+    }
+    const jobCountsRows = (await env.DB.prepare(`SELECT status, COUNT(*) AS c FROM jobs WHERE owner_id = ? GROUP BY status`).bind(ownerId).all<any>()).results || [];
+    const jobCounts: Record<string, number> = {};
+    for (const r of jobCountsRows) jobCounts[r.status] = Number(r.c) || 0;
+    const activeBatches = await env.DB.prepare(
+      `SELECT COUNT(*) AS c FROM batches WHERE owner_id = ? AND status IN ('QUEUED','RUNNING')`
+    )
+      .bind(ownerId)
+      .first<any>();
+    return json({
+      ok: true,
+      overview: {
+        devices: { total: devices.length, online: onlineDevices },
+        accounts: { total: accountTotal, statuses: accountCounts },
+        jobs: { statuses: jobCounts },
+        batches: { active: Number(activeBatches?.c || 0) },
+        platforms: PLATFORMS,
+      },
+    });
+  }
+
+  if (resource === 'devices') {
+    if (parts.length === 2 && method === 'GET') {
+      const rows = (await env.DB.prepare(`SELECT * FROM devices WHERE owner_id = ? ORDER BY created_at DESC`).bind(ownerId).all<any>()).results || [];
+      const accounts = (await env.DB.prepare(`SELECT device_id, platform, status FROM accounts WHERE owner_id = ? AND enabled = 1`).bind(ownerId).all<any>()).results || [];
+      const list = rows.map((d) => {
+        const own = accounts.filter((a) => a.device_id === d.id);
+        return { ...deviceView(d), accounts: own.length, onlineAccounts: own.filter((a) => a.status === 'ONLINE').length };
+      });
+      return json({ ok: true, devices: list });
+    }
+    if (parts.length === 3 && parts[2] === 'pairing-code' && method === 'POST') {
+      const body = await readJson<{ expiresInSec?: number }>(req).catch(() => ({}));
+      const ttl = clampInt(body.expiresInSec, 60, 900, 600);
+      const code = encodePairingCode();
+      const codeHash = await sha256Hex(`streamx-pair:${normalizePairingCode(code)}`);
+      const now = nowIso();
+      const expiresAt = addMs(ttl * 1000);
+      await env.DB.prepare(
+        `INSERT INTO pairing_codes (id, owner_id, code_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`
+      )
+        .bind(newIdSafe('pair'), ownerId, codeHash, expiresAt, now)
+        .run();
+      return json({ ok: true, code, expiresAt, ttl });
+    }
+    if (parts.length === 3 && method === 'PATCH') {
+      const deviceId = parts[2];
+      const existing = await env.DB.prepare(`SELECT * FROM devices WHERE id = ? AND owner_id = ?`).bind(deviceId, ownerId).first<any>();
+      if (!existing) return fail(404, 'E_NOT_FOUND', '设备不存在');
+      const body = await readJson<any>(req);
+      const current = getDeviceSettings(existing);
+      const nextSettings = { ...current };
+      if (body.settings && typeof body.settings === 'object') {
+        if (body.settings.maxConcurrent !== undefined) nextSettings.maxConcurrent = clampInt(body.settings.maxConcurrent, 1, 4, current.maxConcurrent);
+        if (body.settings.intervalMin !== undefined) nextSettings.intervalMin = clampInt(body.settings.intervalMin, 30, 300, current.intervalMin);
+        if (body.settings.intervalMax !== undefined) nextSettings.intervalMax = clampInt(body.settings.intervalMax, 30, 600, current.intervalMax);
+        if (nextSettings.intervalMax < nextSettings.intervalMin) nextSettings.intervalMax = nextSettings.intervalMin;
+      }
+      const name = body.name !== undefined ? String(body.name || '').trim().slice(0, 60) || existing.name : existing.name;
+      await env.DB.prepare(`UPDATE devices SET name = ?, settings_json = ?, updated_at = ? WHERE id = ? AND owner_id = ?`)
+        .bind(name, JSON.stringify(nextSettings), nowIso(), deviceId, ownerId)
+        .run();
+      await notifyOwner(env, ownerId, 'devices', deviceId);
+      const row = await env.DB.prepare(`SELECT * FROM devices WHERE id = ?`).bind(deviceId).first<any>();
+      return json({ ok: true, device: deviceView(row) });
+    }
+    if (parts.length === 3 && method === 'DELETE') {
+      const deviceId = parts[2];
+      const existing = await env.DB.prepare(`SELECT * FROM devices WHERE id = ? AND owner_id = ?`).bind(deviceId, ownerId).first<any>();
+      if (!existing) return fail(404, 'E_NOT_FOUND', '设备不存在');
+      const active = await env.DB.prepare(
+        `SELECT COUNT(*) AS c FROM jobs WHERE device_id = ? AND status IN ('ASSIGNED','OPENING','UPLOADING','FILLING','SUBMITTING','VERIFYING')`
+      )
+        .bind(deviceId)
+        .first<any>();
+      if (Number(active?.c || 0) > 0) return fail(409, 'E_CONFLICT', '设备仍有执行中的任务，暂不能移除');
+      await env.DB.prepare(`DELETE FROM pairing_codes WHERE used_by_device = ?`).bind(deviceId).run().catch(() => undefined);
+      await env.DB.prepare(`DELETE FROM bind_sessions WHERE device_id = ?`).bind(deviceId).run().catch(() => undefined);
+      await env.DB.prepare(`DELETE FROM account_checks WHERE device_id = ?`).bind(deviceId).run().catch(() => undefined);
+      await env.DB.prepare(`DELETE FROM accounts WHERE device_id = ?`).bind(deviceId).run().catch(() => undefined);
+      await env.DB.prepare(`DELETE FROM devices WHERE id = ? AND owner_id = ?`).bind(deviceId, ownerId).run();
+      await notifyOwner(env, ownerId, 'devices');
+      return json({ ok: true });
+    }
+    return fail(404, 'E_NOT_FOUND', '接口不存在');
+  }
+
+  if (resource === 'accounts') {
+    if (parts.length === 2 && method === 'GET') {
+      const platform = url.searchParams.get('platform') || '';
+      const deviceId = url.searchParams.get('deviceId') || '';
+      let sql = `SELECT a.*, d.name AS device_name, d.status AS device_status, d.last_seen_at AS device_last_seen_at
+                 FROM accounts a LEFT JOIN devices d ON d.id = a.device_id WHERE a.owner_id = ?`;
+      const binds: any[] = [ownerId];
+      if (platform) {
+        sql += ` AND a.platform = ?`;
+        binds.push(platform);
+      }
+      if (deviceId) {
+        sql += ` AND a.device_id = ?`;
+        binds.push(deviceId);
+      }
+      sql += ` ORDER BY a.created_at DESC`;
+      const rows = (await env.DB.prepare(sql).bind(...binds).all<any>()).results || [];
+      const accounts = rows.map((r) => ({
+        id: r.id,
+        deviceId: r.device_id,
+        deviceName: r.device_name || '',
+        deviceOnline: r.device_last_seen_at ? Date.now() - Date.parse(r.device_last_seen_at) <= 90 * 1000 : false,
+        platform: r.platform,
+        label: r.label || '',
+        targetType: r.target_type,
+        targetId: r.target_id || '',
+        targetName: r.target_name || '',
+        status: r.status,
+        enabled: Number(r.enabled) === 1,
+        envId: r.env_id || null,
+        lastCheckAt: r.last_check_at,
+        lastOnlineAt: r.last_online_at,
+        lastJobAt: r.last_job_at,
+        nextAllowedAt: r.next_allowed_at,
+        lastError: r.last_error,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+      }));
+      return json({ ok: true, accounts });
+    }
+
+    if (parts.length === 3 && parts[2] === 'bind' && method === 'POST') {
+      const body = await readJson<any>(req);
+      const deviceId = String(body.deviceId || '');
+      const platform = String(body.platform || '');
+      const kind = body.kind === 'RELOGIN' ? 'RELOGIN' : 'BIND';
+      const label = String(body.label || '').trim().slice(0, 60);
+      if (!isPlatform(platform)) return fail(400, 'E_VALIDATION', '不支持的平台');
+      const device = await env.DB.prepare(`SELECT * FROM devices WHERE id = ? AND owner_id = ?`).bind(deviceId, ownerId).first<any>();
+      if (!device) return fail(404, 'E_NOT_FOUND', '设备不存在');
+      const now = nowIso();
+      if (kind === 'RELOGIN') {
+        const accountId = String(body.accountId || '');
+        const account = await env.DB.prepare(`SELECT * FROM accounts WHERE id = ? AND owner_id = ?`).bind(accountId, ownerId).first<any>();
+        if (!account) return fail(404, 'E_NOT_FOUND', '账号不存在');
+        if (account.platform !== platform) return fail(400, 'E_VALIDATION', '平台不匹配');
+        const active = await env.DB.prepare(
+          `SELECT id FROM bind_sessions WHERE account_id = ? AND status IN ('PENDING','OPENING','WAITING_LOGIN','DETECTED') LIMIT 1`
+        )
+          .bind(accountId)
+          .first<any>();
+        if (active) return fail(409, 'E_CONFLICT', '该账号已有进行中的绑定/重登会话');
+        const sessionId = newIdSafe('bind');
+        const expiresAt = addMs(15 * 60 * 1000);
+        await env.DB.prepare(
+          `INSERT INTO bind_sessions (id, owner_id, device_id, account_id, platform, kind, label, status, expires_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'RELOGIN', ?, 'PENDING', ?, ?, ?)`
+        )
+          .bind(sessionId, ownerId, account.device_id, accountId, platform, account.label || label, expiresAt, now, now)
+          .run();
+        await notifyOwner(env, ownerId, 'bind', account.device_id, { sessionId });
+        return json({ ok: true, bindSession: { id: sessionId, kind: 'RELOGIN', platform, accountId, status: 'PENDING', expiresAt } }, 201);
+      }
+      const accountCount = await env.DB.prepare(`SELECT COUNT(*) AS c FROM accounts WHERE device_id = ?`).bind(deviceId).first<any>();
+      if (Number(accountCount?.c || 0) >= 30) return fail(409, 'E_CONFLICT', '该设备绑定的账号数量已达上限（30）');
+      const sessionId = newIdSafe('bind');
+      const expiresAt = addMs(15 * 60 * 1000);
+      await env.DB.prepare(
+        `INSERT INTO bind_sessions (id, owner_id, device_id, platform, kind, label, status, expires_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'BIND', ?, 'PENDING', ?, ?, ?)`
+      )
+        .bind(sessionId, ownerId, deviceId, platform, label, expiresAt, now, now)
+        .run();
+      await notifyOwner(env, ownerId, 'bind', deviceId, { sessionId });
+      return json({ ok: true, bindSession: { id: sessionId, kind: 'BIND', platform, label, status: 'PENDING', expiresAt } }, 201);
+    }
+
+    if (parts.length === 3 && parts[2] === 'bind-sessions' && method === 'GET') {
+      // 兼容路径（实际使用 /api/bind-sessions）
+    }
+
+    if (parts.length === 3 && method === 'PATCH') {
+      const accountId = parts[2];
+      const existing = await env.DB.prepare(`SELECT * FROM accounts WHERE id = ? AND owner_id = ?`).bind(accountId, ownerId).first<any>();
+      if (!existing) return fail(404, 'E_NOT_FOUND', '账号不存在');
+      const body = await readJson<any>(req);
+      const label = body.label !== undefined ? String(body.label || '').trim().slice(0, 60) : existing.label;
+      const enabled = body.enabled !== undefined ? (body.enabled ? 1 : 0) : existing.enabled;
+      await env.DB.prepare(`UPDATE accounts SET label = ?, enabled = ?, updated_at = ? WHERE id = ? AND owner_id = ?`)
+        .bind(label, enabled, nowIso(), accountId, ownerId)
+        .run();
+      await notifyOwner(env, ownerId, 'accounts', existing.device_id);
+      return json({ ok: true });
+    }
+
+    if (parts.length === 3 && method === 'DELETE') {
+      const accountId = parts[2];
+      const existing = await env.DB.prepare(`SELECT * FROM accounts WHERE id = ? AND owner_id = ?`).bind(accountId, ownerId).first<any>();
+      if (!existing) return fail(404, 'E_NOT_FOUND', '账号不存在');
+      const active = await env.DB.prepare(
+        `SELECT COUNT(*) AS c FROM jobs WHERE account_id = ? AND status IN ('ASSIGNED','OPENING','UPLOADING','FILLING','SUBMITTING','VERIFYING')`
+      )
+        .bind(accountId)
+        .first<any>();
+      if (Number(active?.c || 0) > 0) return fail(409, 'E_CONFLICT', '账号仍有执行中的任务，暂不能删除');
+      await env.DB.prepare(`UPDATE bind_sessions SET status = 'CANCELLED', updated_at = ? WHERE account_id = ? AND status IN ('PENDING','OPENING','WAITING_LOGIN','DETECTED')`)
+        .bind(nowIso(), accountId)
+        .run();
+      await env.DB.prepare(`DELETE FROM account_checks WHERE account_id = ?`).bind(accountId).run();
+      await env.DB.prepare(`DELETE FROM accounts WHERE id = ? AND owner_id = ?`).bind(accountId, ownerId).run();
+      await notifyOwner(env, ownerId, 'accounts', existing.device_id);
+      return json({ ok: true });
+    }
+
+    if (parts.length === 4 && parts[3] === 'check' && method === 'POST') {
+      const accountId = parts[2];
+      const account = await env.DB.prepare(`SELECT * FROM accounts WHERE id = ? AND owner_id = ?`).bind(accountId, ownerId).first<any>();
+      if (!account) return fail(404, 'E_NOT_FOUND', '账号不存在');
+      const active = await env.DB.prepare(
+        `SELECT id FROM account_checks WHERE account_id = ? AND status IN ('PENDING','RUNNING') LIMIT 1`
+      )
+        .bind(accountId)
+        .first<any>();
+      if (active) return fail(409, 'E_CONFLICT', '该账号已有进行中的检测');
+      const now = nowIso();
+      const checkId = newIdSafe('chk');
+      await env.DB.prepare(
+        `INSERT INTO account_checks (id, owner_id, account_id, device_id, platform, status, requested_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?)`
+      )
+        .bind(checkId, ownerId, accountId, account.device_id, account.platform, now, now)
+        .run();
+      await env.DB.prepare(`UPDATE accounts SET status = 'CHECKING', updated_at = ? WHERE id = ?`).bind(now, accountId).run();
+      await notifyOwner(env, ownerId, 'accounts', account.device_id, { checkId });
+      return json({ ok: true, check: { id: checkId, status: 'PENDING' } }, 201);
+    }
+
+    if (parts.length === 4 && parts[3] === 'relogin' && method === 'POST') {
+      // 转交绑定会话创建逻辑
+      const accountId = parts[2];
+      const account = await env.DB.prepare(`SELECT * FROM accounts WHERE id = ? AND owner_id = ?`).bind(accountId, ownerId).first<any>();
+      if (!account) return fail(404, 'E_NOT_FOUND', '账号不存在');
+      const active = await env.DB.prepare(
+        `SELECT id FROM bind_sessions WHERE account_id = ? AND status IN ('PENDING','OPENING','WAITING_LOGIN','DETECTED') LIMIT 1`
+      )
+        .bind(accountId)
+        .first<any>();
+      if (active) return fail(409, 'E_CONFLICT', '该账号已有进行中的重新登录会话');
+      const now = nowIso();
+      const sessionId = newIdSafe('bind');
+      const expiresAt = addMs(15 * 60 * 1000);
+      await env.DB.prepare(
+        `INSERT INTO bind_sessions (id, owner_id, device_id, account_id, platform, kind, label, status, expires_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'RELOGIN', ?, 'PENDING', ?, ?, ?)`
+      )
+        .bind(sessionId, ownerId, account.device_id, accountId, account.platform, account.label || '', expiresAt, now, now)
+        .run();
+      await notifyOwner(env, ownerId, 'bind', account.device_id, { sessionId });
+      return json({ ok: true, bindSession: { id: sessionId, kind: 'RELOGIN', platform: account.platform, accountId, status: 'PENDING', expiresAt } }, 201);
+    }
+
+    return fail(404, 'E_NOT_FOUND', '接口不存在');
+  }
+
+  if (resource === 'bind-sessions') {
+    if (parts.length === 2 && method === 'GET') {
+      const rows = (await env.DB.prepare(
+        `SELECT b.*, d.name AS device_name FROM bind_sessions b LEFT JOIN devices d ON d.id = b.device_id
+         WHERE b.owner_id = ? ORDER BY b.created_at DESC LIMIT 40`
+      )
+        .bind(ownerId)
+        .all<any>()).results || [];
+      const sessions = rows.map((b) => ({
+        id: b.id,
+        deviceId: b.device_id,
+        deviceName: b.device_name || '',
+        accountId: b.account_id,
+        platform: b.platform,
+        kind: b.kind,
+        label: b.label || '',
+        status: b.status,
+        envId: b.env_id,
+        detectedId: b.detected_id || '',
+        detectedName: b.detected_name || '',
+        targets: parseJsonSafe(b.targets_json, []),
+        error: b.error,
+        expiresAt: b.expires_at,
+        createdAt: b.created_at,
+        updatedAt: b.updated_at,
+        confirmedAt: b.confirmed_at,
+      }));
+      return json({ ok: true, bindSessions: sessions });
+    }
+    if (parts.length === 3 && method === 'GET') {
+      const row = await env.DB.prepare(`SELECT * FROM bind_sessions WHERE id = ? AND owner_id = ?`).bind(parts[2], ownerId).first<any>();
+      if (!row) return fail(404, 'E_NOT_FOUND', '绑定会话不存在');
+      return json({
+        ok: true,
+        bindSession: {
+          id: row.id,
+          deviceId: row.device_id,
+          accountId: row.account_id,
+          platform: row.platform,
+          kind: row.kind,
+          label: row.label || '',
+          status: row.status,
+          envId: row.env_id,
+          detectedId: row.detected_id || '',
+          detectedName: row.detected_name || '',
+          targets: parseJsonSafe(row.targets_json, []),
+          error: row.error,
+          expiresAt: row.expires_at,
+          createdAt: row.created_at,
+          updatedAt: row.updated_at,
+          confirmedAt: row.confirmed_at,
+        },
+      });
+    }
+    if (parts.length === 4 && parts[3] === 'confirm' && method === 'POST') {
+      const sessionId = parts[2];
+      const session = await env.DB.prepare(`SELECT * FROM bind_sessions WHERE id = ? AND owner_id = ?`).bind(sessionId, ownerId).first<any>();
+      if (!session) return fail(404, 'E_NOT_FOUND', '绑定会话不存在');
+      if (session.status !== 'DETECTED') return fail(409, 'E_CONFLICT', '当前状态不可确认（需先检测到登录身份）');
+      if (session.expires_at <= nowIso()) {
+        await env.DB.prepare(`UPDATE bind_sessions SET status = 'EXPIRED', updated_at = ? WHERE id = ?`).bind(nowIso(), sessionId).run();
+        return fail(409, 'E_CONFLICT', '绑定会话已过期');
+      }
+      const body = await readJson<any>(req).catch(() => ({}));
+      const now = nowIso();
+      const targets = parseJsonSafe<any[]>(session.targets_json, []);
+      const target = targets[0] || {};
+      const targetId = String(body.targetId || session.detected_id || target.id || '').trim().slice(0, 120);
+      const detectedName = String(body.targetName || session.detected_name || target.name || '').trim().slice(0, 120);
+      const label = String(body.label || session.label || detectedName || targetId || '未命名账号').trim().slice(0, 60);
+      const targetType = TARGET_TYPE[session.platform] || 'account';
+
+      let account: any;
+      if (session.kind === 'RELOGIN' && session.account_id) {
+        account = await env.DB.prepare(`SELECT * FROM accounts WHERE id = ? AND owner_id = ?`).bind(session.account_id, ownerId).first<any>();
+        if (!account) return fail(404, 'E_NOT_FOUND', '原账号不存在');
+        await env.DB.prepare(
+          `UPDATE accounts SET label = ?, target_id = ?, target_name = ?, status = 'ONLINE', env_id = COALESCE(?, env_id),
+           last_check_at = ?, last_online_at = ?, last_error = NULL, updated_at = ? WHERE id = ?`
+        )
+          .bind(label, targetId || account.target_id, detectedName || account.target_name, session.env_id, now, now, now, account.id)
+          .run();
+      } else {
+        if (targetId) {
+          const dup = await env.DB.prepare(
+            `SELECT id FROM accounts WHERE owner_id = ? AND device_id = ? AND platform = ? AND target_id = ? LIMIT 1`
+          )
+            .bind(ownerId, session.device_id, session.platform, targetId)
+            .first<any>();
+          if (dup && dup.id !== session.account_id) {
+            return fail(409, 'E_CONFLICT', '该平台账号已绑定到当前设备，请勿重复绑定');
+          }
+        }
+        const accountId = newIdSafe('acc');
+        await env.DB.prepare(
+          `INSERT INTO accounts (id, owner_id, device_id, platform, label, target_type, target_id, target_name, status, enabled, env_id,
+           last_check_at, last_online_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ONLINE', 1, ?, ?, ?, ?, ?)`
+        )
+          .bind(accountId, ownerId, session.device_id, session.platform, label, targetType, targetId || null, detectedName || null, session.env_id, now, now, now, now)
+          .run();
+        account = await env.DB.prepare(`SELECT * FROM accounts WHERE id = ?`).bind(accountId).first<any>();
+      }
+
+      await env.DB.prepare(
+        `UPDATE bind_sessions SET status = 'CONFIRMED', account_id = ?, label = ?, detected_id = ?, detected_name = ?,
+         confirmed_at = ?, updated_at = ? WHERE id = ?`
+      )
+        .bind(account.id, label, targetId || null, detectedName || null, now, now, sessionId)
+        .run();
+
+      // 账号恢复在线后，自动恢复因需要登录而暂停的任务
+      await resumeNeedsLoginJobs(env, ownerId, account.id);
+
+      await notifyOwner(env, ownerId, 'accounts', session.device_id, { sessionId, accountId: account.id });
+      return json({ ok: true, account: { id: account.id, platform: account.platform, label, targetId, targetName: detectedName, status: 'ONLINE', deviceId: session.device_id } });
+    }
+    if (parts.length === 4 && parts[3] === 'cancel' && method === 'POST') {
+      const sessionId = parts[2];
+      const session = await env.DB.prepare(`SELECT * FROM bind_sessions WHERE id = ? AND owner_id = ?`).bind(sessionId, ownerId).first<any>();
+      if (!session) return fail(404, 'E_NOT_FOUND', '绑定会话不存在');
+      if (['CONFIRMED', 'CANCELLED', 'EXPIRED', 'FAILED'].includes(session.status)) return json({ ok: true });
+      await env.DB.prepare(`UPDATE bind_sessions SET status = 'CANCELLED', updated_at = ? WHERE id = ?`).bind(nowIso(), sessionId).run();
+      await notifyOwner(env, ownerId, 'bind', session.device_id, { sessionId });
+      return json({ ok: true });
+    }
+    return fail(404, 'E_NOT_FOUND', '接口不存在');
+  }
+
+  if (resource === 'contents') {
+    if (parts.length === 2 && method === 'GET') {
+      const rows = (await env.DB.prepare(
+        `SELECT c.*, d.name AS device_name FROM contents c LEFT JOIN devices d ON d.id = c.device_id
+         WHERE c.owner_id = ? ORDER BY c.created_at DESC LIMIT 100`
+      )
+        .bind(ownerId)
+        .all<any>()).results || [];
+      const contents = rows.map((c) => ({
+        id: c.id,
+        deviceId: c.device_id,
+        deviceName: c.device_name || '',
+        title: c.title,
+        description: c.description || '',
+        filename: c.filename || '',
+        mime: c.mime || '',
+        size: Number(c.size) || 0,
+        hash: c.hash,
+        durationMs: c.duration_ms || null,
+        relayStatus: c.relay_status || 'NONE',
+        relayChunks: Number(c.relay_chunks) || 0,
+        createdAt: c.created_at,
+        updatedAt: c.updated_at,
+      }));
+      return json({ ok: true, contents });
+    }
+    if (parts.length === 3 && method === 'DELETE') {
+      const contentId = parts[2];
+      const content = await env.DB.prepare(`SELECT * FROM contents WHERE id = ? AND owner_id = ?`).bind(contentId, ownerId).first<any>();
+      if (!content) return fail(404, 'E_NOT_FOUND', '内容不存在');
+      const pending = await env.DB.prepare(
+        `SELECT COUNT(*) AS c FROM jobs WHERE content_id = ? AND status IN ('PENDING','ASSIGNED','OPENING','UPLOADING','FILLING','SUBMITTING','VERIFYING')`
+      )
+        .bind(contentId)
+        .first<any>();
+      if (Number(pending?.c || 0) > 0) return fail(409, 'E_CONFLICT', '该视频仍有未完成任务，暂不能删除');
+      await env.DB.prepare(`DELETE FROM contents WHERE id = ? AND owner_id = ?`).bind(contentId, ownerId).run();
+      return json({ ok: true });
+    }
+    return fail(404, 'E_NOT_FOUND', '接口不存在');
+  }
+
+  if (resource === 'batches') {
+    if (parts.length === 2 && method === 'GET') {
+      const limit = clampInt(url.searchParams.get('limit'), 1, 100, 30);
+      const rows = (await env.DB.prepare(
+        `SELECT b.*, c.title AS content_title, c.size AS content_size, c.platform AS content_platform
+         FROM batches b LEFT JOIN contents c ON c.id = b.content_id
+         WHERE b.owner_id = ? ORDER BY b.created_at DESC LIMIT ?`
+      )
+        .bind(ownerId, limit)
+        .all<any>()).results || [];
+      return json({ ok: true, batches: rows.map(batchView) });
+    }
+    if (parts.length === 2 && method === 'POST') {
+      const body = await readJson<any>(req);
+      const contentId = String(body.contentId || '');
+      const content = await env.DB.prepare(`SELECT * FROM contents WHERE id = ? AND owner_id = ?`).bind(contentId, ownerId).first<any>();
+      if (!content) return fail(404, 'E_NOT_FOUND', '视频内容不存在，请先通过本地 Agent 上传');
+      const rawTargets: any[] = Array.isArray(body.targets) ? body.targets : [];
+      const accountIds = [...new Set(rawTargets.map((t) => (typeof t === 'string' ? t : t?.accountId)).filter(Boolean))] as string[];
+      if (accountIds.length === 0) return fail(400, 'E_VALIDATION', '请至少选择一个发布账号');
+      if (accountIds.length > 50) return fail(400, 'E_VALIDATION', '单批次最多 50 个任务');
+      const accounts = (await env.DB.prepare(
+        `SELECT * FROM accounts WHERE owner_id = ? AND id IN (${accountIds.map(() => '?').join(',')})`
+      )
+        .bind(ownerId, ...accountIds)
+        .all<any>()).results || [];
+      if (accounts.length !== accountIds.length) return fail(400, 'E_VALIDATION', '包含不存在或无权访问的账号');
+      const notOnline = accounts.filter((a) => !Number(a.enabled) || a.status !== 'ONLINE');
+      if (notOnline.length > 0) {
+        return fail(409, 'E_ACCOUNT_NOT_ONLINE', `以下账号当前不在线，请先检测或重新登录：${notOnline.map((a) => a.label || a.id).join('、')}`);
+      }
+      const offsets = new Set(accounts.map((a) => a.device_id).filter((d) => d !== content.device_id));
+      if (offsets.size > 0) {
+        if (content.relay_status !== 'READY') {
+          return fail(409, 'E_CROSS_DEVICE', '跨设备发布需要先将视频临时上传到云端 R2 中转（默认关闭，可在上传时选择开启）');
+        }
+        if (!env.RELAY) return fail(409, 'E_CROSS_DEVICE', '云端未配置 R2 临时中转');
+      }
+      const options = normalizeBatchOptions(body);
+      const now = nowIso();
+      const traceId = newIdSafe('trc');
+      const rawIdem = String(body.idempotencyKey || '').trim();
+      const idem = /^[A-Za-z0-9_-]{1,64}$/.test(rawIdem) ? rawIdem : '';
+      // 幂等键映射为确定性批次 ID，避免 LIKE 查询与并发重复创建
+      const batchId = idem
+        ? `bat_${(await sha256Hex(`${ownerId}:idem:${idem}`)).slice(0, 20)}`
+        : newIdSafe('bat');
+      if (idem) {
+        const existing = await env.DB.prepare(`SELECT * FROM batches WHERE id = ? AND owner_id = ?`)
+          .bind(batchId, ownerId)
+          .first<any>();
+        if (existing) {
+          const b = await env.DB.prepare(
+            `SELECT b.*, c.title AS content_title, c.size AS content_size FROM batches b LEFT JOIN contents c ON c.id = b.content_id WHERE b.id = ?`
+          )
+            .bind(existing.id)
+            .first<any>();
+          return json({ ok: true, batch: batchView(b), duplicate: true });
+        }
+      }
+      const optionsStored = JSON.stringify({ ...options, idempotencyKey: idem || undefined });
+      const statements: any[] = [];
+      statements.push(
+        env.DB.prepare(
+          `INSERT INTO batches (id, owner_id, name, content_id, status, options_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'QUEUED', ?, ?, ?)`
+        ).bind(batchId, ownerId, options.name || content.title || '未命名发布', contentId, optionsStored, now, now)
+      );
+      accounts.forEach((account, idx) => {
+        const jobId = newIdSafe('job');
+        const expected = JSON.stringify({ targetId: account.target_id || '', targetName: account.target_name || '', label: account.label || '' });
+        statements.push(
+          env.DB.prepare(
+            `INSERT INTO jobs (id, owner_id, batch_id, content_id, account_id, device_id, platform, status, progress, step,
+             priority, attempt, max_attempts, expected_identity_json, options_json, idempotency_key, trace_id, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, '等待设备接单', ?, 0, 2, ?, ?, ?, ?, ?, ?)`
+          ).bind(
+            jobId,
+            ownerId,
+            batchId,
+            contentId,
+            account.id,
+            account.device_id,
+            account.platform,
+            100 - idx,
+            expected,
+            optionsStored,
+            `${batchId}:${account.id}`,
+            traceId,
+            now,
+            now
+          )
+        );
+      });
+      try {
+        await env.DB.batch(statements);
+      } catch (error) {
+        if (idem) {
+          const existing = await env.DB.prepare(
+            `SELECT b.*, c.title AS content_title, c.size AS content_size FROM batches b LEFT JOIN contents c ON c.id = b.content_id WHERE b.id = ?`
+          )
+            .bind(batchId)
+            .first<any>();
+          if (existing) return json({ ok: true, batch: batchView(existing), duplicate: true });
+        }
+        throw error;
+      }
+      await refreshBatch(env, batchId);
+      const batch = await env.DB.prepare(
+        `SELECT b.*, c.title AS content_title, c.size AS content_size FROM batches b LEFT JOIN contents c ON c.id = b.content_id WHERE b.id = ?`
+      )
+        .bind(batchId)
+        .first<any>();
+      const devices = [...new Set(accounts.map((a) => a.device_id))];
+      for (const d of devices) await notifyOwner(env, ownerId, 'batch', d, { batchId });
+      return json({ ok: true, batch: batchView(batch) }, 201);
+    }
+    if (parts.length === 3 && method === 'GET') {
+      const batchId = parts[2];
+      const batch = await env.DB.prepare(
+        `SELECT b.*, c.title AS content_title, c.size AS content_size FROM batches b LEFT JOIN contents c ON c.id = b.content_id WHERE b.id = ? AND b.owner_id = ?`
+      )
+        .bind(batchId, ownerId)
+        .first<any>();
+      if (!batch) return fail(404, 'E_NOT_FOUND', '批次不存在');
+      const jobs = (await env.DB.prepare(
+        `SELECT j.*, a.label AS account_label, a.target_id AS account_target_id, a.target_name AS account_target_name
+         FROM jobs j LEFT JOIN accounts a ON a.id = j.account_id WHERE j.batch_id = ? ORDER BY j.priority DESC, j.created_at ASC`
+      )
+        .bind(batchId)
+        .all<any>()).results || [];
+      return json({ ok: true, batch: batchView(batch), jobs: jobs.map(jobView) });
+    }
+    if (parts.length === 4 && parts[3] === 'cancel' && method === 'POST') {
+      const batchId = parts[2];
+      const batch = await env.DB.prepare(`SELECT * FROM batches WHERE id = ? AND owner_id = ?`).bind(batchId, ownerId).first<any>();
+      if (!batch) return fail(404, 'E_NOT_FOUND', '批次不存在');
+      const now = nowIso();
+      await env.DB.prepare(
+        `UPDATE jobs SET status = 'CANCELLED', step = '已取消', message = '用户取消', finished_at = ?, updated_at = ?
+         WHERE batch_id = ? AND owner_id = ? AND status = 'PENDING'`
+      )
+        .bind(now, now, batchId, ownerId)
+        .run();
+      const updated = await refreshBatch(env, batchId);
+      await notifyOwner(env, ownerId, 'batch', null, { batchId });
+      return json({ ok: true, batch: batchView(updated) });
+    }
+    return fail(404, 'E_NOT_FOUND', '接口不存在');
+  }
+
+  if (resource === 'jobs') {
+    if (parts.length === 2 && method === 'GET') {
+      const status = url.searchParams.get('status') || '';
+      const batchId = url.searchParams.get('batchId') || '';
+      const limit = clampInt(url.searchParams.get('limit'), 1, 200, 50);
+      let sql = `SELECT j.*, a.label AS account_label, a.target_name AS account_target_name FROM jobs j LEFT JOIN accounts a ON a.id = j.account_id WHERE j.owner_id = ?`;
+      const binds: any[] = [ownerId];
+      if (status) {
+        sql += ` AND j.status = ?`;
+        binds.push(status);
+      }
+      if (batchId) {
+        sql += ` AND j.batch_id = ?`;
+        binds.push(batchId);
+      }
+      sql += ` ORDER BY j.created_at DESC LIMIT ?`;
+      binds.push(limit);
+      const rows = (await env.DB.prepare(sql).bind(...binds).all<any>()).results || [];
+      return json({ ok: true, jobs: rows.map(jobView) });
+    }
+    if (parts.length === 3 && method === 'GET') {
+      const job = await env.DB.prepare(
+        `SELECT j.*, a.label AS account_label, a.target_name AS account_target_name, c.title AS content_title
+         FROM jobs j LEFT JOIN accounts a ON a.id = j.account_id LEFT JOIN contents c ON c.id = j.content_id
+         WHERE j.id = ? AND j.owner_id = ?`
+      )
+        .bind(parts[2], ownerId)
+        .first<any>();
+      if (!job) return fail(404, 'E_NOT_FOUND', '任务不存在');
+      const events = (await env.DB.prepare(
+        `SELECT id, level, step, message, created_at FROM job_events WHERE job_id = ? AND owner_id = ? ORDER BY created_at DESC LIMIT 200`
+      )
+        .bind(parts[2], ownerId)
+        .all<any>()).results || [];
+      const evidence = (await env.DB.prepare(
+        `SELECT id, type, mime, size, created_at FROM evidence WHERE job_id = ? AND owner_id = ? ORDER BY created_at DESC LIMIT 20`
+      )
+        .bind(parts[2], ownerId)
+        .all<any>()).results || [];
+      return json({ ok: true, job: jobView(job), events: events.reverse(), evidence });
+    }
+    if (parts.length === 4 && parts[3] === 'retry' && method === 'POST') {
+      const jobId = parts[2];
+      const job = await env.DB.prepare(`SELECT * FROM jobs WHERE id = ? AND owner_id = ?`).bind(jobId, ownerId).first<any>();
+      if (!job) return fail(404, 'E_NOT_FOUND', '任务不存在');
+      if (!['FAILED', 'NEEDS_MANUAL', 'NEEDS_LOGIN', 'UNVERIFIED'].includes(job.status)) {
+        return fail(409, 'E_CONFLICT', '当前状态不可重试');
+      }
+      if (job.status === 'NEEDS_MANUAL' || job.status === 'UNVERIFIED') {
+        const body = await readJson<any>(req).catch(() => ({}));
+        if (!body.confirm) {
+          return fail(409, 'E_CONFLICT', '该任务可能已提交到平台，请先人工确认未发布后，再携带确认参数重试，避免重复发布');
+        }
+      }
+      const account = await env.DB.prepare(`SELECT * FROM accounts WHERE id = ? AND owner_id = ?`).bind(job.account_id, ownerId).first<any>();
+      if (!account) return fail(404, 'E_NOT_FOUND', '账号不存在');
+      if (account.status !== 'ONLINE') return fail(409, 'E_ACCOUNT_NOT_ONLINE', '账号当前不在线，请先检测/重新登录');
+      if (job.attempt >= 5) return fail(409, 'E_CONFLICT', '重试次数过多，请重新创建任务');
+      const now = nowIso();
+      await env.DB.prepare(
+        `UPDATE jobs SET status = 'PENDING', progress = 0, step = '等待重试', message = NULL, error_code = NULL, error_message = NULL,
+         lease_id = NULL, lease_expires_at = NULL, not_before = ?, finished_at = NULL, updated_at = ? WHERE id = ?`
+      )
+        .bind(addMs(5000), now, jobId)
+        .run();
+      await refreshBatch(env, job.batch_id);
+      await notifyOwner(env, ownerId, 'job', job.device_id, { jobId });
+      return json({ ok: true });
+    }
+    if (parts.length === 4 && parts[3] === 'cancel' && method === 'POST') {
+      const jobId = parts[2];
+      const job = await env.DB.prepare(`SELECT * FROM jobs WHERE id = ? AND owner_id = ?`).bind(jobId, ownerId).first<any>();
+      if (!job) return fail(404, 'E_NOT_FOUND', '任务不存在');
+      if (job.status !== 'PENDING') {
+        return fail(409, 'E_CONFLICT', '只有等待中的任务可以直接取消；执行中的任务需在扩展/本地环境处理，避免重复提交');
+      }
+      const now = nowIso();
+      await env.DB.prepare(`UPDATE jobs SET status = 'CANCELLED', step = '已取消', message = '用户取消', finished_at = ?, updated_at = ? WHERE id = ?`)
+        .bind(now, now, jobId)
+        .run();
+      await refreshBatch(env, job.batch_id);
+      await notifyOwner(env, ownerId, 'job', job.device_id, { jobId });
+      return json({ ok: true });
+    }
+    return fail(404, 'E_NOT_FOUND', '接口不存在');
+  }
+
+  if (resource === 'evidence' && parts.length === 3 && method === 'GET') {
+    const row = await env.DB.prepare(`SELECT * FROM evidence WHERE id = ? AND owner_id = ?`).bind(parts[2], ownerId).first<any>();
+    if (!row) return fail(404, 'E_NOT_FOUND', '证据不存在');
+    const bin = atob(row.data_base64 || '');
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Response(bytes, {
+      status: 200,
+      headers: { 'content-type': row.mime || 'application/octet-stream', 'cache-control': 'private, max-age=3600' },
+    });
+  }
+
+  return fail(404, 'E_NOT_FOUND', '接口不存在');
+}
+
+function normalizeBatchOptions(body: any) {
+  const options = body.options && typeof body.options === 'object' ? body.options : body;
+  const title = String(options.title || '').trim().slice(0, 300);
+  const description = String(options.description || '').trim().slice(0, 10000);
+  const tags = Array.isArray(options.tags)
+    ? options.tags.map((t: any) => String(t).trim()).filter(Boolean).slice(0, 30)
+    : String(options.tags || '')
+        .split(/[,\s]+/)
+        .map((t) => t.trim())
+        .filter(Boolean)
+        .slice(0, 30);
+  const visibility = ['public', 'unlisted', 'private'].includes(options.visibility) ? options.visibility : 'public';
+  const autoPublish = options.autoPublish === undefined ? true : Boolean(options.autoPublish);
+  const name = String(body.name || options.name || '').trim().slice(0, 120);
+  return { name, title, description, tags, visibility, autoPublish };
+}
+
+function batchView(b: any) {
+  return {
+    id: b.id,
+    name: b.name,
+    contentId: b.content_id,
+    contentTitle: b.content_title || b.name,
+    contentSize: Number(b.content_size || 0),
+    status: b.status,
+    totalJobs: Number(b.total_jobs || 0),
+    successJobs: Number(b.success_jobs || 0),
+    failedJobs: Number(b.failed_jobs || 0),
+    needsManualJobs: Number(b.needs_manual_jobs || 0),
+    options: parseJsonSafe(b.options_json, {}),
+    createdAt: b.created_at,
+    startedAt: b.started_at,
+    finishedAt: b.finished_at,
+    updatedAt: b.updated_at,
+  };
+}
+
+function jobView(j: any) {
+  return {
+    id: j.id,
+    batchId: j.batch_id,
+    contentId: j.content_id,
+    contentTitle: j.content_title || '',
+    accountId: j.account_id,
+    accountLabel: j.account_label || j.account_target_name || '',
+    accountTargetId: j.account_target_id || '',
+    deviceId: j.device_id,
+    platform: j.platform,
+    status: j.status,
+    progress: Number(j.progress || 0),
+    step: j.step || '',
+    message: j.message || '',
+    attempt: Number(j.attempt || 0),
+    resultUrl: j.result_url || '',
+    errorCode: j.error_code || '',
+    errorMessage: j.error_message || '',
+    createdAt: j.created_at,
+    startedAt: j.started_at,
+    finishedAt: j.finished_at,
+    updatedAt: j.updated_at,
+  };
+}
+
+export async function resumeNeedsLoginJobs(env: Env, ownerId: string, accountId: string): Promise<number> {
+  const rows = (await env.DB.prepare(
+    `SELECT id, batch_id FROM jobs WHERE owner_id = ? AND account_id = ? AND status = 'NEEDS_LOGIN'`
+  )
+    .bind(ownerId, accountId)
+    .all<any>()).results || [];
+  if (rows.length === 0) return 0;
+  const now = nowIso();
+  const notBefore = addMs(5000 + Math.floor(Math.random() * 10000));
+  for (const row of rows) {
+    await env.DB.prepare(
+      `UPDATE jobs SET status = 'PENDING', step = '等待重新登录后继续', message = NULL, error_code = NULL, error_message = NULL,
+       not_before = ?, updated_at = ? WHERE id = ? AND status = 'NEEDS_LOGIN'`
+    )
+      .bind(notBefore, now, row.id)
+      .run();
+  }
+  const batchIds = [...new Set(rows.map((r) => r.batch_id))];
+  for (const batchId of batchIds) await refreshBatch(env, batchId);
+  return rows.length;
+}

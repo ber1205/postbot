@@ -1,0 +1,326 @@
+import http from 'node:http';
+import { APP_NAME, AGENT_VERSION, EXTENSION_WAIT_CAP_MS, PLATFORM_LOGIN_URLS } from './constants.js';
+import { renderBootstrapPage, renderLocalPage } from './ui.js';
+import { contentPublicView, removeLocalContent, saveUploadedContent, serveMedia, uploadRelay, cleanupRelay } from './media.js';
+import { CloudError } from './cloud.js';
+
+const MAX_JSON_BYTES = 6 * 1024 * 1024;
+
+function isAllowedOrigin(origin) {
+  if (!origin) return '';
+  if (origin === 'https://streamx.cc.cd') return origin;
+  if (/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) return origin;
+  if (/^https:\/\/([a-z0-9-]+\.)?streamx\.cc\.cd$/.test(origin)) return origin;
+  return '';
+}
+
+function corsHeaders(req, wildcard = false) {
+  const origin = req.headers.origin || '';
+  const allow = wildcard ? '*' : isAllowedOrigin(origin) || origin || '*';
+  return {
+    'access-control-allow-origin': allow,
+    'access-control-allow-methods': 'GET,POST,PUT,PATCH,DELETE,HEAD,OPTIONS',
+    'access-control-allow-headers': 'content-type, x-streamx-local, x-streamx-env-id, x-streamx-env-secret, range',
+    'access-control-allow-private-network': 'true',
+    'access-control-max-age': '600',
+    vary: 'Origin',
+  };
+}
+
+function sendJson(req, res, status, data, options = {}) {
+  const headers = {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    ...corsHeaders(req, options.wildcard),
+  };
+  const body = JSON.stringify(data);
+  res.writeHead(status, { ...headers, 'content-length': Buffer.byteLength(body) });
+  res.end(body);
+}
+
+function readJsonBody(req, limit = MAX_JSON_BYTES) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new CloudError('请求体过大', 413, 'E_TOO_LARGE'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('error', reject);
+    req.on('end', () => {
+      if (!chunks.length) return resolve({});
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {
+        reject(new CloudError('请求体不是有效 JSON', 400, 'E_BAD_JSON'));
+      }
+    });
+  });
+}
+
+function sendHtml(req, res, status, html) {
+  const headers = {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    ...corsHeaders(req),
+  };
+  res.writeHead(status, { ...headers, 'content-length': Buffer.byteLength(html) });
+  res.end(html);
+}
+
+function sendError(req, res, error, wildcard = false) {
+  const status = Number(error?.status) || 500;
+  const code = error?.code || (status >= 500 ? 'E_INTERNAL' : 'E_REQUEST');
+  const message = error?.message || '请求失败';
+  sendJson(req, res, status, { ok: false, code, message }, { wildcard });
+}
+
+function envAuth(agent, req, fallbackEnvId) {
+  const envId = String(req.headers['x-streamx-env-id'] || fallbackEnvId || '').trim();
+  const secret = String(req.headers['x-streamx-env-secret'] || '').trim();
+  if (!envId || !secret) return null;
+  const env = agent.envs.getEnv(envId);
+  if (!env || env.secret !== secret) return null;
+  return env;
+}
+
+export function createServer(agent) {
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url || '/', `http://127.0.0.1:${agent.port}`);
+    const path = url.pathname;
+    const method = (req.method || 'GET').toUpperCase();
+
+    if (method === 'OPTIONS') {
+      const wildcard = path.startsWith('/local/media/') || path.startsWith('/local/extension/');
+      res.writeHead(204, corsHeaders(req, wildcard));
+      res.end();
+      return;
+    }
+
+    const segments = path.split('/').filter(Boolean).map((s) => decodeURIComponent(s));
+    const wildcardCors = path.startsWith('/local/media/') || path.startsWith('/local/extension/');
+
+    try {
+      if (method === 'GET' && path === '/') {
+        sendHtml(req, res, 200, renderLocalPage());
+        return;
+      }
+      if (method === 'GET' && path === '/local/bootstrap') {
+        sendHtml(req, res, 200, renderBootstrapPage());
+        return;
+      }
+
+      if (path.startsWith('/local/media/') && (method === 'GET' || method === 'HEAD')) {
+        serveMedia(req, res, agent.store, segments[2] || '');
+        return;
+      }
+
+      // 防 CSRF：除扩展接口与媒体 GET 外，本地写操作必须带自定义头（触发预检）
+      const isExtensionApi = path.startsWith('/local/extension/');
+      if (!isExtensionApi && method !== 'GET' && method !== 'HEAD') {
+        if (req.headers['x-streamx-local'] !== '1') {
+          sendJson(req, res, 403, { ok: false, code: 'E_CSRF', message: '缺少本地请求校验头' });
+          return;
+        }
+      }
+
+      if (method === 'GET' && path === '/local/health') {
+        sendJson(req, res, 200, agent.healthPayload());
+        return;
+      }
+      if (method === 'GET' && path === '/local/status') {
+        sendJson(req, res, 200, agent.statusPayload());
+        return;
+      }
+      if (method === 'POST' && path === '/local/pair') {
+        const body = await readJsonBody(req);
+        const result = await agent.pair(body.code, body.name, body.cloudUrl);
+        sendJson(req, res, 200, result);
+        return;
+      }
+      if (method === 'POST' && path === '/local/unpair') {
+        agent.unpair();
+        sendJson(req, res, 200, { ok: true });
+        return;
+      }
+      if (method === 'GET' && path === '/local/contents') {
+        const contents = Object.values(agent.store.state.contents)
+          .map(contentPublicView)
+          .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+        sendJson(req, res, 200, { ok: true, contents });
+        return;
+      }
+      if (method === 'POST' && path === '/local/contents') {
+        const content = await saveUploadedContent(agent, req, url);
+        sendJson(req, res, 201, { ok: true, content: contentPublicView(content) });
+        return;
+      }
+      if (segments[0] === 'local' && segments[1] === 'contents' && segments[2]) {
+        const contentId = segments[2];
+        if (method === 'DELETE' && segments.length === 3) {
+          const result = await removeLocalContent(agent, contentId);
+          sendJson(req, res, 200, { ok: true, ...result });
+          return;
+        }
+        if (method === 'POST' && segments[3] === 'relay' && segments.length === 4) {
+          const result = await uploadRelay(agent, contentId);
+          sendJson(req, res, 200, result);
+          return;
+        }
+        if (method === 'POST' && segments[3] === 'relay' && segments[4] === 'cleanup' && segments.length === 5) {
+          const result = await cleanupRelay(agent, contentId);
+          sendJson(req, res, 200, result);
+          return;
+        }
+      }
+      if (method === 'POST' && path === '/local/install/chrome') {
+        agent.triggerChromeInstall();
+        sendJson(req, res, 200, { ok: true, started: true });
+        return;
+      }
+      if (method === 'POST' && path === '/local/install/extension') {
+        agent.triggerExtensionInstall();
+        sendJson(req, res, 200, { ok: true, started: true });
+        return;
+      }
+
+      // ===== 扩展本地协议 =====
+      if (path === '/local/extension/hello' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const env = envAuth(agent, req, body.envId);
+        if (!env) {
+          sendJson(req, res, 401, { ok: false, code: 'E_ENV_AUTH', message: '环境凭证无效' }, { wildcard: true });
+          return;
+        }
+        agent.envs.markExtensionConnected(env.envId, body);
+        sendJson(
+          req,
+          res,
+          200,
+          {
+            ok: true,
+            envId: env.envId,
+            platform: env.platform || '',
+            loginUrl: PLATFORM_LOGIN_URLS[env.platform] || '',
+            cloudUrl: agent.store.cloudUrl,
+            heartbeatSeconds: 20,
+          },
+          { wildcard: true }
+        );
+        return;
+      }
+
+      if (path === '/local/extension/heartbeat' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const env = envAuth(agent, req, body.envId);
+        if (!env) {
+          sendJson(req, res, 401, { ok: false, code: 'E_ENV_AUTH', message: '环境凭证无效' }, { wildcard: true });
+          return;
+        }
+        agent.envs.markExtensionConnected(env.envId, body);
+        sendJson(req, res, 200, { ok: true }, { wildcard: true });
+        return;
+      }
+
+      if (path === '/local/extension/next' && method === 'GET') {
+        const env = envAuth(agent, req, url.searchParams.get('envId'));
+        if (!env) {
+          sendJson(req, res, 401, { ok: false, code: 'E_ENV_AUTH', message: '环境凭证无效' }, { wildcard: true });
+          return;
+        }
+        const waitMs = Math.min(EXTENSION_WAIT_CAP_MS, Math.max(0, Number(url.searchParams.get('wait') || 20) * 1000));
+        const command = await agent.envs.nextCommand(env.envId, waitMs);
+        env.lastSeenAt = new Date().toISOString();
+        sendJson(req, res, 200, { ok: true, command: command || null, serverTime: new Date().toISOString() }, { wildcard: true });
+        return;
+      }
+
+      if (segments[0] === 'local' && segments[1] === 'extension' && segments[2] === 'jobs' && segments[3] && segments[4]) {
+        const jobId = segments[3];
+        const action = segments[4];
+        const body = await readJsonBody(req);
+        const env = envAuth(agent, req, body.envId);
+        if (!env) {
+          sendJson(req, res, 401, { ok: false, code: 'E_ENV_AUTH', message: '环境凭证无效' }, { wildcard: true });
+          return;
+        }
+        if (action === 'status' && method === 'POST') {
+          const result = await agent.handleExtensionJobStatus(env, jobId, body);
+          sendJson(req, res, 200, result, { wildcard: true });
+          return;
+        }
+        if (action === 'log' && method === 'POST') {
+          const result = await agent.handleExtensionJobLog(env, jobId, body);
+          sendJson(req, res, 200, result, { wildcard: true });
+          return;
+        }
+        if (action === 'evidence' && method === 'POST') {
+          const result = await agent.handleExtensionJobEvidence(env, jobId, body);
+          sendJson(req, res, 200, result, { wildcard: true });
+          return;
+        }
+      }
+
+      if (segments[0] === 'local' && segments[1] === 'extension' && segments[2] === 'checks' && segments[3] && segments[4] === 'result' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const env = envAuth(agent, req, body.envId);
+        if (!env) {
+          sendJson(req, res, 401, { ok: false, code: 'E_ENV_AUTH', message: '环境凭证无效' }, { wildcard: true });
+          return;
+        }
+        const result = await agent.handleExtensionCheckResult(env, segments[3], body);
+        sendJson(req, res, 200, result, { wildcard: true });
+        return;
+      }
+
+      if (path === '/local/extension/bind/result' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const env = envAuth(agent, req, body.envId);
+        if (!env) {
+          sendJson(req, res, 401, { ok: false, code: 'E_ENV_AUTH', message: '环境凭证无效' }, { wildcard: true });
+          return;
+        }
+        const result = await agent.handleExtensionBindResult(env, body);
+        sendJson(req, res, 200, result, { wildcard: true });
+        return;
+      }
+
+      if (segments[0] === 'local' && segments[1] === 'extension' && segments[2] === 'bind' && segments[3] && method === 'GET') {
+        const env = envAuth(agent, req, url.searchParams.get('envId'));
+        if (!env) {
+          sendJson(req, res, 401, { ok: false, code: 'E_ENV_AUTH', message: '环境凭证无效' }, { wildcard: true });
+          return;
+        }
+        const result = await agent.handleExtensionBindGet(env, segments[3]);
+        sendJson(req, res, 200, result, { wildcard: true });
+        return;
+      }
+
+      sendJson(req, res, 404, { ok: false, code: 'E_NOT_FOUND', message: '接口不存在' }, { wildcard: wildcardCors });
+    } catch (error) {
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      if (!(error instanceof CloudError) && !(error && error.status)) {
+        agent.log(`本地接口错误 ${method} ${path}: ${error?.stack || error}`);
+      }
+      sendError(req, res, error, wildcardCors);
+    }
+  });
+
+  server.on('clientError', (err, socket) => {
+    try {
+      socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+    } catch {
+      /* ignore */
+    }
+  });
+
+  return server;
+}

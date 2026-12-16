@@ -1,168 +1,236 @@
 /**
- * 控制面 HTTP 客户端。所有请求只发往本地 127.0.0.1。
+ * 本地 StreamX Agent 协议客户端。
+ * 扩展只与本机 http://127.0.0.1:17892 通信，由 Agent 统一转发云端并校验权限。
  */
-import type { AgentConfig } from './config';
+import { normalizeBaseUrl, type EnvConfig } from './config';
 
-export interface ClaimedJob {
+export interface JobAccount {
   id: string;
-  traceId: string;
-  platform: string;
-  contentId: string;
-  videoUrl: string;
-  mediaType: string;
-  title: string;
-  description: string;
-  coverUrl?: string | null;
-  target?: { type?: string; id?: string; name?: string };
-  options: { autoPublish?: boolean; visibility?: string; tags?: string[] };
-  timeoutMs: number;
-  attempt: number;
+  label?: string;
+  targetType?: string;
+  targetId?: string;
+  targetName?: string;
+  envId?: string;
+  status?: string;
 }
 
-export interface AccountCheck {
+export interface JobContent {
+  id: string;
+  title: string;
+  description?: string;
+  filename: string;
+  mime: string;
+  size: number;
+  durationMs?: number | null;
+  hash?: string;
+}
+
+export interface JobPayload {
+  id: string;
+  batchId?: string;
+  platform: string;
+  attempt?: number;
+  leaseId?: string;
+  traceId?: string;
+  timeoutMs?: number;
+  content: JobContent;
+  account: JobAccount;
+  options?: {
+    autoPublish?: boolean;
+    visibility?: string;
+    tags?: string[];
+    [key: string]: any;
+  };
+  expectedIdentity?: {
+    handle?: string;
+    targetId?: string;
+    targetName?: string;
+    [key: string]: any;
+  };
+}
+
+export interface BindCommand {
+  type: 'BIND';
+  envId?: string;
+  sessionId: string;
+  kind?: string;
+  platform: string;
+  label?: string;
+  loginUrl?: string;
+  account?: { id: string } | null;
+  expiresAt?: string;
+}
+
+export interface CheckCommand {
+  type: 'CHECK';
+  envId?: string;
   checkId: string;
   accountId: string;
   platform: string;
-  targetType?: string;
-  attempt: number;
-  maxAttempts: number;
+  label?: string;
+  targetId?: string;
+  targetName?: string;
 }
 
-export interface CheckResultPayload {
-  status: 'ONLINE' | 'NEEDS_LOGIN' | 'INCONCLUSIVE';
-  displayName?: string;
-  targets?: Array<{ type?: string; id?: string; name?: string; avatar?: string }>;
-  errorCode?: string;
-  errorMessage?: string;
-  logs?: string[];
+export interface JobCommand {
+  type: 'JOB';
+  envId?: string;
+  jobId?: string;
+  job: JobPayload;
+  mediaUrl: string;
+  loginUrl?: string;
 }
 
-function headers(config: AgentConfig, withJson = true): Record<string, string> {
+export type ExtensionCommand = BindCommand | CheckCommand | JobCommand;
+
+export interface BindSession {
+  id: string;
+  status: string;
+  kind?: string;
+  platform?: string;
+  label?: string;
+  accountId?: string | null;
+  expiresAt?: string;
+  error?: string;
+  account?: {
+    id: string;
+    envId?: string;
+    platform?: string;
+    label?: string;
+    targetId?: string;
+    targetName?: string;
+  } | null;
+}
+
+function headers(env: EnvConfig, withJson = true): Record<string, string> {
   const result: Record<string, string> = {
-    'X-Profile-Id': config.profileId,
-    'X-Agent-Token': config.token,
-    'X-Agent-Instance': config.instanceId,
+    'x-streamx-env-id': env.envId,
+    'x-streamx-env-secret': env.envSecret,
   };
-  if (withJson) result['Content-Type'] = 'application/json';
+  if (withJson) result['content-type'] = 'application/json';
   return result;
 }
 
-async function request(config: AgentConfig, path: string, init: RequestInit = {}) {
-  const res = await fetch(`${config.baseUrl}${path}`, {
-    ...init,
-    headers: { ...headers(config, init.body !== undefined), ...(init.headers || {}) },
-  });
-  if (res.status === 204) return null;
-  const text = await res.text();
-  const data = text ? JSON.parse(text) : null;
-  if (!res.ok) {
-    throw Object.assign(new Error(data?.message || `HTTP ${res.status}`), {
-      code: data?.code,
-      status: res.status,
+async function request<T = any>(
+  env: EnvConfig,
+  path: string,
+  init: RequestInit = {},
+  timeoutMs = 30000
+): Promise<T> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), Math.max(1000, timeoutMs));
+  try {
+    const res = await fetch(`${normalizeBaseUrl(env.baseUrl)}${path}`, {
+      ...init,
+      signal: ctrl.signal,
+      headers: { ...headers(env, init.body !== undefined), ...(init.headers || {}) },
     });
+    const text = await res.text();
+    let data: any = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
+    }
+    if (!res.ok) {
+      throw Object.assign(new Error(data?.message || `HTTP ${res.status}`), {
+        code: data?.code || `HTTP_${res.status}`,
+        status: res.status,
+      });
+    }
+    return data as T;
+  } finally {
+    clearTimeout(timer);
   }
-  return data;
 }
 
-export async function registerAgent(config: AgentConfig, extensionVersion: string) {
-  return request(config, '/api/agent/register', {
+export async function hello(env: EnvConfig, version: string) {
+  return request(env, '/local/extension/hello', {
     method: 'POST',
-    body: JSON.stringify({
-      profileId: config.profileId,
-      token: config.token,
-      instanceId: config.instanceId,
-      extensionVersion,
-      capabilities: ['video', 'draft', 'evidence', 'check-task'],
-      protocolVersion: 1,
-    }),
+    body: JSON.stringify({ envId: env.envId, version, platform: env.platform }),
   });
 }
 
-export async function heartbeat(config: AgentConfig, payload: any) {
-  return request(config, '/api/agent/heartbeat', {
+export async function heartbeat(env: EnvConfig, version: string) {
+  return request(env, '/local/extension/heartbeat', {
     method: 'POST',
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ envId: env.envId, version, platform: env.platform }),
   });
 }
 
-export async function claim(config: AgentConfig, waitSeconds = 25): Promise<{ job: ClaimedJob } | null> {
-  return request(config, '/api/agent/claim', {
-    method: 'POST',
-    body: JSON.stringify({ maxJobs: 1, waitSeconds }),
-  });
+export async function nextCommand(
+  env: EnvConfig,
+  waitSeconds = 25
+): Promise<{ ok: boolean; command: ExtensionCommand | null }> {
+  return request(
+    env,
+    `/local/extension/next?envId=${encodeURIComponent(env.envId)}&wait=${waitSeconds}`,
+    { method: 'GET' },
+    (waitSeconds + 15) * 1000
+  );
 }
 
-export async function reportStatus(config: AgentConfig, jobId: string, payload: any) {
-  return request(config, `/api/agent/jobs/${jobId}/status`, {
+export async function reportStatus(env: EnvConfig, jobId: string, payload: Record<string, any>) {
+  return request(env, `/local/extension/jobs/${encodeURIComponent(jobId)}/status`, {
     method: 'POST',
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ ...payload, envId: env.envId }),
   });
 }
 
 export async function reportLog(
-  config: AgentConfig,
+  env: EnvConfig,
   jobId: string,
   level: string,
   step: string,
-  message: string
+  message: string,
+  detail?: any
 ) {
-  return request(config, `/api/agent/jobs/${jobId}/log`, {
+  return request(env, `/local/extension/jobs/${encodeURIComponent(jobId)}/log`, {
     method: 'POST',
-    body: JSON.stringify({ level, step, message }),
+    body: JSON.stringify({ envId: env.envId, level, step, message, detail }),
   });
 }
 
 export async function reportEvidence(
-  config: AgentConfig,
+  env: EnvConfig,
   jobId: string,
   type: string,
   mime: string,
   dataBase64: string
 ) {
-  return request(config, `/api/agent/jobs/${jobId}/evidence`, {
+  return request(env, `/local/extension/jobs/${encodeURIComponent(jobId)}/evidence`, {
     method: 'POST',
-    body: JSON.stringify({ type, mime, dataBase64 }),
-  });
-}
-
-export async function reportAccount(config: AgentConfig, payload: any) {
-  return request(config, '/api/agent/accounts/report', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
-}
-
-/** 显式领取账号检测任务，避免依赖心跳批量触发 */
-export async function claimCheck(
-  config: AgentConfig,
-  waitSeconds = 20
-): Promise<{ check: AccountCheck } | null> {
-  return request(config, '/api/agent/checks/claim', {
-    method: 'POST',
-    body: JSON.stringify({ waitSeconds }),
+    body: JSON.stringify({ envId: env.envId, type, mime, dataBase64 }),
   });
 }
 
 export async function reportCheckResult(
-  config: AgentConfig,
+  env: EnvConfig,
   checkId: string,
-  payload: CheckResultPayload
+  payload: Record<string, any>
 ) {
-  return request(config, `/api/agent/checks/${checkId}/result`, {
+  return request(env, `/local/extension/checks/${encodeURIComponent(checkId)}/result`, {
     method: 'POST',
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ ...payload, envId: env.envId }),
   });
 }
 
-export async function reportCheckEvidence(
-  config: AgentConfig,
-  checkId: string,
-  type: string,
-  mime: string,
-  dataBase64: string
-) {
-  return request(config, `/api/agent/checks/${checkId}/evidence`, {
+export async function reportBindResult(env: EnvConfig, payload: Record<string, any>) {
+  return request(env, '/local/extension/bind/result', {
     method: 'POST',
-    body: JSON.stringify({ type, mime, dataBase64 }),
+    body: JSON.stringify({ ...payload, envId: env.envId }),
   });
+}
+
+export async function getBindSession(
+  env: EnvConfig,
+  sessionId: string
+): Promise<{ ok: boolean; bindSession: BindSession | null }> {
+  return request(
+    env,
+    `/local/extension/bind/${encodeURIComponent(sessionId)}?envId=${encodeURIComponent(env.envId)}`,
+    { method: 'GET' }
+  );
 }

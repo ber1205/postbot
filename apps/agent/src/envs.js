@@ -1,0 +1,340 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { IDLE_ENV_MIN_MS, IDLE_ENV_MAX_MS, PLATFORM_LOGIN_URLS } from './constants.js';
+import { randomId } from './store.js';
+import {
+  ensureChrome,
+  ensureExtension,
+  getFreePort,
+  launchChrome,
+  killChromePid,
+  waitForCdp,
+  navigateUrl,
+  minimizeWindow,
+  bringToFront,
+} from './chrome.js';
+
+function randomSecret() {
+  return crypto.randomBytes(24).toString('base64url');
+}
+
+export class EnvManager {
+  constructor(agent) {
+    this.agent = agent;
+    this.runtime = new Map();
+    this.launching = new Map();
+  }
+
+  get store() {
+    return this.agent.store;
+  }
+
+  getEnv(envId) {
+    return this.store.state.envs[envId] || null;
+  }
+
+  getEnvForAccount(accountId) {
+    const envId = this.store.state.accountEnvs[accountId];
+    if (envId && this.store.state.envs[envId]) return this.store.state.envs[envId];
+    const found = Object.values(this.store.state.envs).find((e) => e.accountId === accountId);
+    return found || null;
+  }
+
+  getRuntime(envId) {
+    let rt = this.runtime.get(envId);
+    if (!rt) {
+      rt = { child: null, queue: [], waiters: [], activeJobs: new Set(), launching: false };
+      this.runtime.set(envId, rt);
+    }
+    return rt;
+  }
+
+  createEnv({ envId, accountId, platform, label }) {
+    const id = envId || randomId('env', 8);
+    const existing = this.store.state.envs[id];
+    if (existing) {
+      if (platform && !existing.platform) existing.platform = platform;
+      if (label) existing.label = label;
+      if (accountId && !existing.accountId) existing.accountId = accountId;
+      this.store.save();
+      return existing;
+    }
+    const now = new Date().toISOString();
+    const env = {
+      envId: id,
+      secret: randomSecret(),
+      accountId: accountId || null,
+      platform: platform || '',
+      label: label || '',
+      profileDir: path.join(this.store.envsDir, id),
+      running: false,
+      pid: null,
+      debugPort: null,
+      extensionVersion: '',
+      activeBind: null,
+      pendingCheck: null,
+      lastUsedAt: now,
+      lastSeenAt: null,
+      createdAt: now,
+      idleMs: IDLE_ENV_MIN_MS + Math.floor(Math.random() * (IDLE_ENV_MAX_MS - IDLE_ENV_MIN_MS)),
+    };
+    this.store.state.envs[id] = env;
+    if (accountId) this.store.state.accountEnvs[accountId] = id;
+    this.store.save();
+    return env;
+  }
+
+  touch(env) {
+    env.lastUsedAt = new Date().toISOString();
+    this.store.save();
+  }
+
+  bindEnvTemporary(sessionId, envId) {
+    this.store.state.bindEnvs[sessionId] = envId;
+    this.store.save();
+  }
+
+  getBindEnv(sessionId) {
+    const envId = this.store.state.bindEnvs[sessionId];
+    return envId ? this.getEnv(envId) : null;
+  }
+
+  async launchEnv(env, { loginUrl } = {}) {
+    const rt = this.getRuntime(env.envId);
+    if (env.running && env.pid && this.isPidAlive(env.pid)) {
+      if (loginUrl) {
+        try {
+          await navigateUrl(env.debugPort, loginUrl);
+        } catch {
+          /* ignore */
+        }
+      }
+      return env;
+    }
+    if (this.launching.has(env.envId)) return this.launching.get(env.envId);
+    const promise = (async () => {
+      const exePath = await ensureChrome(this.agent);
+      const ext = await ensureExtension(this.agent);
+      const debugPort = await getFreePort();
+      env.profileDir = path.join(this.store.envsDir, env.envId);
+      fs.mkdirSync(env.profileDir, { recursive: true });
+      const params = new URLSearchParams({
+        envId: env.envId,
+        secret: env.secret,
+        platform: env.platform || '',
+      });
+      const bootstrapUrl = `http://127.0.0.1:${this.agent.port}/local/bootstrap?${params.toString()}`;
+      const child = launchChrome({
+        exePath,
+        profileDir: env.profileDir,
+        extensionDir: ext.dir,
+        debugPort,
+        startUrl: bootstrapUrl,
+      });
+      rt.child = child;
+      env.running = true;
+      env.pid = child.pid || null;
+      env.debugPort = debugPort;
+      env.extensionVersion = ext.manifest?.version || env.extensionVersion || '';
+      env.lastUsedAt = new Date().toISOString();
+      this.store.save();
+      child.on('exit', () => {
+        env.running = false;
+        env.pid = null;
+        env.debugPort = null;
+        rt.child = null;
+        this.store.save();
+      });
+      const cdp = await waitForCdp(debugPort, 25000);
+      if (!cdp) throw new Error('Chrome 启动后调试端口未就绪');
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      // 如果扩展尚未通过 bootstrap 页面完成握手，再补一次导航
+      if (!env.extensionReady) {
+        try {
+          await navigateUrl(debugPort, bootstrapUrl);
+        } catch {
+          /* ignore */
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+      }
+      const targetUrl = loginUrl || PLATFORM_LOGIN_URLS[env.platform] || '';
+      if (targetUrl) {
+        try {
+          await navigateUrl(debugPort, targetUrl);
+        } catch {
+          /* ignore */
+        }
+      }
+      return env;
+    })();
+    this.launching.set(env.envId, promise);
+    try {
+      return await promise;
+    } finally {
+      this.launching.delete(env.envId);
+    }
+  }
+
+  async ensureEnv(options) {
+    let env = null;
+    if (options.accountId) env = this.getEnvForAccount(options.accountId);
+    if (!env && options.envId) env = this.getEnv(options.envId);
+    if (!env) {
+      env = this.createEnv({
+        envId: options.envId,
+        accountId: options.accountId,
+        platform: options.platform,
+        label: options.label,
+      });
+    } else {
+      let dirty = false;
+      if (options.accountId && !env.accountId) {
+        env.accountId = options.accountId;
+        this.store.state.accountEnvs[options.accountId] = env.envId;
+        dirty = true;
+      }
+      if (options.platform && !env.platform) {
+        env.platform = options.platform;
+        dirty = true;
+      }
+      if (options.label && options.label !== env.label) {
+        env.label = options.label;
+        dirty = true;
+      }
+      if (dirty) this.store.save();
+    }
+    await this.launchEnv(env, { loginUrl: options.loginUrl });
+    return env;
+  }
+
+  markExtensionConnected(envId, info = {}) {
+    const env = this.getEnv(envId);
+    if (!env) return null;
+    env.lastSeenAt = new Date().toISOString();
+    env.extensionReady = true;
+    if (info.version) env.extensionVersion = String(info.version).slice(0, 40);
+    if (info.platform && !env.platform) env.platform = String(info.platform).slice(0, 30);
+    this.store.save();
+    return env;
+  }
+
+  enqueueCommand(envId, command) {
+    const rt = this.getRuntime(envId);
+    const waiter = rt.waiters.shift();
+    if (waiter) {
+      clearTimeout(waiter.timer);
+      waiter.resolve({ ...command, _queuedAt: Date.now() });
+      return;
+    }
+    rt.queue.push({ ...command, _queuedAt: Date.now() });
+    if (rt.queue.length > 20) rt.queue.splice(0, rt.queue.length - 20);
+  }
+
+  nextCommand(envId, waitMs) {
+    const rt = this.getRuntime(envId);
+    if (rt.queue.length) return Promise.resolve(rt.queue.shift());
+    return new Promise((resolve) => {
+      const waiter = { resolve: null, timer: null };
+      waiter.resolve = (cmd) => resolve(cmd);
+      waiter.timer = setTimeout(() => {
+        const idx = rt.waiters.indexOf(waiter);
+        if (idx >= 0) rt.waiters.splice(idx, 1);
+        resolve(null);
+      }, waitMs);
+      rt.waiters.push(waiter);
+    });
+  }
+
+  async minimize(envId) {
+    const env = this.getEnv(envId);
+    if (!env?.debugPort) return;
+    try {
+      await minimizeWindow(env.debugPort);
+    } catch (error) {
+      this.agent.log(`最小化窗口失败（${envId}）：${error?.message || error}`);
+    }
+  }
+
+  async front(envId) {
+    const env = this.getEnv(envId);
+    if (!env?.debugPort) return;
+    try {
+      await bringToFront(env.debugPort);
+    } catch (error) {
+      this.agent.log(`置前窗口失败（${envId}）：${error?.message || error}`);
+    }
+  }
+
+  markJobActive(envId, jobId) {
+    const rt = this.getRuntime(envId);
+    rt.activeJobs.add(jobId);
+    const env = this.getEnv(envId);
+    if (env) this.touch(env);
+  }
+
+  markJobDone(envId, jobId) {
+    const rt = this.getRuntime(envId);
+    rt.activeJobs.delete(jobId);
+    const env = this.getEnv(envId);
+    if (env) this.touch(env);
+  }
+
+  isBusy(env) {
+    const rt = this.getRuntime(env.envId);
+    return rt.activeJobs.size > 0 || Boolean(env.activeBind) || Boolean(env.pendingCheck);
+  }
+
+  closeEnv(envId, reason = '') {
+    const env = this.getEnv(envId);
+    const rt = this.runtime.get(envId);
+    if (rt) {
+      for (const waiter of rt.waiters) {
+        clearTimeout(waiter.timer);
+        waiter.resolve(null);
+      }
+      rt.waiters = [];
+      rt.queue = [];
+    }
+    if (env?.pid) {
+      killChromePid(env.pid);
+    }
+    if (env) {
+      env.running = false;
+      env.pid = null;
+      env.debugPort = null;
+      env.extensionReady = false;
+      if (reason) env.lastCloseReason = reason;
+      this.store.save();
+    }
+  }
+
+  isPidAlive(pid) {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  reapIdle() {
+    const now = Date.now();
+    for (const env of Object.values(this.store.state.envs)) {
+      if (!env.running) continue;
+      if (this.isBusy(env)) continue;
+      const last = Date.parse(env.lastUsedAt || env.createdAt || 0) || 0;
+      const idleMs = Number(env.idleMs) || 240000;
+      if (now - last > idleMs) {
+        this.agent.log(`环境空闲超时，关闭 Chrome：${env.envId}（${env.platform || '-'}）`);
+        this.closeEnv(env.envId, 'idle');
+      }
+    }
+  }
+
+  closeAll() {
+    for (const env of Object.values(this.store.state.envs)) {
+      if (env.running || env.pid) this.closeEnv(env.envId, 'shutdown');
+    }
+  }
+}

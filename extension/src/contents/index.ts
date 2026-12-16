@@ -24,17 +24,50 @@ export const config: PlasmoCSConfig = {
 }
 
 import { createApp } from 'vue'
-import PostbotModal from './components/PostbotModal';
+import StreamXModal from './components/StreamXModal';
 // import 'ant-design-vue/dist/reset.css';
 
 import { handleMessage } from "./services/message.services";
 
+const STREAMX_BOOTSTRAP = (() => {
+  try {
+    const u = new URL(location.href);
+    return u.hostname === '127.0.0.1' && u.pathname === '/local/bootstrap';
+  } catch {
+    return false;
+  }
+})();
+
+if (STREAMX_BOOTSTRAP) {
+  // 本地 Agent 打开的 bootstrap 页面：保存当前环境凭证并唤醒后台循环
+  const params = new URLSearchParams(location.search);
+  const envId = params.get('envId') || '';
+  const envSecret = params.get('secret') || '';
+  const platform = params.get('platform') || '';
+  if (envId && envSecret) {
+    chrome.storage.local
+      .set({
+        streamxEnvId: envId,
+        streamxEnvSecret: envSecret,
+        streamxEnvPlatform: platform,
+        streamxLocalBase: location.origin,
+      })
+      .then(() => chrome.runtime.sendMessage({ type: 'STREAMX_ENV_READY', envId, platform }))
+      .then(() => {
+        const el = document.getElementById('streamx-boot-status');
+        if (el) el.textContent = 'StreamX 扩展环境已就绪';
+      })
+      .catch(() => undefined);
+  }
+}
+
+if (!STREAMX_BOOTSTRAP) {
 // 创建并挂载 Vue 应用到页面
-const app = createApp(PostbotModal)
+const app = createApp(StreamXModal)
 
 // 创建一个容器 div，并添加到页面 body 中
 const container = document.createElement('div')
-container.id = 'postbot-container'
+container.id = 'streamx-container'
 document.body.appendChild(container)
 
 // 将 Vue 应用挂载到刚创建的 div 上
@@ -144,3 +177,4 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
   return true;
 });
+}

@@ -1,8 +1,8 @@
 {
-  "name": "PostBot",
-  "displayName": "PostBot 内容同步助手",
-  "version": "1.1.21",
-  "description": "PostBot 内容同步助手",
+  "name": "StreamX",
+  "displayName": "StreamX 内容同步助手",
+  "version": "2.0.0",
+  "description": "StreamX 内容同步助手",
   "author": "GitCoffee Team @GitCoffee",
   "scripts": {
     "dev": "plasmo dev",

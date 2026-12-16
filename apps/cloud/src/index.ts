@@ -1,0 +1,140 @@
+/**
+ * StreamX 云端控制面 Worker 入口。
+ * - /api/auth/*  控制台登录会话
+ * - /api/agent/* 本地 Agent 设备协议
+ * - /api/*       控制台业务 API 与 WebSocket
+ * - 其余请求由静态 Assets（官网/指南/下载/控制台 SPA）处理
+ */
+import type { Env } from './env';
+import { ensureSchema } from './schema';
+import { handleAuth } from './api-auth';
+import { handleConsoleApi } from './api-console';
+import { handleAgentApi, recoverStale } from './api-agent';
+import { json } from './util';
+
+export { Room } from './room';
+
+function withSecurityHeaders(res: Response): Response {
+  const headers = new Headers(res.headers);
+  if (!headers.has('x-content-type-options')) headers.set('x-content-type-options', 'nosniff');
+  if (!headers.has('referrer-policy')) headers.set('referrer-policy', 'strict-origin-when-cross-origin');
+  if (!headers.has('x-frame-options')) headers.set('x-frame-options', 'DENY');
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
+export default {
+  async fetch(req: Request, env: Env, _ctx?: ExecutionContext): Promise<Response> {
+    const url = new URL(req.url);
+    const path = url.pathname;
+
+    if (path === '/api' || path.startsWith('/api/')) {
+      const parts = path.split('/').filter(Boolean);
+      try {
+        let res: Response;
+        if (parts[1] === 'auth') {
+          res = await handleAuth(req, env, url);
+        } else if (parts[1] === 'agent') {
+          res = await handleAgentApi(req, env, url, parts);
+        } else {
+          res = await handleConsoleApi(req, env, url, parts);
+        }
+        return withSecurityHeaders(res);
+      } catch (error: any) {
+        const status = Number(error?.status) || 500;
+        const code = status === 413 ? 'E_BODY_TOO_LARGE' : status === 400 ? 'E_VALIDATION' : 'E_INTERNAL';
+        if (status >= 500) console.error('[api] unhandled error', path, error);
+        return withSecurityHeaders(
+          json({ code, message: status >= 500 ? '服务暂时不可用，请稍后重试' : String(error?.message || '请求无效') }, status)
+        );
+      }
+    }
+
+    if (env.ASSETS) {
+      try {
+        const htmlRoutes: Record<string, string> = { '/guide': '/guide.html', '/download': '/download.html' };
+        let assetReq = req;
+        const mapped = htmlRoutes[path];
+        if (mapped && req.method === 'GET') {
+          const mappedUrl = new URL(url.toString());
+          mappedUrl.pathname = mapped;
+          assetReq = new Request(mappedUrl.toString(), req);
+        }
+        const res = await env.ASSETS.fetch(assetReq);
+        return withSecurityHeaders(res);
+      } catch (error) {
+        console.warn('[assets] fetch failed', error);
+      }
+    }
+    return new Response('StreamX', {
+      status: 200,
+      headers: { 'content-type': 'text/plain; charset=utf-8' },
+    });
+  },
+
+  async scheduled(_event: ScheduledEvent, env: Env, _ctx: ExecutionContext): Promise<void> {
+    await ensureSchema(env);
+    const now = new Date().toISOString();
+    const nowMs = Date.now();
+
+    // 过期会话、配对码、绑定会话
+    await env.DB.prepare(`DELETE FROM sessions WHERE expires_at <= ?`).bind(now).run().catch(() => undefined);
+    await env.DB.prepare(`DELETE FROM pairing_codes WHERE expires_at <= ? AND created_at <= ?`)
+      .bind(new Date(nowMs - 24 * 60 * 60 * 1000).toISOString(), now)
+      .run()
+      .catch(() => undefined);
+
+    // 过期证据（保留 7 天）与旧事件（保留 14 天），控制 D1 体积
+    const evidenceCutoff = new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const eventCutoff = new Date(nowMs - 14 * 24 * 60 * 60 * 1000).toISOString();
+    await env.DB.prepare(`DELETE FROM evidence WHERE created_at <= ?`).bind(evidenceCutoff).run().catch(() => undefined);
+    await env.DB.prepare(`DELETE FROM job_events WHERE created_at <= ?`).bind(eventCutoff).run().catch(() => undefined);
+
+    // 长时间离线的设备标记为 OFFLINE
+    const offlineCutoff = new Date(nowMs - 90 * 1000).toISOString();
+    await env.DB.prepare(
+      `UPDATE devices SET status = 'OFFLINE', updated_at = ? WHERE status = 'ONLINE' AND (last_seen_at IS NULL OR last_seen_at <= ?)`
+    )
+      .bind(now, offlineCutoff)
+      .run()
+      .catch(() => undefined);
+
+    // 离线设备上的账号标记为 OFFLINE（非人工状态）
+    await env.DB.prepare(
+      `UPDATE accounts SET status = 'OFFLINE', updated_at = ?
+       WHERE status IN ('ONLINE','CHECKING')
+         AND device_id IN (SELECT id FROM devices WHERE status = 'OFFLINE')`
+    )
+      .bind(now)
+      .run()
+      .catch(() => undefined);
+
+    // 处理租约过期的任务/绑定/检测
+    const owners = (await env.DB.prepare(`SELECT DISTINCT owner_id FROM users`).all<{ owner_id: string }>()).results || [];
+    for (const row of owners) {
+      if (row.owner_id) await recoverStale(env, row.owner_id);
+    }
+
+    // 过期的 R2 中转文件清理（如启用）
+    if (env.RELAY) {
+      try {
+        const stale = (await env.DB.prepare(
+          `SELECT content_id FROM contents WHERE relay_status IN ('UPLOADING','READY','FAILED') AND updated_at <= ? LIMIT 20`
+        )
+          .bind(new Date(nowMs - 24 * 60 * 60 * 1000).toISOString())
+          .all<{ content_id: string }>()).results || [];
+        for (const row of stale) {
+          const listed = await env.RELAY.list({ prefix: `relay/${row.content_id}/` });
+          for (const obj of listed.objects) await env.RELAY.delete(obj.key).catch(() => undefined);
+          await env.DB.prepare(
+            `UPDATE contents SET relay_status = 'DELETED', relay_chunks = 0, updated_at = ? WHERE id = ?`
+          )
+            .bind(now, row.content_id)
+            .run()
+            .catch(() => undefined);
+        }
+      } catch (error) {
+        console.warn('[scheduled] relay cleanup failed', error);
+      }
+    }
+  },
+};

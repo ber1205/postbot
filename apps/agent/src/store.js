@@ -1,0 +1,104 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+export function resolveDataDir() {
+  if (process.env.STREAMX_DATA_DIR) return path.resolve(process.env.STREAMX_DATA_DIR);
+  const home = os.homedir();
+  if (process.platform === 'win32') {
+    return path.join(process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'StreamX');
+  }
+  if (process.platform === 'darwin') {
+    return path.join(home, 'Library', 'Application Support', 'StreamX');
+  }
+  return path.join(process.env.XDG_DATA_HOME || path.join(home, '.local', 'share'), 'streamx');
+}
+
+export function randomId(prefix, bytes = 8) {
+  return `${prefix}_${crypto.randomBytes(bytes).toString('hex')}`;
+}
+
+export function sanitizeFilename(name) {
+  const base = String(name || 'video.mp4').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim();
+  return base.slice(0, 120) || 'video.mp4';
+}
+
+function emptyState() {
+  return {
+    version: 1,
+    deviceId: null,
+    deviceToken: null,
+    deviceName: '',
+    cloudUrl: process.env.STREAMX_CLOUD_URL || '',
+    pairedAt: null,
+    deviceInfo: {},
+    envs: {},
+    accountEnvs: {},
+    bindEnvs: {},
+    contents: {},
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export class Store {
+  constructor(dataDir) {
+    this.dataDir = dataDir;
+    this.path = path.join(dataDir, 'state.json');
+    this.state = emptyState();
+    this.contentsDir = path.join(dataDir, 'contents');
+    this.envsDir = path.join(dataDir, 'envs');
+    this.chromeDir = path.join(dataDir, 'chrome');
+    this.extensionDir = path.join(dataDir, 'extension');
+    this.logsDir = path.join(dataDir, 'logs');
+    this.tmpDir = path.join(dataDir, 'tmp');
+    for (const dir of [this.dataDir, this.contentsDir, this.envsDir, this.chromeDir, this.logsDir, this.tmpDir]) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    this.load();
+  }
+
+  load() {
+    try {
+      if (fs.existsSync(this.path)) {
+        const raw = JSON.parse(fs.readFileSync(this.path, 'utf8'));
+        this.state = { ...emptyState(), ...raw };
+        for (const key of ['envs', 'accountEnvs', 'bindEnvs', 'contents']) {
+          if (!this.state[key] || typeof this.state[key] !== 'object') this.state[key] = {};
+        }
+      }
+    } catch (error) {
+      const backup = `${this.path}.corrupt-${Date.now()}`;
+      try {
+        fs.renameSync(this.path, backup);
+      } catch {
+        /* ignore */
+      }
+      this.state = emptyState();
+    }
+  }
+
+  save() {
+    this.state.updatedAt = new Date().toISOString();
+    const tmp = `${this.path}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf8');
+    fs.renameSync(tmp, this.path);
+  }
+
+  get paired() {
+    return Boolean(this.state.deviceId && this.state.deviceToken);
+  }
+
+  get cloudUrl() {
+    return (this.state.cloudUrl || process.env.STREAMX_CLOUD_URL || DEFAULT_CLOUD_FALLBACK).replace(/\/+$/, '');
+  }
+}
+
+const DEFAULT_CLOUD_FALLBACK = 'https://streamx.cc.cd';
+
+export function contentFilePath(store, content, filename) {
+  const dir = path.join(store.contentsDir, content.id);
+  fs.mkdirSync(dir, { recursive: true });
+  return path.join(dir, filename || content.filename || 'video.mp4');
+}

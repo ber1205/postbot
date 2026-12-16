@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { state } from "~contents/components/postbot.data";
+import { state } from "~contents/components/streamx.data";
 
 export const getGroupTopicPublishUrl = (groupId) => {
     const groups = state.metaInfoList?.zsxq?.groups;

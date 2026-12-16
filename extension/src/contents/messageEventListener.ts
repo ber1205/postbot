@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { POSTBOT_ACTION } from "~message/postbot.action";
+import { STREAMX_ACTION } from "~message/streamx.action";
 // import { getMetaInfoList } from "~media/meta";
 
 window.addEventListener('message', async (event) => {
@@ -47,7 +47,7 @@ const dispatchSendMessage = (request, event) => {
   console.log('dispatchSendMessage', request);
 
   switch (request.action) {
-    // case POSTBOT_ACTION.META_INFO_LIST:
+    // case STREAMX_ACTION.META_INFO_LIST:
     //     const metaInfoList = getMetaInfoList();
     //     event.source.postMessage(successResponse(request, metaInfoList));
     //     break;

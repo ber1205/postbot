@@ -1,0 +1,29 @@
+{
+  "platform": "x",
+  "version": 1,
+  "updatedAt": "2026-12-16",
+  "selectors": {
+    "tweetTextarea": "[data-testid='tweetTextarea_0']",
+    "fileInput": "input[data-testid='fileInput']",
+    "tweetButton": "[data-testid='tweetButton']",
+    "tweetButtonInline": "[data-testid='tweetButtonInline']",
+    "accountSwitcher": "[data-testid='SideNav_AccountSwitcher_Button']",
+    "profileLink": "a[data-testid='AppTabBar_Profile_Link']",
+    "progressBar": "[role='progressbar']",
+    "toast": "[data-testid='toast']",
+    "loginForm": "input[name='text'], [data-testid='loginButton']"
+  },
+  "texts": {
+    "post": ["Post", "发帖", "发布"],
+    "sent": ["Your post was sent", "已发送", "已发布"]
+  },
+  "urls": {
+    "publish": "https://x.com/compose/post",
+    "check": "https://x.com/home",
+    "login": "https://x.com/"
+  },
+  "limits": {
+    "maxVideoBytes": 536870912,
+    "maxTextLength": 280
+  }
+}

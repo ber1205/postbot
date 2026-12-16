@@ -40,6 +40,6 @@ const initDefaultTrustedDomains = async () => {
   }
 }
 
-export const initPostBot = async () => {
+export const initStreamX = async () => {
   await initDefaultTrustedDomains();
 }

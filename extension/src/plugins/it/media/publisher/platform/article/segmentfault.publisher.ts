@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { state } from "~contents/components/postbot.data";
+import { state } from "~contents/components/streamx.data";
 
 export const segmentfaultArticlePublisher = async (data) => {
     console.log('segmentfaultArticlePublisher data', data);

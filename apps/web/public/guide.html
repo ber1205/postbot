@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>使用指南 · StreamX</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <nav class="site-nav">
+      <div class="container">
+        <a class="brand" href="/">
+          <span class="brand-mark">
+            <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path d="M4 7.5L10.5 12L4 16.5V7.5Z" fill="white" />
+              <path d="M12.5 8.2L18.5 12L12.5 15.8V8.2Z" fill="white" fill-opacity="0.72" />
+              <path d="M20 9.5L22 12L20 14.5V9.5Z" fill="white" fill-opacity="0.45" />
+            </svg>
+          </span>
+          StreamX
+        </a>
+        <div class="nav-links">
+          <a href="/#features">能力</a>
+          <a href="/#flow">工作方式</a>
+          <a href="/guide">使用指南</a>
+          <a href="/download">下载</a>
+        </div>
+        <a class="btn btn-primary btn-sm" href="/console/">打开控制台</a>
+      </div>
+    </nav>
+
+    <header class="page-head">
+      <div class="container">
+        <span class="eyebrow">Documentation</span>
+        <h1>StreamX 使用指南</h1>
+        <p>从启动本地 Agent 到完成一次多平台多账号发布，完整流程与状态说明。</p>
+      </div>
+    </header>
+
+    <div class="container docs-layout">
+      <aside class="docs-nav">
+        <a href="#start">1. 快速开始</a>
+        <a href="#login">2. 登录控制台</a>
+        <a href="#pair">3. 配对设备</a>
+        <a href="#bind">4. 绑定账号</a>
+        <a href="#upload">5. 上传视频</a>
+        <a href="#publish">6. 创建发布任务</a>
+        <a href="#relay">7. 跨设备中转</a>
+        <a href="#status">8. 状态说明</a>
+        <a href="#retry">9. 失败与人工兜底</a>
+        <a href="#concurrency">10. 并发与节奏</a>
+        <a href="#faq">11. 常见问题</a>
+      </aside>
+
+      <main>
+        <section class="doc-section" id="start">
+          <h2>1. 快速开始</h2>
+          <ol>
+            <li>下载 <a href="/download" style="color: var(--primary)">StreamX Agent</a> 并解压到任意目录。</li>
+            <li>运行目录下的 <code>start.bat</code>（或执行 <code>node apps/agent/src/main.js</code>），本地服务会监听 <code>http://127.0.0.1:17892</code>。</li>
+            <li>首次启动会自动下载固定版本 Chrome for Testing（131.0.6778.85）与扩展；也可使用离线完整包跳过下载。</li>
+            <li>在浏览器打开 <code>http://127.0.0.1:17892/</code> 查看 Agent 本地状态页。</li>
+            <li>打开云控制台 <a href="/console/" style="color: var(--primary)">streamx.cc.cd/console</a> 进行设备配对与账号绑定。</li>
+          </ol>
+          <div class="callout">
+            Agent 只会主动发起出站 HTTPS / WebSocket 连接，本地端口仅绑定 <code>127.0.0.1</code>，不会暴露到局域网或公网。
+          </div>
+        </section>
+
+        <section class="doc-section" id="login">
+          <h2>2. 登录控制台</h2>
+          <p>使用管理员用户名和密码登录控制台。登录成功后浏览器会获得 HttpOnly 会话 Cookie，有效期 30 天，退出登录后立即失效。</p>
+          <p>首次部署时会写入默认管理员 <code>admin</code>，初始密码 <code>admin2026</code>，建议首次登录后立即修改。</p>
+        </section>
+
+        <section class="doc-section" id="pair">
+          <h2>3. 配对设备</h2>
+          <ol>
+            <li>在控制台「设备」页点击「生成配对码」，得到 8 位一次性配对码（如 <code>ABCD-EFGH</code>），有效期默认 10 分钟。</li>
+            <li>在本地 Agent 页面（<code>http://127.0.0.1:17892/</code>）输入配对码并提交，或在命令行调用 <code>POST /local/pair</code> 接口。</li>
+            <li>配对成功后，Agent 会保存设备 ID 与设备令牌，并开始每 30 秒心跳、长轮询接收任务。</li>
+          </ol>
+          <p>每台设备拥有独立的并发与账号间隔设置，可在控制台「设备」页修改名称与参数。</p>
+        </section>
+
+        <section class="doc-section" id="bind">
+          <h2>4. 绑定账号</h2>
+          <ol>
+            <li>先在「设备」页确认目标设备在线。</li>
+            <li>在「账号」页选择设备、平台，点击「新增绑定」。</li>
+            <li>Agent 会领取绑定会话，为这笔绑定创建独立的 Chrome 环境并打开该平台登录页。</li>
+            <li>在打开的 Chrome 窗口中完成登录。扩展会自动识别当前登录身份（昵称 / 账号 ID / handle）。</li>
+            <li>控制台会显示检测到的身份，点击「确认绑定」后该账号进入 <code>ONLINE</code> 状态。</li>
+          </ol>
+          <div class="callout warn">
+            每个账号使用独立的 Chrome user-data-dir。Chrome 窗口默认后台最小化运行，仅在需要人工登录或验证时置前。
+          </div>
+          <p>账号绑定与发布完全分离：可以先批量完成多平台账号绑定，之后再按需勾选发布。</p>
+        </section>
+
+        <section class="doc-section" id="upload">
+          <h2>5. 上传视频</h2>
+          <p>推荐直接在控制台「内容」页上传：选择本机视频文件，浏览器会把视频直接发送到本机 Agent（<code>127.0.0.1:17892</code>），不会经过云端、不占用 R2。</p>
+          <ul>
+            <li>视频保存在 Agent 数据目录，云端仅保存标题、描述、大小、哈希等元数据。</li>
+            <li>支持格式以各平台要求为准，常见为 MP4 / MOV / WebM。</li>
+            <li>单文件上限 1GB（可在本地配置）；上传过程显示进度。</li>
+            <li>控制台只从本机 Agent 读取视频；平台页面内的扩展通过本地媒体通道（支持 Range）拉取视频文件。</li>
+          </ul>
+        </section>
+
+        <section class="doc-section" id="publish">
+          <h2>6. 创建发布任务</h2>
+          <ol>
+            <li>在「内容」页点击某条视频的「发布」，或在「发布任务」页新建批次。</li>
+            <li>勾选目标账号（可跨平台、跨账号；同一批次最多 50 个账号）。只有 <code>ONLINE</code> 的账号可以勾选。</li>
+            <li>填写标题、描述、标签、可见性，选择是否自动发布（关闭时仅保存草稿，取决于平台支持）。</li>
+            <li>提交后云端按账号拆分为任务（job），Agent 长轮询领取并按设备并发度执行。</li>
+            <li>在批次详情或任务列表查看每个账号的进度、日志与小尺寸截图证据。</li>
+          </ol>
+          <div class="callout">
+            账号状态为 <code>NEEDS_LOGIN</code> 时，任务会被保留；在控制台点击「重新登录」，该账号恢复 <code>ONLINE</code> 后，等待中的任务会自动恢复执行。
+          </div>
+        </section>
+
+        <section class="doc-section" id="relay">
+          <h2>7. 跨设备临时中转（可选）</h2>
+          <p>默认情况下视频不离开本机。如果你在设备 A 上传了视频，却要发布到绑定在设备 B 的账号，可以临时开启 R2 中转：</p>
+          <ol>
+            <li>在云端启用可选 R2 绑定 <code>RELAY</code>（默认不启用，零 R2 占用）。</li>
+            <li>在「内容」页点击「上传到云端中转」，Agent 将视频分片上传（每片 5MB，key 为 <code>relay/&lt;contentId&gt;/&lt;chunk&gt;</code>）。</li>
+            <li>中转状态变为 <code>READY</code> 后，即可勾选其他设备上的账号创建发布任务。未就绪时云端会拒绝并返回 <code>E_CROSS_DEVICE</code>。</li>
+            <li>任务完成后可点击「清理中转」，或由云端定时清理（24 小时后自动删除 R2 对象并标记 <code>DELETED</code>）。</li>
+          </ol>
+        </section>
+
+        <section class="doc-section" id="status">
+          <h2>8. 状态说明</h2>
+          <h3>任务状态</h3>
+          <ul>
+            <li><code>PENDING</code> 等待中；<code>ASSIGNED</code> 已分配给 Agent；</li>
+            <li><code>OPENING</code> 打开环境与页面；<code>UPLOADING</code> 上传视频；<code>FILLING</code> 填写文案；</li>
+            <li><code>SUBMITTING</code> 提交中；<code>VERIFYING</code> 校验结果；</li>
+            <li><code>SUCCESS</code> 成功；<code>FAILED</code> 失败；</li>
+            <li><code>NEEDS_MANUAL</code> 需要人工处理（验证码、选择器异常或提交结果不确定）；</li>
+            <li><code>NEEDS_LOGIN</code> 账号需要重新登录；<code>UNVERIFIED</code> 已提交但无法确认结果；</li>
+            <li><code>CANCELLED</code> 已取消。</li>
+          </ul>
+          <h3>账号状态</h3>
+          <ul>
+            <li><code>UNKNOWN</code> 未知；<code>CHECKING</code> 检测中；<code>ONLINE</code> 在线；</li>
+            <li><code>NEEDS_LOGIN</code> 需要登录；<code>CHECK_FAILED</code> 检测失败；<code>OFFLINE</code> 离线（设备离线或环境不可用）。</li>
+          </ul>
+        </section>
+
+        <section class="doc-section" id="retry">
+          <h2>9. 失败与人工兜底</h2>
+          <ul>
+            <li><code>FAILED</code>、<code>NEEDS_LOGIN</code> 可直接重试（重试前账号需为 <code>ONLINE</code>）。</li>
+            <li><code>NEEDS_MANUAL</code> 与 <code>UNVERIFIED</code> 表示可能已经提交到平台。重试时必须先人工确认未发布，并在请求中携带确认参数，系统不会自动重发。</li>
+            <li>X 平台遇到验证码、异常页面或选择器失效时默认转为 <code>NEEDS_MANUAL</code>，请人工在对应 Chrome 环境完成发布后标记处理。</li>
+            <li>任务提交阶段租约过期会自动标记为 <code>UNVERIFIED</code>，避免重复发布。</li>
+          </ul>
+        </section>
+
+        <section class="doc-section" id="concurrency">
+          <h2>10. 并发与节奏</h2>
+          <ul>
+            <li>默认每设备同时 2 个环境（可调 1–4）；</li>
+            <li>同一账号串行执行，不会同时跑两个任务；</li>
+            <li>同一账号两次发布之间默认间隔 60–180 秒随机抖动（可调范围 30–600 秒）；</li>
+            <li>任务内步骤之间有 3–10 秒随机抖动；空闲 3–5 分钟后自动关闭浏览器环境释放内存。</li>
+          </ul>
+          <div class="callout warn">
+            请遵守各平台的服务条款与发布频率限制。过快或过多的自动化操作可能触发验证码或账号限制，建议先用少量账号测试后再放量。
+          </div>
+        </section>
+
+        <section class="doc-section" id="faq">
+          <h2>11. 常见问题</h2>
+          <h3>控制台提示无法连接本地 Agent？</h3>
+          <p>确认 Agent 已启动并访问 <code>http://127.0.0.1:17892/local/health</code> 返回正常；检查浏览器是否拦截了本地网络请求。</p>
+          <h3>为什么账号显示需要重新登录？</h3>
+          <p>对应 Chrome 环境的登录态失效或被平台要求验证。在控制台点击「重新登录」，Agent 会打开该平台登录页；完成后确认身份即可，等待中的任务会自动恢复。</p>
+          <h3>如何避免重复发布？</h3>
+          <p>提交后的不确定任务不会自动重试。请在平台后台或对应 Chrome 环境中人工确认结果，再决定是否重试。</p>
+          <h3>视频会被上传到云端吗？</h3>
+          <p>不会。默认零 R2：视频只在本地 Agent 与各平台页面之间传输；只有主动开启跨设备中转时才会临时分片上传并在完成后自动清理。</p>
+          <h3>能否离线使用？</h3>
+          <p>控制台需要访问云端以管理账号与任务调度；本地 Agent 支持离线完整包，无需首次启动时下载 Chrome。</p>
+        </section>
+      </main>
+    </div>
+
+    <footer class="site-footer">
+      <div class="container">
+        <span>StreamX · 多平台多账号发布控制台</span>
+        <span>
+          <a href="/guide">使用指南</a> · <a href="/download">下载</a> · <a href="/console/">控制台</a>
+        </span>
+      </div>
+    </footer>
+  </body>
+</html>

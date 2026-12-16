@@ -1,0 +1,11 @@
+{
+  "name": "@streamx/agent",
+  "version": "0.1.2",
+  "private": true,
+  "description": "StreamX 本地执行 Agent：设备配对、本地媒体服务、多账号 Chrome 环境与扩展调度",
+  "type": "module",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "node src/main.js"
+  }
+}
