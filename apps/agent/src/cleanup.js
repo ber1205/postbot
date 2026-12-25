@@ -196,10 +196,10 @@ async function purgeLocalContent(agent, contentId, info) {
   const content = agent.store.state.contents[contentId];
   if (!content) return null;
   const dir = path.join(agent.store.contentsDir, contentId);
-  let freedBytes = 0;
+  let unlinkedBytes = 0;
   if (fs.existsSync(dir)) {
     const st = await dirStats(dir);
-    freedBytes = st.bytes;
+    unlinkedBytes = st.bytes;
     fs.rmSync(dir, { recursive: true, force: true });
   }
   // 若启用了 R2 临时中转，清理云端分片
@@ -208,7 +208,8 @@ async function purgeLocalContent(agent, contentId, info) {
   }
   await agent.cloud.markContentPurged(contentId, {
     reason: info?.reason || 'all_success',
-    freedBytes,
+    freedBytes: 0,
+    unlinkedBytes,
     copies: info?.copies || [],
   }).catch((e) => agent.log(`标记内容已清理失败（${contentId}）：${e?.message || e}`));
 
@@ -242,13 +243,95 @@ async function purgeLocalContent(agent, contentId, info) {
   delete agent.store.state.contents[contentId];
   const stats = agent.store.state.cleanupStats || (agent.store.state.cleanupStats = { totalFiles: 0, totalBytes: 0, lastAt: null, lastRun: null });
   stats.totalFiles = Number(stats.totalFiles || 0) + 1;
-  stats.totalBytes = Number(stats.totalBytes || 0) + freedBytes;
+  // 硬链接工作副本删除只减少链接数，不直接释放磁盘空间；实际释放以 ApexSlide ack 为准
+  stats.totalUnlinkedBytes = Number(stats.totalUnlinkedBytes || 0) + unlinkedBytes;
   stats.totalReleased = Number(stats.totalReleased || 0) + (content.source === 'apexslide' ? 1 : 0);
   stats.lastAt = new Date().toISOString();
   agent.store.save();
   invalidateStorageCache(agent);
-  agent.log(`已清理本地工作副本 ${contentId}（${(freedBytes / MB).toFixed(1)}MB），等待 ApexSlide 释放源文件`);
-  return { contentId, freedBytes };
+  agent.log(`已解除本地工作副本链接 ${contentId}（${(unlinkedBytes / MB).toFixed(1)}MB），等待 ApexSlide 释放源文件并回执`);
+  return { contentId, unlinkedBytes };
+}
+
+// 消费 ApexSlide 的释放回执（ack）：更新台账、统计实际释放字节并归档
+export function consumeAcks(agent, nowMs = Date.now()) {
+  const handoffDir = handoffDirOf(agent);
+  const ackDir = path.join(handoffDir, 'ack');
+  const archiveDir = path.join(ackDir, 'archive');
+  const stats = agent.store.state.cleanupStats || (agent.store.state.cleanupStats = { totalFiles: 0, totalBytes: 0, lastAt: null, lastRun: null });
+  const released = agent.store.state.releasedAssets && typeof agent.store.state.releasedAssets === 'object' ? agent.store.state.releasedAssets : (agent.store.state.releasedAssets = {});
+  let consumed = 0;
+  let diskFreedBytes = 0;
+  let unlinkedBytes = 0;
+  const names = listDirSafe(ackDir).filter((n) => n.endsWith('.json'));
+  for (const name of names) {
+    const fp = path.join(ackDir, name);
+    let ack = null;
+    try {
+      ack = JSON.parse(fs.readFileSync(fp, 'utf8').replace(/^\uFEFF/, ''));
+    } catch {
+      continue;
+    }
+    if (!ack || ack.schema !== 'apexslide.handoff.ack.v1') continue;
+    const key = safeReleaseKey(ack.asset_key);
+    if (!key) continue;
+    const diskFreed = Number(ack.disk_freed_bytes !== undefined ? ack.disk_freed_bytes : ack.freed_bytes) || 0;
+    const unlinked = Number(ack.unlinked_bytes) || 0;
+    released[key] = {
+      assetKey: key,
+      contentId: String(ack.content_id || ''),
+      status: String(ack.status || ''),
+      releaseStatus: String(ack.release_status || ''),
+      reason: String(ack.reason || ''),
+      diskFreedBytes: diskFreed,
+      unlinkedBytes: unlinked,
+      blobsReclaimed: ack.blobs_reclaimed || { files: 0, bytes: 0 },
+      manifestUpdatedAt: String(ack.manifest_updated_at || ''),
+      processedAt: String(ack.processed_at || ''),
+    };
+    consumed += 1;
+    diskFreedBytes += diskFreed;
+    unlinkedBytes += unlinked;
+    try {
+      fs.mkdirSync(archiveDir, { recursive: true });
+      fs.renameSync(fp, path.join(archiveDir, name));
+    } catch {
+    }
+  }
+  // 归档只保留 14 天，避免长期堆积
+  const archiveCutoff = nowMs - 14 * 24 * 3600 * 1000;
+  for (const name of listDirSafe(archiveDir)) {
+    const fp = path.join(archiveDir, name);
+    const st = fs.statSync(fp, { throwIfNoEntry: false });
+    if (st?.isFile() && st.mtimeMs < archiveCutoff) fs.rmSync(fp, { force: true });
+  }
+  // 保留最近 500 条释放记录
+  const keys = Object.keys(released);
+  if (keys.length > 500) {
+    keys.sort((a, b) => String(released[a].processedAt || '').localeCompare(String(released[b].processedAt || '')));
+    for (const k of keys.slice(0, keys.length - 500)) delete released[k];
+  }
+  if (consumed) {
+    stats.apexReleasedCount = Number(stats.apexReleasedCount || 0) + consumed;
+    stats.apexDiskFreedBytes = Number(stats.apexDiskFreedBytes || 0) + diskFreedBytes;
+    stats.apexUnlinkedBytes = Number(stats.apexUnlinkedBytes || 0) + unlinkedBytes;
+    stats.lastAckAt = new Date(nowMs).toISOString();
+    agent.log(`已消费 ApexSlide 释放回执 ${consumed} 条，实际释放 ${(diskFreedBytes / MB).toFixed(1)}MB`);
+  }
+  return { consumed, diskFreedBytes, unlinkedBytes };
+}
+
+// 检查发出后长时间未收到 ack 的释放请求（只告警，不删除请求文件）
+export function pendingReleases(agent, nowMs = Date.now(), staleMs = 10 * 60 * 1000) {
+  const releaseDir = path.join(handoffDirOf(agent), 'release');
+  const stale = [];
+  for (const name of listDirSafe(releaseDir).filter((n) => n.endsWith('.json'))) {
+    const fp = path.join(releaseDir, name);
+    const st = fs.statSync(fp, { throwIfNoEntry: false });
+    if (!st?.isFile() || nowMs - st.mtimeMs < staleMs) continue;
+    stale.push({ assetKey: name.replace(/\.json$/i, ''), waitingMs: nowMs - st.mtimeMs });
+  }
+  return stale;
 }
 
 async function cleanupExpiredLocal(agent) {
@@ -286,17 +369,66 @@ async function cleanupExpiredLocal(agent) {
       freedBytes += st.size;
     }
   }
-  // 临时文件 24h 过期
-  const tmpCutoff = now - 24 * 3600 * 1000;
-  for (const name of listDirSafe(agent.store.tmpDir)) {
-    const fp = path.join(agent.store.tmpDir, name);
-    const st = fs.statSync(fp, { throwIfNoEntry: false });
-    if (st?.isFile() && st.mtimeMs < tmpCutoff) {
-      fs.rmSync(fp, { force: true });
-      deletedFiles += 1;
-      freedBytes += st.size;
-    }
+  // 证据总量上限 2GB：超过时优先删除最旧的
+  const EVIDENCE_CAP = 2 * GB;
+  const evidenceFiles = listDirSafe(agent.store.evidenceDir)
+    .map((name) => ({ name, fp: path.join(agent.store.evidenceDir, name), st: fs.statSync(path.join(agent.store.evidenceDir, name), { throwIfNoEntry: false }) }))
+    .filter((x) => x.st?.isFile())
+    .sort((a, b) => a.st.mtimeMs - b.st.mtimeMs);
+  let evidenceTotal = evidenceFiles.reduce((sum, x) => sum + x.st.size, 0);
+  for (const x of evidenceFiles) {
+    if (evidenceTotal <= EVIDENCE_CAP) break;
+    fs.rmSync(x.fp, { force: true });
+    deletedFiles += 1;
+    freedBytes += x.st.size;
+    evidenceTotal -= x.st.size;
   }
+  // 临时文件/下载残留 24h 过期（递归清理 tmp，保留目录本身）
+  const tmpCutoff = now - 24 * 3600 * 1000;
+  const sweepTmp = (dir) => {
+    for (const name of listDirSafe(dir)) {
+      const fp = path.join(dir, name);
+      const st = fs.statSync(fp, { throwIfNoEntry: false });
+      if (!st) continue;
+      if (st.isDirectory()) {
+        sweepTmp(fp);
+        const left = listDirSafe(fp);
+        if (!left.length) fs.rmdirSync(fp);
+        continue;
+      }
+      if (st.isFile() && st.mtimeMs < tmpCutoff) {
+        fs.rmSync(fp, { force: true });
+        deletedFiles += 1;
+        freedBytes += st.size;
+      }
+    }
+  };
+  sweepTmp(agent.store.tmpDir);
+  // Chrome 环境只清缓存目录与下载残留，保留 Cookies / Login Data / Preferences 等登录态
+  const CHROME_CACHE_DIRS = new Set(['Cache', 'Code Cache', 'GPUCache', 'ShaderCache', 'GrShaderCache', 'DawnCache', 'DawnGraphiteCache', 'DawnWebGPUCache', 'CacheStorage', 'ScriptCache']);
+  const sweepChrome = (dir, depth = 0) => {
+    if (depth > 7) return;
+    for (const name of listDirSafe(dir)) {
+      const fp = path.join(dir, name);
+      const st = fs.statSync(fp, { throwIfNoEntry: false });
+      if (!st || st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        if (CHROME_CACHE_DIRS.has(name)) {
+          const before = dirStatsSync(fp);
+          fs.rmSync(fp, { recursive: true, force: true });
+          deletedFiles += before.files;
+          freedBytes += before.bytes;
+          continue;
+        }
+        sweepChrome(fp, depth + 1);
+      } else if (st.isFile() && /\.(tmp|crdownload|part)$/i.test(name) && st.mtimeMs < tmpCutoff) {
+        fs.rmSync(fp, { force: true });
+        deletedFiles += 1;
+        freedBytes += st.size;
+      }
+    }
+  };
+  sweepChrome(agent.store.chromeDir);
   // 封面快照保留 180 天，供发布台账封面预览
   const coverCutoff = now - 180 * 24 * 3600 * 1000;
   for (const name of listDirSafe(agent.store.coversDir)) {
@@ -311,6 +443,25 @@ async function cleanupExpiredLocal(agent) {
   return { deletedFiles, freedBytes };
 }
 
+function dirStatsSync(dir) {
+  let files = 0;
+  let bytes = 0;
+  const walk = (d) => {
+    for (const name of listDirSafe(d)) {
+      const fp = path.join(d, name);
+      const st = fs.statSync(fp, { throwIfNoEntry: false });
+      if (!st) continue;
+      if (st.isDirectory()) walk(fp);
+      else if (st.isFile()) {
+        files += 1;
+        bytes += st.size;
+      }
+    }
+  };
+  walk(dir);
+  return { files, bytes };
+}
+
 export async function runCleanupSweep(agent, { trigger = 'auto', _retry = 0 } = {}) {
   if (agent._cleanupRunning) return { skipped: true, reason: 'busy' };
   agent._cleanupRunning = true;
@@ -322,13 +473,17 @@ export async function runCleanupSweep(agent, { trigger = 'auto', _retry = 0 } = 
       checked: 0,
       purged: [],
       purgedCount: 0,
+      unlinkedBytes: 0,
       freedBytes: 0,
       expiredEvidence: { deletedFiles: 0, freedBytes: 0 },
+      acks: { consumed: 0, diskFreedBytes: 0, unlinkedBytes: 0 },
+      pendingReleases: [],
       status: null,
       at: new Date().toISOString(),
     };
+    // 包含 localPath 已缺失但 state.contents 仍残留的记录，避免永远不清理/不发 release
     const localIds = Object.values(agent.store.state.contents || {})
-      .filter((c) => c && c.localPath && fs.existsSync(c.localPath))
+      .filter((c) => c && c.id)
       .map((c) => c.id);
     summary.checked = localIds.length;
     if (agent.store.paired && localIds.length) {
@@ -340,7 +495,7 @@ export async function runCleanupSweep(agent, { trigger = 'auto', _retry = 0 } = 
           if (done) {
             summary.purged.push({ ...done, reason: item.reason, assetKey: item.assetKey || '' });
             summary.purgedCount += 1;
-            summary.freedBytes += done.freedBytes || 0;
+            summary.unlinkedBytes += done.unlinkedBytes || 0;
           }
         }
       } catch (error) {
@@ -354,10 +509,18 @@ export async function runCleanupSweep(agent, { trigger = 'auto', _retry = 0 } = 
     const local = await cleanupExpiredLocal(agent);
     summary.expiredEvidence = local;
     summary.freedBytes += local.freedBytes || 0;
+    // 消费 ApexSlide 释放回执，实际释放字节以 ack 为准
+    const acks = consumeAcks(agent, Date.now());
+    summary.acks = acks;
+    summary.pendingReleases = pendingReleases(agent, Date.now());
+    if (summary.pendingReleases.length) {
+      agent.log(`有 ${summary.pendingReleases.length} 条释放请求超过 10 分钟未收到 ApexSlide 回执`);
+    }
+    summary.freedBytes += acks.diskFreedBytes || 0;
     const stats = agent.store.state.cleanupStats || (agent.store.state.cleanupStats = { totalFiles: 0, totalBytes: 0, totalReleased: 0, lastAt: null, lastRun: null });
     stats.lastRun = summary.at;
-    if (summary.purgedCount || local.deletedFiles) {
-      stats.totalBytes = Number(stats.totalBytes || 0) + (local.freedBytes || 0);
+    if (summary.purgedCount || local.deletedFiles || acks.consumed) {
+      stats.totalBytes = Number(stats.totalBytes || 0) + (local.freedBytes || 0) + (acks.diskFreedBytes || 0);
       stats.totalFiles = Number(stats.totalFiles || 0) + (local.deletedFiles || 0);
       stats.lastAt = summary.at;
     }

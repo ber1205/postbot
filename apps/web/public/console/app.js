@@ -662,8 +662,9 @@ function renderStoragePanel(st) {
       ${diskRows}
       <dt>导入门禁</dt><dd>可用空间低于 ${Number((st.thresholds?.blockFreeBytes || 0) / 1073741824).toFixed(0)} GB 安全水位，或本次素材导入后会低于该水位时，自动阻止新素材导入</dd>
       <dt>空间占用</dt><dd>ApexSlide 源库 ${fmtSize(usage.apex?.bytes)} · StreamX 工作副本 ${fmtSize(usage.contents?.bytes)} · 封面 ${fmtSize(usage.covers?.bytes)} · Chrome 环境 ${fmtSize(usage.chrome?.bytes)} · 证据 ${fmtSize(usage.evidence?.bytes)}</dd>
-      <dt>已自动回收</dt><dd>累计清理 ${Number(stats.totalFiles || 0)} 个文件 / ${fmtSize(stats.totalBytes)} · 已释放 ApexSlide 素材 ${Number(stats.totalReleased || 0)} 条 · 最近回收 ${fmtTime(stats.lastAt)}</dd>
-      <dt>保留策略</dt><dd>成功终态后约 3 分钟宽限期自动清理本地副本并通知 ApexSlide 删除源文件；失败/待人工素材保留约 72 小时；封面快照保留用于台账预览</dd>
+      <dt>已自动回收</dt><dd>累计清理 ${Number(stats.totalFiles || 0)} 个文件 / 实际释放 ${fmtSize(stats.totalBytes)} · 已解除工作副本 ${Number(stats.totalReleased || 0)} 条（${fmtSize(stats.totalUnlinkedBytes)}）· 最近回收 ${fmtTime(stats.lastAt)}</dd>
+      <dt>ApexSlide 源文件释放</dt><dd>已收到释放回执 ${Number(stats.apexReleasedCount || 0)} 条 · 实际释放 ${fmtSize(stats.apexDiskFreedBytes)}（解除源文件 ${fmtSize(stats.apexUnlinkedBytes)}）· 最近回执 ${fmtTime(stats.lastAckAt)}</dd>
+      <dt>保留策略</dt><dd>成功终态后约 3 分钟宽限期自动清理本地副本并通知 ApexSlide 删除源文件；失败/待人工素材保留约 72 小时；封面快照保留用于台账预览；实际释放字节以 ApexSlide 回执为准</dd>
     </div>
   </div>`;
 }
