@@ -1,7 +1,7 @@
 {
   "name": "StreamX",
   "displayName": "StreamX 内容同步助手",
-  "version": "2.2.7",
+  "version": "2.2.9",
   "description": "StreamX 内容同步助手",
   "author": "GitCoffee Team @GitCoffee",
   "scripts": {

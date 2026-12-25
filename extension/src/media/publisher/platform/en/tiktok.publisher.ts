@@ -80,39 +80,52 @@ export async function tiktokPublish(ctx: any): Promise<any> {
     el.focus();
     await sleep(200);
     if (el.isContentEditable) {
-      const existing = (el.textContent || '').trim();
-      const range = document.createRange();
-      const selection = window.getSelection();
-      let toInsert = value;
-      if (existing) {
-        // TikTok 会自动把文件名/标题带入编辑器；全选替换会触发受控编辑器崩溃，改为在末尾追加缺少的内容
-        const lines = value.split('\n');
-        const firstLine = (lines[0] || '').trim();
-        if (firstLine && existing.includes(firstLine)) {
-          toInsert = lines.slice(1).join('\n').trim();
-        }
-        if (!toInsert || existing.includes(toInsert.split('\n')[0].slice(0, 24))) {
-          log('文案已存在于编辑器，无需重复填写');
-          return;
-        }
+      // TikTok 编辑器是 Draft.js 受控组件：多行 execCommand('insertText') 只会保留最后一行；
+      // 必须先用 Range 全选并等待 Draft 同步选区，再通过 paste 事件一次性粘贴完整文案。
+      const selectAll = async () => {
+        const range = document.createRange();
         range.selectNodeContents(el);
-        range.collapse(false);
+        const selection = window.getSelection();
         selection?.removeAllRanges();
         selection?.addRange(range);
-        toInsert = `\n${toInsert}`;
-      } else {
-        range.selectNodeContents(el);
-        selection?.removeAllRanges();
-        selection?.addRange(range);
-      }
+        await sleep(450);
+      };
+      const readText = () => (el.textContent || '').replace(/\s+/g, ' ').trim();
+      const firstLine = (value.split('\n')[0] || '').replace(/\s+/g, ' ').trim().slice(0, 12);
+      const lastLine = (value.split('\n').filter((l) => l.trim()).pop() || '').replace(/\s+/g, ' ').trim().slice(-16);
+      let ok = false;
       try {
-        document.execCommand('insertText', false, toInsert);
-      } catch {
-        /* ignore */
+        await selectAll();
+        const dt = new DataTransfer();
+        dt.setData('text/plain', value);
+        const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+        el.dispatchEvent(ev);
+        await sleep(900);
+        const now = readText();
+        ok = (!firstLine || now.includes(firstLine)) && (!lastLine || now.includes(lastLine));
+        log(`已通过粘贴填写文案，编辑器当前长度 ${(el.textContent || '').length}，校验=${ok ? '通过' : '未通过'}`);
+      } catch (e) {
+        log(`粘贴填写失败：${String(e)}`);
       }
-      await sleep(500);
-      // 不直接改 textContent：TikTok 编辑器是受控组件，绕过输入事件会导致整页报错
-      log(`已填写文案，编辑器当前长度 ${(el.textContent || '').length}`);
+      if (!ok) {
+        // 兜底：清空后逐行输入，每行之间用 Enter 换行
+        try {
+          await selectAll();
+          const lines = value.split('\n');
+          for (let i = 0; i < lines.length; i += 1) {
+            if (i > 0) {
+              document.execCommand('insertLineBreak', false);
+              await sleep(60);
+            }
+            if (lines[i]) document.execCommand('insertText', false, lines[i]);
+            await sleep(60);
+          }
+          await sleep(500);
+          log(`逐行兜底填写完成，编辑器当前长度 ${(el.textContent || '').length}`);
+        } catch (e) {
+          log(`逐行兜底填写失败：${String(e)}`);
+        }
+      }
     } else if ('value' in el) {
       const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;

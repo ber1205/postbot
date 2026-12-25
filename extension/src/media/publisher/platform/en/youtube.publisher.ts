@@ -307,6 +307,19 @@ export async function youtubePublish(ctx: any): Promise<any> {
     return null;
   };
 
+  /** 频道当日上传额度用完时 Studio 会停在详情页并提示“已达到每日上传数上限”，无法继续下一步 */
+  const detectUploadLimit = (): string | null => {
+    const raw = (document.body?.innerText || '').replace(/\s+/g, ' ');
+    const lower = raw.toLowerCase();
+    if (/每日上传数上限|已达到每日上传|达到每日上传上限/.test(raw)) {
+      return 'YouTube 已提示：已达到每日上传数上限，需完成一次性验证或等待 24 小时后再上传';
+    }
+    if (/daily upload limit|upload limit reached|reached your daily upload/.test(lower)) {
+      return 'YouTube 已提示：已达到每日上传数上限（daily upload limit），需完成验证或等待 24 小时后再上传';
+    }
+    return null;
+  };
+
   /** 选择“公开”可见性并校验选中状态；找不到或未选中则返回 false */
   const selectPublic = async (): Promise<boolean> => {
     for (let attempt = 0; attempt < 10; attempt += 1) {
@@ -522,6 +535,11 @@ export async function youtubePublish(ctx: any): Promise<any> {
     log(`开始执行 YouTube 发布，任务 ${ctx.jobId}`);
 
     await sleep(1500);
+    const limitAtStart = detectUploadLimit();
+    if (limitAtStart) {
+      log(`检测到上传额度限制：${limitAtStart}`);
+      return result('FAILED', { errorCode: 'E_UPLOAD_LIMIT', errorMessage: limitAtStart });
+    }
     const blocking = detectBlocking();
     if (blocking === 'E_ACCOUNT_OFFLINE') {
       return result('NEEDS_LOGIN', { errorCode: 'E_ACCOUNT_OFFLINE', errorMessage: 'YouTube 未登录' });
@@ -593,6 +611,11 @@ export async function youtubePublish(ctx: any): Promise<any> {
     let lastWaitNote = 0;
     const stepDeadline = Date.now() + 14 * 60 * 1000;
     while (Date.now() < stepDeadline) {
+      const limitNow = detectUploadLimit();
+      if (limitNow) {
+        log(`检测到上传额度限制，提前结束：${limitNow}`);
+        return result('FAILED', { errorCode: 'E_UPLOAD_LIMIT', errorMessage: limitNow });
+      }
       await ensureNotKids();
       const visRadios = deepQueryAll(
         'tp-yt-paper-radio-button, ytcp-radio-button, [role="radio"]'
