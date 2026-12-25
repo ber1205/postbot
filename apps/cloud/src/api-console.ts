@@ -296,6 +296,38 @@ export async function handleConsoleApi(
         await notifyOwner(env, ownerId, 'bind', account.device_id, { sessionId });
         return json({ ok: true, bindSession: { id: sessionId, kind: 'RELOGIN', platform, accountId, status: 'PENDING', expiresAt } }, 201);
       }
+      // 同一设备 + 平台 + 备注已有进行中的绑定时直接返回原会话，避免每次点击都新开 Chrome 环境并重新登录
+      const existingBind = await env.DB.prepare(
+        `SELECT id, status, label, env_id, expires_at FROM bind_sessions
+         WHERE owner_id = ? AND device_id = ? AND platform = ? AND kind = 'BIND'
+           AND COALESCE(label, '') = ?
+           AND status IN ('PENDING','OPENING','WAITING_LOGIN','DETECTED')
+           AND expires_at > ?
+         ORDER BY created_at DESC LIMIT 1`
+      )
+        .bind(ownerId, deviceId, platform, label, now)
+        .first<any>();
+      if (existingBind) {
+        if (existingBind.status === 'PENDING') {
+          await notifyOwner(env, ownerId, 'bind', deviceId, { sessionId: existingBind.id });
+        }
+        return json(
+          {
+            ok: true,
+            existing: true,
+            bindSession: {
+              id: existingBind.id,
+              kind: 'BIND',
+              platform,
+              label: existingBind.label || '',
+              status: existingBind.status,
+              envId: existingBind.env_id || null,
+              expiresAt: existingBind.expires_at,
+            },
+          },
+          200
+        );
+      }
       const accountCount = await env.DB.prepare(`SELECT COUNT(*) AS c FROM accounts WHERE device_id = ?`).bind(deviceId).first<any>();
       if (Number(accountCount?.c || 0) >= 30) return fail(409, 'E_CONFLICT', '该设备绑定的账号数量已达上限（30）');
       const sessionId = newIdSafe('bind');

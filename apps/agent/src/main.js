@@ -358,7 +358,7 @@ export class Agent {
 
   async dispatchBind(bs) {
     if (!bs || !bs.id) return;
-    const env = this.findOrCreateEnv({
+    const env = await this.envs.prepareBindEnv({
       accountId: bs.accountId || null,
       envId: this.store.state.bindEnvs[bs.id] || null,
       platform: bs.platform,
@@ -686,7 +686,8 @@ export class Agent {
           this.log(`绑定已确认：${account.platform || env.platform}「${account.label || account.id}」→ 环境 ${env.envId}`);
         }
         this.store.save();
-        this.envs.minimize(env.envId).catch(() => undefined);
+        // 绑定确认后关闭浏览器，刷新并落盘登录态；后续发布按需自动重启该环境
+        this.envs.closeEnv(env.envId, 'bind-confirmed');
       }
       return;
     }

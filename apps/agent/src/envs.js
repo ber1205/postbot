@@ -54,6 +54,96 @@ export class EnvManager {
     return found || null;
   }
 
+  /** 新绑定时优先复用此前未绑定成功的同平台临时环境，避免每次重试都新建 profile 丢失登录态 */
+  findReusableBindEnv(platform) {
+    const list = Object.values(this.store.state.envs).filter(
+      (env) =>
+        env.platform === platform &&
+        !env.accountId &&
+        !env.activeBind &&
+        !env.pendingCheck &&
+        !env.running
+    );
+    list.sort(
+      (a, b) =>
+        (Date.parse(b.lastUsedAt || b.createdAt || 0) || 0) -
+        (Date.parse(a.lastUsedAt || a.createdAt || 0) || 0)
+    );
+    return list[0] || null;
+  }
+
+  /** 为新建的 YouTube 绑定环境克隆已登录的 YouTube profile，避免同一 Google 账号重复登录 */
+  async seedYoutubeProfile(targetEnv) {
+    try {
+      const skip =
+        /[\\/](?:Cache|Code Cache|GPUCache|ShaderCache|GrShaderCache|Service Worker|DawnCache|DawnWebGPUCache|Crashpad|BrowserMetrics|GrShaderCache)[\\/]|[\\/](?:SingletonLock|SingletonCookie|SingletonSocket|lockfile)$/i;
+      const candidates = Object.values(this.store.state.envs).filter(
+        (env) =>
+          env.envId !== targetEnv.envId &&
+          env.platform === 'youtube' &&
+          env.profileDir &&
+          !env.running &&
+          fs.existsSync(path.join(env.profileDir, 'Default', 'Network', 'Cookies'))
+      );
+      candidates.sort(
+        (a, b) =>
+          Number(Boolean(b.accountId)) - Number(Boolean(a.accountId)) ||
+          (Date.parse(b.lastUsedAt || b.createdAt || 0) || 0) -
+            (Date.parse(a.lastUsedAt || a.createdAt || 0) || 0)
+      );
+      const src = candidates[0];
+      if (!src) return false;
+      fs.mkdirSync(targetEnv.profileDir, { recursive: true });
+      fs.cpSync(src.profileDir, targetEnv.profileDir, {
+        recursive: true,
+        force: true,
+        filter: (source) => !skip.test(source),
+      });
+      this.agent.log(`已复用 YouTube 登录种子环境：${src.envId} → ${targetEnv.envId}`);
+      return true;
+    } catch (error) {
+      this.agent.log(`复用 YouTube 登录环境失败：${error?.message || error}`);
+      return false;
+    }
+  }
+
+  /** 准备绑定会话对应的浏览器环境：账号重登复用原环境；新绑定复用临时环境或克隆 YouTube 登录态 */
+  async prepareBindEnv({ accountId, envId, platform, label }) {
+    let env = null;
+    if (accountId) env = this.getEnvForAccount(accountId);
+    if (!env && envId) env = this.getEnv(envId);
+    if (!env) env = this.findReusableBindEnv(platform);
+    const created = !env;
+    if (!env) {
+      env = this.createEnv({ platform, label });
+      if (accountId) {
+        env.accountId = accountId;
+        this.store.state.accountEnvs[accountId] = env.envId;
+        this.store.save();
+      }
+    } else {
+      let dirty = false;
+      if (platform && !env.platform) {
+        env.platform = platform;
+        dirty = true;
+      }
+      if (label && env.label !== label) {
+        env.label = label;
+        dirty = true;
+      }
+      if (accountId && !env.accountId) {
+        env.accountId = accountId;
+        this.store.state.accountEnvs[accountId] = env.envId;
+        dirty = true;
+      }
+      if (dirty) this.store.save();
+    }
+    if (!accountId && platform === 'youtube' && created) {
+      await this.seedYoutubeProfile(env);
+    }
+    return env;
+  }
+
   getRuntime(envId) {
     let rt = this.runtime.get(envId);
     if (!rt) {

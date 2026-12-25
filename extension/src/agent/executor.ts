@@ -99,6 +99,19 @@ async function focusTab(tabId: number) {
   }
 }
 
+/** YouTube 已选定品牌频道后，把当前页导航到 Studio 做最终确认 */
+async function navigateToYouTubeStudio(tabId: number, timeoutMs = 30000) {
+  await chrome.tabs.update(tabId, { url: 'https://studio.youtube.com/' }).catch(() => undefined);
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) return;
+    const url = String(tab.url || '');
+    if (tab.status === 'complete' && /^https?:\/\//i.test(url)) return;
+    await sleep(500);
+  }
+}
+
 async function inject(tabId: number, func: (ctx: any) => Promise<any>, args: any[]) {
   const results = await chrome.scripting.executeScript({ target: { tabId }, func: func as any, args });
   return results?.[0]?.result;
@@ -588,10 +601,20 @@ export async function executeCheck(env: EnvConfig, cmd: CheckCommand): Promise<v
       await sleep(500);
     }
     await focusTab(tabId);
-    const output = await withTimeout(
+    let output = await withTimeout(
       inject(tabId, adapter.meta, [{ platform: cmd.platform }]),
       90000
     );
+    // YouTube 首页已确认选中品牌频道时，自动进入 Studio 再判定一次
+    if (cmd.platform === 'youtube' && output?.needsStudio) {
+      await navigateToYouTubeStudio(tabId);
+      await sleep(1500);
+      const again = await withTimeout(
+        inject(tabId, adapter.meta, [{ platform: cmd.platform }]),
+        90000
+      ).catch(() => null);
+      if (again) output = again;
+    }
     const status = normalizeCheckStatus(String(output?.status || ''));
 
     await reportCheckResult(env, cmd.checkId, {
@@ -657,6 +680,7 @@ export async function executeBind(env: EnvConfig, cmd: BindCommand): Promise<voi
     );
 
     let lastDetectedKey = '';
+    let lastStudioNavigate = 0;
     while (Date.now() < deadline) {
       const session = await getBindSession(env, sessionId).catch(() => null);
       const status = session?.bindSession?.status || '';
@@ -678,7 +702,21 @@ export async function executeBind(env: EnvConfig, cmd: BindCommand): Promise<voi
             inject(tabId, adapter.meta, [{ platform: cmd.platform }]),
             60000
           ).catch(() => null);
-          if (output?.status === 'ONLINE') {
+          if (cmd.platform === 'youtube' && output?.needsStudio) {
+            // 已在 YouTube 首页识别到具体品牌频道：自动进入 Studio 做最终验证
+            if (Date.now() - lastStudioNavigate > 8000) {
+              lastStudioNavigate = Date.now();
+              lastDetectedKey = '';
+              await reportBindResult(env, {
+                sessionId,
+                status: 'WAITING_LOGIN',
+                error: '',
+              }).catch(() => undefined);
+              await navigateToYouTubeStudio(tabId);
+              await sleep(1200);
+              continue;
+            }
+          } else if (output?.status === 'ONLINE') {
             const targets = Array.isArray(output.targets) ? output.targets : [];
             const detectedId =
               output.targetId || output.handle || targets[0]?.id || output.displayName || '';
@@ -701,7 +739,7 @@ export async function executeBind(env: EnvConfig, cmd: BindCommand): Promise<voi
             output?.errorMessage &&
             String(output.errorMessage) !== lastDetectedKey
           ) {
-            // 仅在需要用户处理（如未开通 YouTube 频道）时把原因回显到绑定卡片
+            // 仅在需要用户处理（如未切换 YouTube 品牌频道）时把原因回显到绑定卡片
             lastDetectedKey = String(output.errorMessage);
             await reportBindResult(env, {
               sessionId,
