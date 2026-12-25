@@ -307,6 +307,35 @@ CREATE TABLE IF NOT EXISTS plan_items (
 );
 CREATE INDEX IF NOT EXISTS idx_plan_items_plan ON plan_items(plan_id, publish_at);
 CREATE INDEX IF NOT EXISTS idx_plan_items_due ON plan_items(status, upload_at);
+
+CREATE TABLE IF NOT EXISTS publish_records (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  device_id TEXT,
+  batch_id TEXT,
+  job_id TEXT NOT NULL UNIQUE,
+  plan_id TEXT,
+  content_id TEXT,
+  account_id TEXT,
+  platform TEXT,
+  language TEXT,
+  drama_key TEXT,
+  title TEXT,
+  copy_text TEXT,
+  promo_go_url TEXT,
+  promo_landing_url TEXT,
+  cover_key TEXT,
+  result_url TEXT,
+  status TEXT NOT NULL,
+  error_code TEXT,
+  error_message TEXT,
+  publish_at TEXT,
+  finished_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_publish_records_owner ON publish_records(owner_id, finished_at);
+CREATE INDEX IF NOT EXISTS idx_publish_records_content ON publish_records(content_id);
 `;
 
 let readyPromise: Promise<void> | null = null;
@@ -347,6 +376,11 @@ async function initSchema(env: Env): Promise<void> {
   await ensureColumn(env, 'contents', 'drama_key', 'TEXT');
   await ensureColumn(env, 'contents', 'cover_path', 'TEXT');
   await ensureColumn(env, 'contents', 'promo_go_url', 'TEXT');
+  await ensureColumn(env, 'contents', 'promo_landing_url', 'TEXT');
+  await ensureColumn(env, 'contents', 'owner_sub_id', 'TEXT');
+  await ensureColumn(env, 'contents', 'dub_source', 'TEXT');
+  await ensureColumn(env, 'contents', 'storage_state', "TEXT NOT NULL DEFAULT 'READY'");
+  await ensureColumn(env, 'contents', 'purged_at', 'TEXT');
   await ensureColumn(env, 'contents', 'attribution_ready', 'INTEGER NOT NULL DEFAULT 1');
   await ensureColumn(env, 'jobs', 'publish_at', 'TEXT');
   await ensureColumn(env, 'jobs', 'plan_id', 'TEXT');

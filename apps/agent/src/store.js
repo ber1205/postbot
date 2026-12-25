@@ -38,6 +38,18 @@ function emptyState() {
     bindEnvs: {},
     contents: {},
     evidence: [],
+    cleanupStats: { totalFiles: 0, totalBytes: 0, totalReleased: 0, lastAt: null, lastRun: null },
+    rollingRun: null,
+    usedAssets: {},
+    apexSubId: 'op_001',
+    storagePolicy: {
+      warnFreeBytes: 15 * 1024 * 1024 * 1024,
+      blockFreeBytes: 10 * 1024 * 1024 * 1024,
+      emergencyFreeBytes: 8 * 1024 * 1024 * 1024,
+      purgeGraceMs: 3 * 60 * 1000,
+      failedRetentionMs: 72 * 3600 * 1000,
+      evidenceRetentionDays: 14,
+    },
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
@@ -55,7 +67,8 @@ export class Store {
     this.logsDir = path.join(dataDir, 'logs');
     this.tmpDir = path.join(dataDir, 'tmp');
     this.evidenceDir = path.join(dataDir, 'evidence');
-    for (const dir of [this.dataDir, this.contentsDir, this.envsDir, this.chromeDir, this.logsDir, this.tmpDir, this.evidenceDir]) {
+    this.coversDir = path.join(dataDir, 'covers');
+    for (const dir of [this.dataDir, this.contentsDir, this.envsDir, this.chromeDir, this.logsDir, this.tmpDir, this.evidenceDir, this.coversDir]) {
       fs.mkdirSync(dir, { recursive: true });
     }
     this.load();
@@ -70,6 +83,14 @@ export class Store {
           if (!this.state[key] || typeof this.state[key] !== 'object') this.state[key] = {};
         }
         if (!Array.isArray(this.state.evidence)) this.state.evidence = [];
+        if (!this.state.usedAssets || typeof this.state.usedAssets !== 'object') this.state.usedAssets = {};
+        if (!this.state.cleanupStats || typeof this.state.cleanupStats !== 'object') {
+          this.state.cleanupStats = emptyState().cleanupStats;
+        }
+        if (!this.state.storagePolicy || typeof this.state.storagePolicy !== 'object') {
+          this.state.storagePolicy = emptyState().storagePolicy;
+        }
+        this.state.apexSubId = this.state.apexSubId || 'op_001';
       }
     } catch (error) {
       const backup = `${this.path}.corrupt-${Date.now()}`;

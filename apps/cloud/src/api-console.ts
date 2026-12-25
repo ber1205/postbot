@@ -636,6 +636,12 @@ export async function handleConsoleApi(
         dramaKey: c.drama_key || '',
         attributionReady: c.attribution_ready === undefined || c.attribution_ready === null ? true : Number(c.attribution_ready) !== 0,
         promoGoUrl: c.promo_go_url || '',
+        promoLandingUrl: c.promo_landing_url || '',
+        ownerSubId: c.owner_sub_id || '',
+        dubSource: c.dub_source || '',
+        storageState: c.storage_state || 'READY',
+        purgedAt: c.purged_at || null,
+        coverKey: c.id,
         createdAt: c.created_at,
         updatedAt: c.updated_at,
       }));
@@ -651,10 +657,66 @@ export async function handleConsoleApi(
         .bind(contentId)
         .first<any>();
       if (Number(pending?.c || 0) > 0) return fail(409, 'E_CONFLICT', '该视频仍有未完成任务，暂不能删除');
-      await env.DB.prepare(`DELETE FROM contents WHERE id = ? AND owner_id = ?`).bind(contentId, ownerId).run();
-      return json({ ok: true });
+      const now = nowIso();
+      // 云端保留轻量归档记录，发布台账不依赖 contents 行继续存在
+      await env.DB.prepare(
+        `UPDATE contents SET storage_state = 'PURGED', purged_at = ?, relay_status = 'DELETED', relay_chunks = 0, updated_at = ?
+         WHERE id = ? AND owner_id = ?`
+      )
+        .bind(now, now, contentId, ownerId)
+        .run();
+      return json({ ok: true, archived: true });
     }
     return fail(404, 'E_NOT_FOUND', '接口不存在');
+  }
+
+  if (resource === 'publish-records' && method === 'GET') {
+    const limit = clampInt(url.searchParams.get('limit'), 1, 200, 100);
+    const language = String(url.searchParams.get('language') || '').trim().toLowerCase();
+    const platform = String(url.searchParams.get('platform') || '').trim().toLowerCase();
+    const status = String(url.searchParams.get('status') || '').trim().toUpperCase();
+    const date = String(url.searchParams.get('date') || '').trim();
+    const where = ['r.owner_id = ?'];
+    const binds: any[] = [ownerId];
+    if (language) { where.push('LOWER(r.language) = ?'); binds.push(language); }
+    if (platform) { where.push('LOWER(r.platform) = ?'); binds.push(platform); }
+    if (status) { where.push('r.status = ?'); binds.push(status); }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(date)) { where.push("substr(r.finished_at, 1, 10) = ?"); binds.push(date); }
+    binds.push(limit);
+    const rows = (await env.DB.prepare(
+      `SELECT r.*, a.label AS account_label, a.target_name AS account_name
+       FROM publish_records r LEFT JOIN accounts a ON a.id = r.account_id
+       WHERE ${where.join(' AND ')} ORDER BY r.finished_at DESC, r.created_at DESC LIMIT ?`
+    )
+      .bind(...binds)
+      .all<any>()).results || [];
+    return json({
+      ok: true,
+      records: rows.map((r) => ({
+        id: r.id,
+        jobId: r.job_id,
+        batchId: r.batch_id,
+        planId: r.plan_id,
+        contentId: r.content_id,
+        accountId: r.account_id,
+        accountLabel: r.account_label || r.account_name || '',
+        platform: r.platform || '',
+        language: r.language || '',
+        dramaKey: r.drama_key || '',
+        title: r.title || '',
+        copyText: r.copy_text || '',
+        promoGoUrl: r.promo_go_url || '',
+        promoLandingUrl: r.promo_landing_url || '',
+        coverKey: r.cover_key || r.content_id || '',
+        resultUrl: r.result_url || '',
+        status: r.status,
+        errorCode: r.error_code || '',
+        errorMessage: r.error_message || '',
+        publishAt: r.publish_at || null,
+        finishedAt: r.finished_at || null,
+        createdAt: r.created_at || null,
+      })),
+    });
   }
 
   if (resource === 'batches') {

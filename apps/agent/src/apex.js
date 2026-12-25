@@ -7,6 +7,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { CloudError } from './cloud.js';
 import { randomId, sanitizeFilename } from './store.js';
+import { normalizeApexLanding, validatePromoLinks } from './copy.js';
+import { assertDiskForImport } from './cleanup.js';
 
 const SUPPORTED_SCHEMA = 'apexslide.handoff.v1';
 
@@ -77,10 +79,41 @@ function promoOf(drama) {
   return {
     linkStatus: String(promo.link_status || (promo.go_url ? 'ok' : 'missing')),
     goUrl: String(promo.go_url || ''),
-    landingUrl: String(promo.landing_url || ''),
+    landingUrl: normalizeApexLanding(promo.landing_url || ''),
+    theme: String(promo.theme || ''),
     dramaUrl: String(promo.drama_url || ''),
     appUrl: String(promo.app_url || ''),
     attributionReady,
+  };
+}
+
+function expectedSubIdOf(agent) {
+  return String(agent.store.state.apexSubId || process.env.STREAMX_APEX_SUB_ID || 'op_001').trim();
+}
+
+function promoValidation(agent, manifest, drama, promo, lang) {
+  const expectedSub = expectedSubIdOf(agent);
+  const ownerSub = String(manifest?.owner?.sub_id || '').trim();
+  const errors = [];
+  if (ownerSub && ownerSub !== expectedSub) errors.push(`manifest 归属账号为 ${ownerSub}，期望 ${expectedSub}`);
+  if (!promo.attributionReady) errors.push('推广链接未就绪（attribution_ready=false）');
+  if (promo.linkStatus !== 'ok') errors.push(`推广链接状态异常：${promo.linkStatus}`);
+  const links = validatePromoLinks({
+    language: lang,
+    promoGoUrl: promo.goUrl,
+    promoLandingUrl: promo.landingUrl,
+    ownerSubId: expectedSub,
+    source: String(drama.source || ''),
+    baseId: String(drama.base_id || ''),
+  });
+  errors.push(...links.errors);
+  return {
+    ok: errors.length === 0,
+    errors: [...new Set(errors)],
+    expectedSubId: expectedSub,
+    ownerSubId: ownerSub,
+    promoGoUrl: promo.goUrl,
+    promoLandingUrl: promo.landingUrl,
   };
 }
 
@@ -101,10 +134,13 @@ export function listApexCatalog(agent) {
   for (const c of contents) {
     if (c && c.sourceRef) importedByRef.set(String(c.sourceRef), c.id);
   }
+  const expectedSubId = expectedSubIdOf(agent);
   const dramas = (Array.isArray(manifest.dramas) ? manifest.dramas : []).map((drama) => {
     const promo = promoOf(drama);
     const dub = dubOf(drama);
     const dKey = dramaKeyOf(drama);
+    const lang = String(drama.lang || '').toLowerCase();
+    const pv = promoValidation(agent, manifest, drama, promo, lang);
     const episodes = (Array.isArray(drama.episodes) ? drama.episodes : []).map((ep) => {
       const full = resolveInside(storageRoot, ep.file);
       const exists = Boolean(full && fs.existsSync(full));
@@ -127,11 +163,15 @@ export function listApexCatalog(agent) {
       baseId: String(drama.base_id || ''),
       name: String(drama.name || ''),
       nameCn: String(drama.name_cn || ''),
-      lang: String(drama.lang || '').toLowerCase(),
-      theme: String(drama.theme || ''),
+      lang,
+      theme: String(drama.theme || promo.theme || ''),
       description: String(drama.description || ''),
       cover: drama.cover && coverFull && fs.existsSync(coverFull) ? coverFull : '',
       promo,
+      promoOk: pv.ok,
+      promoErrors: pv.errors,
+      ownerSubId: pv.ownerSubId,
+      expectedSubId,
       attributionReady: promo.attributionReady,
       dub,
       episodes,
@@ -142,12 +182,14 @@ export function listApexCatalog(agent) {
   });
   return {
     ok: true,
+    manifestExists: true,
     manifestPath,
     schema: manifest.schema,
     generatedAt: manifest.generated_at || '',
     storageRoot,
     storageExists: fs.existsSync(storageRoot),
     owner: manifest.owner || null,
+    expectedSubId,
     stats: manifest.stats || {
       dramas: dramas.length,
       episodes: dramas.reduce((sum, d) => sum + d.episodes.length, 0),
@@ -172,12 +214,9 @@ function deterministicContentId(assetKey) {
   return `cnt_${digest}`;
 }
 
-function buildDescription(drama, promo) {
-  const parts = [];
-  const desc = String(drama.description || '').trim();
-  if (desc) parts.push(desc);
-  if (promo.attributionReady && promo.goUrl) parts.push(promo.goUrl);
-  return parts.join('\n').slice(0, 10000);
+function buildDescription(drama) {
+  // 这里只保存下载下来的简介文案；两个链接由统一文案渲染器生成，避免旧链接/额外 URL 混入正文。
+  return String(drama.description || '').trim().slice(0, 5000);
 }
 
 export async function importApexAssets(agent, body = {}) {
@@ -200,6 +239,26 @@ export async function importApexAssets(agent, body = {}) {
     if (c && c.sourceRef) byRef.set(String(c.sourceRef), c.id);
   }
 
+  // 预估本次导入磁盘需求并做门禁；空间不足时直接阻止，避免下载/链接到一半失败。
+  const plannedBytes = [];
+  for (const drama of Array.isArray(manifest.dramas) ? manifest.dramas : []) {
+    const dKey = dramaKeyOf(drama);
+    const lang = String(drama.lang || '').toLowerCase();
+    if (wantedLang && lang !== wantedLang) continue;
+    if (!importAll && wantedDramas.size && !wantedDramas.has(dKey)) continue;
+    for (const ep of Array.isArray(drama.episodes) ? drama.episodes : []) {
+      const assetKey = String(ep.asset_key || '');
+      if (!assetKey) continue;
+      if (!importAll && wantedKeys.size && !wantedKeys.has(assetKey)) continue;
+      if (!importAll && !wantedKeys.size && !wantedDramas.size) continue;
+      const existingId = byRef.get(assetKey);
+      const existing = existingId ? existingContents[existingId] : null;
+      if (existing?.localPath && fs.existsSync(existing.localPath)) continue;
+      plannedBytes.push(Number(ep.size_bytes) || 0);
+    }
+  }
+  await assertDiskForImport(agent, plannedBytes.reduce((a, b) => a + b, 0));
+
   let processed = 0;
   for (const drama of Array.isArray(manifest.dramas) ? manifest.dramas : []) {
     const dKey = dramaKeyOf(drama);
@@ -207,7 +266,8 @@ export async function importApexAssets(agent, body = {}) {
     if (wantedLang && lang !== wantedLang) continue;
     if (!importAll && wantedDramas.size && !wantedDramas.has(dKey)) continue;
     const promo = promoOf(drama);
-    const description = buildDescription(drama, promo);
+    const pv = promoValidation(agent, manifest, drama, promo, lang);
+    const description = buildDescription(drama);
     const episodes = Array.isArray(drama.episodes) ? drama.episodes : [];
     for (const ep of episodes) {
       if (processed >= limit) break;
@@ -220,6 +280,11 @@ export async function importApexAssets(agent, body = {}) {
       }
       processed += 1;
       try {
+        // 生产推广链接强校验：账号、语种、剧、结构、就绪状态任意不符都拒绝导入
+        if (!pv.ok) {
+          errors.push({ assetKey, error: `推广链接校验失败：${pv.errors.join('；')}`, code: 'E_PROMO_INVALID' });
+          continue;
+        }
         const existingId = byRef.get(assetKey);
         if (existingId && existingContents[existingId]) {
           const existing = existingContents[existingId];
@@ -252,9 +317,22 @@ export async function importApexAssets(agent, body = {}) {
             fs.copyFileSync(src, target);
           }
         }
+        // 封面复制到 StreamX 自己的 covers 目录：发布记录在源视频清理后仍可预览
+        let coverLocal = '';
+        const coverSrc = drama.cover ? resolveInside(storageRoot, drama.cover) : null;
+        if (coverSrc && fs.existsSync(coverSrc) && fs.statSync(coverSrc).isFile()) {
+          const ext = (path.extname(coverSrc) || '.jpg').toLowerCase().replace(/[^.a-z0-9]/g, '') || '.jpg';
+          coverLocal = path.join(agent.store.coversDir, `${contentId}${ext}`);
+          try {
+            if (!fs.existsSync(coverLocal)) fs.copyFileSync(coverSrc, coverLocal);
+          } catch {
+            coverLocal = '';
+          }
+        }
         const stat = fs.statSync(target);
         const hash = await sha256File(target);
         const now = new Date().toISOString();
+        const dubSource = lang === 'th' ? 'platform' : (dubOf(drama).verifiedLangs.includes(lang) ? 'verified' : 'platform');
         const content = {
           id: contentId,
           title: episodeTitle(drama, ep),
@@ -268,9 +346,17 @@ export async function importApexAssets(agent, body = {}) {
           sourceRef: assetKey,
           language: lang,
           dramaKey: dKey,
-          coverPath: drama.cover ? resolveInside(storageRoot, drama.cover) || '' : '',
-          promoGoUrl: promo.goUrl,
+          apexSource: String(drama.source || ''),
+          apexBaseId: String(drama.base_id || ''),
+          coverPath: coverLocal,
+          coverSourcePath: coverSrc || '',
+          promoGoUrl: pv.promoGoUrl,
+          promoLandingUrl: pv.promoLandingUrl,
+          ownerSubId: pv.ownerSubId || pv.expectedSubId,
           attributionReady: promo.attributionReady,
+          dubSource,
+          verifiedLangs: dubOf(drama).verifiedLangs,
+          platformLangs: dubOf(drama).platformLangs,
           relayStatus: 'NONE',
           createdAt: existingContents[contentId]?.createdAt || now,
           updatedAt: now,
@@ -287,18 +373,28 @@ export async function importApexAssets(agent, body = {}) {
           sourceRef: assetKey,
           language: lang,
           dramaKey: dKey,
-          coverPath: content.coverPath,
-          promoGoUrl: promo.goUrl,
+          coverPath: coverLocal || content.coverSourcePath,
+          promoGoUrl: pv.promoGoUrl,
+          promoLandingUrl: pv.promoLandingUrl,
+          ownerSubId: content.ownerSubId,
+          dubSource: content.dubSource,
           attributionReady: promo.attributionReady,
         });
         existingContents[contentId] = content;
         agent.store.save();
         byRef.set(assetKey, contentId);
+        if (!agent.store.state.usedAssets) agent.store.state.usedAssets = {};
+        agent.store.state.usedAssets[assetKey] = {
+          date: new Date().toISOString().slice(0, 10),
+          language: lang,
+          contentId,
+        };
         results.push({
           assetKey,
           contentId,
           skipped: false,
           title: content.title,
+          cover: Boolean(coverLocal),
           mode: fs.statSync(src).ino && stat.ino && fs.statSync(src).ino === stat.ino ? 'hardlink' : 'copy',
         });
       } catch (error) {

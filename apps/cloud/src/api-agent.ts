@@ -118,6 +118,14 @@ export async function handleAgentApi(req: Request, env: Env, url: URL, parts: st
     return agentRegisterContent(req, env, device);
   }
 
+  if (action === 'contents' && parts[3] === 'purgeable' && method === 'POST') {
+    return agentContentsPurgeable(req, env, device);
+  }
+
+  if (action === 'contents' && parts[3] && parts[4] === 'purged' && method === 'POST') {
+    return agentContentPurged(req, env, device, parts[3]);
+  }
+
   if (action === 'relay' && parts[3]) {
     return handleRelay(req, env, url, parts, device, ownerId, method);
   }
@@ -419,6 +427,18 @@ async function claimTask(env: Env, device: DeviceRow): Promise<any | null> {
                 durationMs: content.duration_ms || null,
                 deviceId: content.device_id,
                 relayStatus: content.relay_status,
+                source: content.source || 'local',
+                sourceRef: content.source_ref || '',
+                language: content.language || '',
+                dramaKey: content.drama_key || '',
+                promoGoUrl: content.promo_go_url || '',
+                promoLandingUrl: content.promo_landing_url || '',
+                ownerSubId: content.owner_sub_id || '',
+                attributionReady: content.attribution_ready === undefined || content.attribution_ready === null
+                  ? true
+                  : Number(content.attribution_ready) !== 0,
+                coverKey: content.id,
+                storageState: content.storage_state || 'READY',
               }
             : null,
           account: account
@@ -529,6 +549,14 @@ async function agentJobStatus(req: Request, env: Env, device: DeviceRow, jobId: 
       .bind(status, now, jobId, device.owner_id)
       .run()
       .catch(() => undefined);
+    await upsertPublishRecord(env, device, job, {
+      status,
+      resultUrl: resultUrl || '',
+      errorCode: errorCode || '',
+      errorMessage: errorMessage || '',
+      finishedAt: now,
+      copySnapshot: body.copySnapshot,
+    }).catch((error) => console.warn('[publish_records] upsert failed', error));
     await notifyOwner(env, device.owner_id, 'job', device.id, { jobId, status });
   } else {
     await env.DB.prepare(
@@ -791,6 +819,9 @@ async function agentRegisterContent(req: Request, env: Env, device: DeviceRow): 
   const dramaKey = body.dramaKey ? String(body.dramaKey).slice(0, 200) : null;
   const coverPath = body.coverPath ? String(body.coverPath).slice(0, 500) : null;
   const promoGoUrl = body.promoGoUrl ? String(body.promoGoUrl).slice(0, 500) : null;
+  const promoLandingUrl = body.promoLandingUrl ? String(body.promoLandingUrl).slice(0, 500) : null;
+  const ownerSubId = body.ownerSubId ? String(body.ownerSubId).slice(0, 80) : null;
+  const dubSource = body.dubSource ? String(body.dubSource).slice(0, 40) : null;
   const attributionReady = body.attributionReady === false ? 0 : 1;
   if (!hash) return fail(400, 'E_VALIDATION', '缺少文件哈希');
   const existing = await env.DB.prepare(`SELECT * FROM contents WHERE id = ?`).bind(id).first<any>();
@@ -801,23 +832,199 @@ async function agentRegisterContent(req: Request, env: Env, device: DeviceRow): 
     }
     await env.DB.prepare(
       `UPDATE contents SET title = ?, description = ?, filename = ?, mime = ?, size = ?, hash = ?, duration_ms = ?,
-       source = ?, source_ref = ?, language = ?, drama_key = ?, cover_path = ?, promo_go_url = ?, attribution_ready = ?, updated_at = ? WHERE id = ?`
+       source = ?, source_ref = ?, language = ?, drama_key = ?, cover_path = ?, promo_go_url = ?, promo_landing_url = ?,
+       owner_sub_id = ?, dub_source = ?, storage_state = 'READY', purged_at = NULL, attribution_ready = ?, updated_at = ? WHERE id = ?`
     )
-      .bind(title, description, filename, mime, size, hash, durationMs, source, sourceRef, language, dramaKey, coverPath, promoGoUrl, attributionReady, now, id)
+      .bind(title, description, filename, mime, size, hash, durationMs, source, sourceRef, language, dramaKey, coverPath, promoGoUrl, promoLandingUrl, ownerSubId, dubSource, attributionReady, now, id)
       .run();
   } else {
     await env.DB.prepare(
       `INSERT INTO contents (id, owner_id, device_id, title, description, filename, mime, size, hash, duration_ms,
-       source, source_ref, language, drama_key, cover_path, promo_go_url, attribution_ready, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       source, source_ref, language, drama_key, cover_path, promo_go_url, promo_landing_url, owner_sub_id, dub_source,
+       storage_state, attribution_ready, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'READY', ?, ?, ?)`
     )
       .bind(id, device.owner_id, device.id, title, description, filename, mime, size, hash, durationMs,
-        source, sourceRef, language, dramaKey, coverPath, promoGoUrl, attributionReady, now, now)
+        source, sourceRef, language, dramaKey, coverPath, promoGoUrl, promoLandingUrl, ownerSubId, dubSource,
+        attributionReady, now, now)
       .run();
   }
   const row = await env.DB.prepare(`SELECT * FROM contents WHERE id = ?`).bind(id).first<any>();
   await notifyOwner(env, device.owner_id, 'contents', device.id, { contentId: id });
-  return json({ ok: true, content: { id: row.id, title: row.title, size: Number(row.size), hash: row.hash, relayStatus: row.relay_status } }, existing ? 200 : 201);
+  return json({ ok: true, content: { id: row.id, title: row.title, size: Number(row.size), hash: row.hash, relayStatus: row.relay_status, storageState: row.storage_state || 'READY' } }, existing ? 200 : 201);
+}
+
+async function upsertPublishRecord(
+  env: Env,
+  device: DeviceRow,
+  job: any,
+  data: {
+    status: string;
+    resultUrl: string;
+    errorCode: string;
+    errorMessage: string;
+    finishedAt: string;
+    copySnapshot?: any;
+  }
+): Promise<void> {
+  const content = await env.DB.prepare(`SELECT * FROM contents WHERE id = ?`).bind(job.content_id).first<any>();
+  const options = parseJsonSafe(job.options_json, {}) as any;
+  const snap = data.copySnapshot && typeof data.copySnapshot === 'object' ? data.copySnapshot : {};
+  const title = String(snap.title || options.title || content?.title || '').slice(0, 300);
+  const copyText = String(snap.description || snap.copyText || options.description || content?.description || '').slice(0, 10000);
+  const promoGoUrl = String(snap.promoGoUrl || content?.promo_go_url || '').slice(0, 500);
+  const promoLandingUrl = String(snap.promoLandingUrl || content?.promo_landing_url || '').slice(0, 500);
+  const now = nowIso();
+  const id = `rec_${String(job.id).replace(/[^A-Za-z0-9_]/g, '_')}`.slice(0, 64);
+  await env.DB.prepare(
+    `INSERT INTO publish_records (id, owner_id, device_id, batch_id, job_id, plan_id, content_id, account_id, platform,
+       language, drama_key, title, copy_text, promo_go_url, promo_landing_url, cover_key, result_url, status,
+       error_code, error_message, publish_at, finished_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(job_id) DO UPDATE SET
+       status = excluded.status, result_url = excluded.result_url, error_code = excluded.error_code,
+       error_message = excluded.error_message, title = excluded.title, copy_text = excluded.copy_text,
+       promo_go_url = excluded.promo_go_url, promo_landing_url = excluded.promo_landing_url,
+       cover_key = excluded.cover_key, finished_at = excluded.finished_at, updated_at = excluded.updated_at`
+  )
+    .bind(
+      id,
+      device.owner_id,
+      device.id,
+      job.batch_id || null,
+      job.id,
+      job.plan_id || null,
+      job.content_id || null,
+      job.account_id || null,
+      job.platform || '',
+      content?.language || snap.language || '',
+      content?.drama_key || snap.dramaKey || '',
+      title,
+      copyText,
+      promoGoUrl,
+      promoLandingUrl,
+      job.content_id || null,
+      data.resultUrl || null,
+      data.status,
+      data.errorCode || null,
+      data.errorMessage || null,
+      job.publish_at || job.not_before || null,
+      data.finishedAt,
+      now,
+      now
+    )
+    .run();
+}
+
+const CONTENT_TERMINAL_STATUSES = ['SUCCESS', 'FAILED', 'NEEDS_MANUAL', 'NEEDS_LOGIN', 'UNVERIFIED', 'CANCELLED'];
+const PURGE_FAILED_RETENTION_MS = 72 * 3600 * 1000;
+const PURGE_SUCCESS_GRACE_MS = 3 * 60 * 1000;
+
+async function agentContentsPurgeable(req: Request, env: Env, device: DeviceRow): Promise<Response> {
+  const body = await readJson<any>(req).catch(() => ({}));
+  const ids = [...new Set((Array.isArray(body.contentIds) ? body.contentIds : []).map(String).filter((x) => /^[A-Za-z0-9_-]{8,64}$/.test(x)))].slice(0, 200);
+  const items: any[] = [];
+  const nowMs = Date.now();
+  for (const contentId of ids) {
+    const content = await env.DB.prepare(`SELECT * FROM contents WHERE id = ? AND owner_id = ? AND device_id = ?`)
+      .bind(contentId, device.owner_id, device.id)
+      .first<any>();
+    if (!content) {
+      items.push({ contentId, purgeable: false, reason: 'not_found' });
+      continue;
+    }
+    const jobs = (await env.DB.prepare(
+      `SELECT id, status, platform, account_id, result_url, finished_at, publish_at FROM jobs
+       WHERE content_id = ? AND owner_id = ? ORDER BY created_at ASC`
+    )
+      .bind(contentId, device.owner_id)
+      .all<any>()).results || [];
+    if (!jobs.length) {
+      items.push({ contentId, purgeable: false, reason: 'no_jobs', source: content.source || '', assetKey: content.source_ref || '' });
+      continue;
+    }
+    if (jobs.some((j) => !CONTENT_TERMINAL_STATUSES.includes(String(j.status || '')))) {
+      items.push({ contentId, purgeable: false, reason: 'active_jobs', source: content.source || '', assetKey: content.source_ref || '' });
+      continue;
+    }
+    // 计划项仍引用（未物化或尚未结束）时不清理
+    const pendingPlan = await env.DB.prepare(
+      `SELECT COUNT(*) AS c FROM plan_items pi
+       LEFT JOIN jobs j ON j.id = pi.job_id
+       WHERE pi.content_id = ? AND pi.owner_id = ?
+         AND (j.id IS NULL OR j.status NOT IN ('SUCCESS','FAILED','NEEDS_MANUAL','NEEDS_LOGIN','UNVERIFIED','CANCELLED'))`
+    )
+      .bind(contentId, device.owner_id)
+      .first<any>();
+    if (Number(pendingPlan?.c || 0) > 0) {
+      items.push({ contentId, purgeable: false, reason: 'future_plan_ref', source: content.source || '', assetKey: content.source_ref || '' });
+      continue;
+    }
+    const failed = jobs.filter((j) => j.status !== 'SUCCESS');
+    const lastFinishedMs = jobs.reduce((max, j) => {
+      const t = j.finished_at ? Date.parse(j.finished_at) : 0;
+      return Number.isFinite(t) && t > max ? t : max;
+    }, 0);
+    const copies = jobs.filter((j) => j.status === 'SUCCESS').map((j) => ({
+      jobId: j.id,
+      platform: j.platform || '',
+      accountId: j.account_id || '',
+      resultUrl: j.result_url || '',
+      finishedAt: j.finished_at || '',
+    }));
+    if (failed.length) {
+      const expired = lastFinishedMs > 0 && nowMs - lastFinishedMs >= PURGE_FAILED_RETENTION_MS;
+      items.push({
+        contentId,
+        purgeable: expired,
+        reason: expired ? 'retention_expired' : 'awaiting_manual_or_retry',
+        purgeAt: expired ? new Date(nowMs).toISOString() : new Date(lastFinishedMs + PURGE_FAILED_RETENTION_MS).toISOString(),
+        source: content.source || '',
+        assetKey: content.source_ref || '',
+        dramaKey: content.drama_key || '',
+        language: content.language || '',
+        copies,
+      });
+    } else {
+      const purgeAtMs = (lastFinishedMs || nowMs) + PURGE_SUCCESS_GRACE_MS;
+      const ready = nowMs >= purgeAtMs;
+      items.push({
+        contentId,
+        purgeable: ready,
+        reason: ready ? 'all_success' : 'grace_period',
+        purgeAt: new Date(purgeAtMs).toISOString(),
+        source: content.source || '',
+        assetKey: content.source_ref || '',
+        dramaKey: content.drama_key || '',
+        language: content.language || '',
+        copies,
+      });
+    }
+  }
+  return json({ ok: true, items, graceMs: PURGE_SUCCESS_GRACE_MS, failedRetentionMs: PURGE_FAILED_RETENTION_MS });
+}
+
+async function agentContentPurged(req: Request, env: Env, device: DeviceRow, contentId: string): Promise<Response> {
+  const body = await readJson<any>(req).catch(() => ({}));
+  const content = await env.DB.prepare(`SELECT * FROM contents WHERE id = ? AND owner_id = ? AND device_id = ?`)
+    .bind(contentId, device.owner_id, device.id)
+    .first<any>();
+  if (!content) return fail(404, 'E_NOT_FOUND', '内容不存在');
+  const now = nowIso();
+  await env.DB.prepare(
+    `UPDATE contents SET storage_state = 'PURGED', purged_at = ?, relay_status = 'DELETED', relay_chunks = 0, updated_at = ?
+     WHERE id = ? AND owner_id = ? AND device_id = ?`
+  )
+    .bind(now, now, contentId, device.owner_id, device.id)
+    .run();
+  if (env.RELAY) {
+    const chunks = Math.min(500, Number(content.relay_chunks) || 0);
+    for (let i = 0; i < chunks; i += 1) {
+      await env.RELAY.delete(`relay/${contentId}/${i}`).catch(() => undefined);
+    }
+  }
+  await notifyOwner(env, device.owner_id, 'contents', device.id, { contentId, purged: true, reason: body.reason || '' });
+  return json({ ok: true, contentId, storageState: 'PURGED', purgedAt: now, freedBytes: Math.max(0, Math.round(Number(body.freedBytes) || 0)) });
 }
 
 async function handleRelay(

@@ -3,8 +3,10 @@ import fs from 'node:fs';
 import nodePath from 'node:path';
 import { APP_NAME, AGENT_VERSION, EXTENSION_WAIT_CAP_MS, PLATFORM_LOGIN_URLS } from './constants.js';
 import { renderBootstrapPage, renderLocalPage } from './ui.js';
-import { contentPublicView, removeLocalContent, saveUploadedContent, serveMedia, uploadRelay, cleanupRelay } from './media.js';
+import { contentPublicView, coverFileFor, removeLocalContent, saveUploadedContent, serveMedia, uploadRelay, cleanupRelay } from './media.js';
 import { importApexAssets, listApexCatalog } from './apex.js';
+import { cleanupManual, storageStatus } from './cleanup.js';
+import { planRolling, prepareRollingDay, resetRolling, summarizeRolling } from './rolling.js';
 import { CloudError } from './cloud.js';
 
 const MAX_JSON_BYTES = 6 * 1024 * 1024;
@@ -100,7 +102,9 @@ export function createServer(agent) {
 
     if (method === 'OPTIONS') {
       const wildcard =
-        path.startsWith('/local/media/') || path.startsWith('/local/extension/') || path.startsWith('/local/evidence') || path.startsWith('/local/apex/');
+        path.startsWith('/local/media/') || path.startsWith('/local/extension/') || path.startsWith('/local/evidence') ||
+        path.startsWith('/local/apex/') || path.startsWith('/local/covers/') || path.startsWith('/local/storage') ||
+        path.startsWith('/local/rolling');
       res.writeHead(204, corsHeaders(req, wildcard));
       res.end();
       return;
@@ -108,7 +112,9 @@ export function createServer(agent) {
 
     const segments = path.split('/').filter(Boolean).map((s) => decodeURIComponent(s));
     const wildcardCors =
-      path.startsWith('/local/media/') || path.startsWith('/local/extension/') || path.startsWith('/local/evidence') || path.startsWith('/local/apex/');
+      path.startsWith('/local/media/') || path.startsWith('/local/extension/') || path.startsWith('/local/evidence') ||
+      path.startsWith('/local/apex/') || path.startsWith('/local/covers/') || path.startsWith('/local/storage') ||
+      path.startsWith('/local/rolling');
 
     try {
       if (method === 'GET' && path === '/') {
@@ -122,6 +128,38 @@ export function createServer(agent) {
 
       if (path.startsWith('/local/media/') && (method === 'GET' || method === 'HEAD')) {
         serveMedia(req, res, agent.store, segments[2] || '');
+        return;
+      }
+
+      // 发布记录封面快照（本地视频清理后仍可预览）
+      if (method === 'GET' && segments[0] === 'local' && segments[1] === 'covers' && segments[2] && segments.length === 3) {
+        const id = String(segments[2]).replace(/[^A-Za-z0-9_-]/g, '');
+        const filePath = coverFileFor(agent.store, id);
+        if (!filePath || !fs.existsSync(filePath)) {
+          sendJson(req, res, 404, { ok: false, code: 'E_NOT_FOUND', message: '封面不存在' }, { wildcard: true });
+          return;
+        }
+        const lower = filePath.toLowerCase();
+        const mime = lower.endsWith('.png') ? 'image/png' : lower.endsWith('.webp') ? 'image/webp' : 'image/jpeg';
+        const buf = fs.readFileSync(filePath);
+        res.writeHead(200, {
+          'content-type': mime,
+          'cache-control': 'private, max-age=3600',
+          'content-length': buf.length,
+          ...corsHeaders(req, true),
+        });
+        res.end(buf);
+        return;
+      }
+
+      // 磁盘水位与清理状态
+      if (method === 'GET' && path === '/local/storage/status') {
+        const status = await storageStatus(agent);
+        sendJson(req, res, 200, status, { wildcard: true });
+        return;
+      }
+      if (method === 'GET' && path === '/local/rolling/status') {
+        sendJson(req, res, 200, { ok: true, run: summarizeRolling(agent) }, { wildcard: true });
         return;
       }
 
@@ -207,9 +245,47 @@ export function createServer(agent) {
         sendJson(req, res, 200, { ok: true });
         return;
       }
+      if (method === 'POST' && path === '/local/storage/cleanup') {
+        if (req.headers['x-streamx-local'] !== '1') {
+          sendJson(req, res, 403, { ok: false, code: 'E_CSRF', message: '缺少本地请求校验头' }, { wildcard: true });
+          return;
+        }
+        const result = await cleanupManual(agent);
+        sendJson(req, res, 200, result, { wildcard: true });
+        return;
+      }
+      if (method === 'POST' && path === '/local/rolling/plan') {
+        if (req.headers['x-streamx-local'] !== '1') {
+          sendJson(req, res, 403, { ok: false, code: 'E_CSRF', message: '缺少本地请求校验头' }, { wildcard: true });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const result = await planRolling(agent, body);
+        sendJson(req, res, 200, result, { wildcard: true });
+        return;
+      }
+      if (method === 'POST' && path === '/local/rolling/prepare-day') {
+        if (req.headers['x-streamx-local'] !== '1') {
+          sendJson(req, res, 403, { ok: false, code: 'E_CSRF', message: '缺少本地请求校验头' }, { wildcard: true });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const result = await prepareRollingDay(agent, body.date || '');
+        sendJson(req, res, 200, result, { wildcard: true });
+        return;
+      }
+      if (method === 'POST' && path === '/local/rolling/reset') {
+        if (req.headers['x-streamx-local'] !== '1') {
+          sendJson(req, res, 403, { ok: false, code: 'E_CSRF', message: '缺少本地请求校验头' }, { wildcard: true });
+          return;
+        }
+        const result = await resetRolling(agent);
+        sendJson(req, res, 200, result, { wildcard: true });
+        return;
+      }
       if (method === 'GET' && path === '/local/contents') {
         const contents = Object.values(agent.store.state.contents)
-          .map(contentPublicView)
+          .map((c) => contentPublicView(c))
           .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
         sendJson(req, res, 200, { ok: true, contents });
         return;

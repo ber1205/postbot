@@ -117,6 +117,14 @@ export class CloudClient {
     return this.request('POST', '/api/agent/contents', { body: payload, timeoutMs: 20000 });
   }
 
+  contentsPurgeable(contentIds) {
+    return this.request('POST', '/api/agent/contents/purgeable', { body: { contentIds }, timeoutMs: 20000 });
+  }
+
+  markContentPurged(contentId, payload) {
+    return this.request('POST', `/api/agent/contents/${encodeURIComponent(contentId)}/purged`, { body: payload, timeoutMs: 20000 });
+  }
+
   relayInit(contentId, payload) {
     return this.request('POST', `/api/agent/relay/${encodeURIComponent(contentId)}/init`, { body: payload, timeoutMs: 15000 });
   }

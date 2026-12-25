@@ -94,6 +94,7 @@ const TAB_META = {
   plans: ['发布计划', '按语言与账号组自动交叉分散排期，到点按计划发布'],
   batches: ['发布任务', '一条视频勾选多个账号，按账号查看进度'],
   jobs: ['任务记录', '查看全部任务、日志与截图证据'],
+  records: ['发布台账', '每次发布的文案、两条链接、封面与结果链接（本地视频清理后仍可查看）'],
 };
 
 const state = {
@@ -111,6 +112,9 @@ const state = {
   contents: [],
   batches: [],
   jobs: [],
+  records: [],
+  storageStatus: null,
+  rollingStatus: null,
   bindSessions: [],
   plans: [],
   planCapabilities: null,
@@ -511,6 +515,7 @@ async function refreshCurrent(silent = false) {
     else if (state.tab === 'plans') await loadPlans();
     else if (state.tab === 'batches') await loadBatches();
     else if (state.tab === 'jobs') await loadJobs();
+    else if (state.tab === 'records') await loadRecords();
   } catch (error) {
     if (!silent && error.status !== 401) toast(error.message || '加载失败', 'error');
   }
@@ -537,14 +542,18 @@ async function updateBadges() {
 
 /* ================= Overview ================= */
 async function loadOverview() {
-  const [ovRes, bsRes, batchRes] = await Promise.all([
+  const [ovRes, bsRes, batchRes, storageRes, rollingRes] = await Promise.all([
     api('/api/overview'),
     api('/api/bind-sessions'),
     api('/api/batches?limit=8'),
+    agentFetch('/local/storage/status', { method: 'GET' }, 6000).catch(() => null),
+    agentFetch('/local/rolling/status', { method: 'GET' }, 6000).catch(() => null),
   ]);
   state.overview = ovRes.overview;
   state.bindSessions = bsRes.bindSessions || [];
   state.batches = batchRes.batches || [];
+  state.storageStatus = storageRes || null;
+  state.rollingStatus = rollingRes?.run || null;
   const ov = state.overview;
   const accStatuses = ov.accounts.statuses || {};
   const jobStatuses = ov.jobs.statuses || {};
@@ -584,6 +593,9 @@ async function loadOverview() {
       </div>
     </div>
 
+    ${renderStoragePanel(state.storageStatus)}
+    ${renderRollingPanel(state.rollingStatus)}
+
     ${
       activeBinds.length
         ? `<div class="panel">
@@ -614,6 +626,141 @@ async function loadOverview() {
         <dt>第 4 步</dt><dd>勾选若干平台若干账号创建发布批次，在此查看每个账号的进度与结果。</dd>
       </div>
     </div>`;
+}
+
+function renderStoragePanel(st) {
+  if (!st) {
+    return `<div class="panel">
+      <div class="panel-head"><h2>本机磁盘与素材回收</h2><span class="hint">未连接本机助手</span></div>
+      <div class="hint">启动本机助手后这里会显示各磁盘水位、素材占用与已回收空间。</div>
+    </div>`;
+  }
+  const levelLabel = { ok: '正常', warn: '注意', block: '空间不足（已阻止新导入）', emergency: '紧急', unknown: '未知' }[st.level] || st.level;
+  const usage = st.usage || {};
+  const stats = st.cleanupStats || {};
+  const disks = Array.isArray(st.disks) && st.disks.length ? st.disks : (st.disk ? [st.disk] : []);
+  const diskRows = disks.map((d) => {
+    const freeGB = Number(d.freeGB || 0);
+    const totalGB = Number(d.totalGB || 0);
+    const usedPct = totalGB ? Math.min(100, Math.round(((totalGB - freeGB) / totalGB) * 100)) : 0;
+    const barColor = d.level === 'ok' ? 'var(--ok, #22c55e)' : d.level === 'warn' ? '#f59e0b' : '#ef4444';
+    return `<div style="margin-top:6px">
+      <dt>${esc(d.label || '磁盘')} (${esc(d.drive || '')})</dt>
+      <dd><strong>${freeGB.toFixed(2)} GB 可用</strong> / ${totalGB.toFixed(2)} GB（已用 ${usedPct}%）<span class="hint"> · ${esc(d.level || '')}</span></dd>
+      <div style="height:8px;background:rgba(148,163,184,.25);border-radius:999px;overflow:hidden;margin-top:4px"><i style="display:block;height:100%;width:${usedPct}%;background:${barColor}"></i></div>
+    </div>`;
+  }).join('');
+  return `<div class="panel">
+    <div class="panel-head">
+      <h2>本机磁盘与素材回收</h2>
+      <div class="actions">
+        <span class="badge ${st.level === 'ok' ? 'ONLINE' : st.level === 'warn' ? 'PENDING' : 'FAILED'}">${esc(levelLabel)}</span>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="storage-cleanup">立即清理已完成素材</button>
+      </div>
+    </div>
+    <div class="kv">
+      ${diskRows}
+      <dt>导入门禁</dt><dd>可用空间低于 ${Number((st.thresholds?.blockFreeBytes || 0) / 1073741824).toFixed(0)} GB 安全水位，或本次素材导入后会低于该水位时，自动阻止新素材导入</dd>
+      <dt>空间占用</dt><dd>ApexSlide 源库 ${fmtSize(usage.apex?.bytes)} · StreamX 工作副本 ${fmtSize(usage.contents?.bytes)} · 封面 ${fmtSize(usage.covers?.bytes)} · Chrome 环境 ${fmtSize(usage.chrome?.bytes)} · 证据 ${fmtSize(usage.evidence?.bytes)}</dd>
+      <dt>已自动回收</dt><dd>累计清理 ${Number(stats.totalFiles || 0)} 个文件 / ${fmtSize(stats.totalBytes)} · 已释放 ApexSlide 素材 ${Number(stats.totalReleased || 0)} 条 · 最近回收 ${fmtTime(stats.lastAt)}</dd>
+      <dt>保留策略</dt><dd>成功终态后约 3 分钟宽限期自动清理本地副本并通知 ApexSlide 删除源文件；失败/待人工素材保留约 72 小时；封面快照保留用于台账预览</dd>
+    </div>
+  </div>`;
+}
+
+function renderRollingPanel(run) {
+  const today = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const todayStr = `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`;
+  const next = run
+    ? (run.schedule || []).find((d) => !d.prepared && d.date >= todayStr) || (run.schedule || []).find((d) => !d.prepared)
+    : null;
+  const scheduleHtml = run
+    ? `<div class="table-wrap" style="margin-top:8px"><table><thead><tr><th>日期</th><th>状态</th><th>各语种素材</th></tr></thead><tbody>
+        ${(run.schedule || []).map((d) => `<tr>
+          <td>${esc(d.date)} ${d.isToday ? '<span class="lang-chip">今天</span>' : ''}</td>
+          <td>${d.prepared ? '<span class="lang-chip ok">已导入</span>' : '<span class="lang-chip">待准备（未下载）</span>'}</td>
+          <td>${Object.entries(d.languages || {}).map(([lang, x]) => `${esc(LANGUAGE_LABELS[lang] || lang)}：${x.dramaCount} 部 / ${x.assetCount} 条`).join(' · ') || '-'}</td>
+        </tr>`).join('')}
+      </tbody></table></div>`
+    : `<div class="hint" style="margin-top:8px">还没有多天滚动计划。选择天数后只会导入“当天”素材，未来几天仅保存选择清单，不会提前下载占用磁盘。</div>`;
+  return `<div class="panel">
+    <div class="panel-head">
+      <h2>多天滚动准备（不预下载全部天数）</h2>
+      <span class="hint">只导入今天的素材；未来日期按需逐天准备</span>
+    </div>
+    <div class="toolbar" style="margin-top:0">
+      <label class="field">运行天数
+        <select id="rolling-days">
+          ${[1, 2, 3, 4, 5, 6, 7].map((n) => `<option value="${n}" ${run && Number(run.days) === n ? 'selected' : ''}>${n} 天</option>`).join('')}
+        </select>
+      </label>
+      <label class="field">每天每语种剧数
+        <input type="number" id="rolling-dramas" min="1" max="5" value="${Number(run?.rules?.dailyDramas) || 2}" style="width:80px" />
+      </label>
+      <label class="field">每剧素材数
+        <input type="number" id="rolling-assets" min="1" max="10" value="${Number(run?.rules?.assetsPerDrama) || 5}" style="width:80px" />
+      </label>
+      <div class="field">语种
+        ${['ja', 'th', 'ar', 'es'].map((l) => `<label class="lang-option" style="margin-right:6px"><input type="checkbox" name="rolling-lang" value="${l}" checked /> ${esc(LANGUAGE_LABELS[l] || l)}</label>`).join('')}
+      </div>
+      <button type="button" class="btn btn-primary btn-sm" data-action="rolling-plan">生成滚动计划（仅导入今天）</button>
+      ${next ? `<button type="button" class="btn btn-ghost btn-sm" data-action="rolling-prepare-day" data-date="${esc(next.date)}">准备 ${esc(next.date)} 素材</button>` : ''}
+      ${run ? `<button type="button" class="btn btn-ghost btn-sm" data-action="rolling-reset">重置滚动计划</button>` : ''}
+    </div>
+    ${run?.warnings?.length ? `<div class="hint" style="color:#f59e0b;margin-top:6px">${run.warnings.map(esc).join('<br/>')}</div>` : ''}
+    ${scheduleHtml}
+  </div>`;
+}
+
+async function handleStorageCleanup() {
+  try {
+    const res = await agentFetch('/local/storage/cleanup', { method: 'POST', body: {} }, 120000);
+    toast(`清理完成：${res.purgedCount || 0} 条素材，释放 ${fmtSize(res.freedBytes || 0)}`, 'success');
+    await loadOverview();
+  } catch (error) {
+    toast(error.message || '清理失败', 'error');
+  }
+}
+
+async function handleRollingPlan() {
+  const days = Number(document.getElementById('rolling-days')?.value) || 1;
+  const dailyDramas = Number(document.getElementById('rolling-dramas')?.value) || 2;
+  const assetsPerDrama = Number(document.getElementById('rolling-assets')?.value) || 5;
+  const languages = $$('input[name="rolling-lang"]:checked').map((el) => el.value);
+  if (!languages.length) return toast('至少选择一个语种', 'error');
+  try {
+    const res = await agentFetch('/local/rolling/plan', {
+      method: 'POST',
+      body: { days, dailyDramas, assetsPerDrama, languages, prepareToday: true },
+    }, 300000);
+    const prep = res.prepared || {};
+    toast(`滚动计划已生成：共 ${days} 天；今天导入 ${prep.importedIds?.length || 0} 条，未来 ${prep.deferredDays || 0} 天仅保存清单未下载`, 'success');
+    await loadOverview();
+  } catch (error) {
+    toast(error.message || '生成滚动计划失败', 'error');
+  }
+}
+
+async function handleRollingPrepareDay(date) {
+  if (!date) return;
+  try {
+    const res = await agentFetch('/local/rolling/prepare-day', { method: 'POST', body: { date } }, 300000);
+    toast(`${date} 已导入 ${res.importedIds?.length || 0} 条素材${res.errors?.length ? `，${res.errors.length} 条失败` : ''}`, res.errors?.length ? 'error' : 'success');
+    await loadOverview();
+  } catch (error) {
+    toast(error.message || '准备当日素材失败', 'error');
+  }
+}
+
+async function handleRollingReset() {
+  try {
+    await agentFetch('/local/rolling/reset', { method: 'POST', body: {} });
+    toast('滚动计划已重置', 'success');
+    await loadOverview();
+  } catch (error) {
+    toast(error.message || '重置失败', 'error');
+  }
 }
 
 /* ================= Devices ================= */
@@ -1155,6 +1302,10 @@ async function loadContents() {
     </div>`;
 }
 
+function localCoverUrl(key) {
+  return key ? `${state.agentBase}/local/covers/${encodeURIComponent(key)}` : '';
+}
+
 function renderContentRow(content) {
   const tags = [];
   if (content.source && content.source !== 'local') tags.push('<span class="lang-chip">素材库</span>');
@@ -1162,12 +1313,20 @@ function renderContentRow(content) {
   if (content.attributionReady === false) {
     tags.push('<span class="lang-chip danger">缺推广链接</span>');
   }
+  if (content.storageState === 'PURGED') tags.push('<span class="lang-chip">本地视频已清理</span>');
+  const cover = localCoverUrl(content.coverKey || content.id);
   return `
     <tr>
       <td>
-        <strong>${esc(content.title || content.filename || '未命名视频')}</strong>
-        ${tags.length ? `<span class="cell-sub">${tags.join(' ')}</span>` : ''}
-        ${content.description ? `<span class="cell-sub">${esc(content.description.slice(0, 80))}</span>` : ''}
+        <div style="display:flex;gap:10px;align-items:flex-start">
+          <img src="${esc(cover)}" alt="封面" style="width:48px;height:64px;object-fit:cover;border-radius:6px;background:rgba(148,163,184,.2);flex:0 0 auto" onerror="this.style.display='none'" />
+          <div>
+            <strong>${esc(content.title || content.filename || '未命名视频')}</strong>
+            ${tags.length ? `<span class="cell-sub">${tags.join(' ')}</span>` : ''}
+            ${content.description ? `<span class="cell-sub">${esc(content.description.slice(0, 80))}</span>` : ''}
+            ${content.promoLandingUrl ? `<span class="cell-sub">推荐链接：${esc(content.promoLandingUrl)}</span>` : ''}
+          </div>
+        </div>
       </td>
       <td>${fmtSize(content.size)}</td>
       <td>${esc(content.deviceName || content.deviceId)}</td>
@@ -1203,9 +1362,9 @@ async function openApexImportModal() {
     ? dramas
         .map((drama) => {
           const langLabel = LANGUAGE_LABELS[drama.lang] || drama.lang || '未标语言';
-          const promoBad = !drama.attributionReady
-            ? '<span class="lang-chip danger">缺推广链接（可导入但排期会被拦截）</span>'
-            : '<span class="lang-chip ok">推广链接就绪</span>';
+          const promoBad = drama.promoOk
+            ? '<span class="lang-chip ok">推广链接就绪</span>'
+            : `<span class="lang-chip danger">推广链接校验失败：${esc((drama.promoErrors || ['缺推广链接']).join('；'))}</span>`;
           const eps = (drama.episodes || [])
             .map((ep) => {
               const disabled = !ep.exists || Boolean(ep.importedContentId);
@@ -2608,6 +2767,52 @@ async function deleteAccount(accountId) {
   }
 }
 
+/* ================= 发布台账 ================= */
+async function loadRecords() {
+  const data = await api('/api/publish-records?limit=150');
+  state.records = data.records || [];
+  const rows = state.records;
+  contentEl.innerHTML = `
+    <div class="panel">
+      <div class="panel-head">
+        <h2>发布台账（最近 ${rows.length} 条）</h2>
+        <span class="hint">保留发布时的文案快照（恰好两条链接）、封面与结果链接；本地视频清理后仍可查看</span>
+      </div>
+      ${
+        rows.length
+          ? `<div class="stack">${rows.map(renderRecordCard).join('')}</div>`
+          : `<div class="empty">暂无发布记录。完成一次发布任务后，这里会保存发布文案、两条链接、封面与结果链接。</div>`
+      }
+    </div>`;
+}
+
+function renderRecordCard(r) {
+  const cover = localCoverUrl(r.coverKey || r.contentId);
+  const links = [];
+  if (r.promoGoUrl) links.push(`<a href="${esc(r.promoGoUrl)}" target="_blank" rel="noreferrer">${esc(r.promoGoUrl)}</a>`);
+  if (r.promoLandingUrl) links.push(`<a href="${esc(r.promoLandingUrl)}" target="_blank" rel="noreferrer">${esc(r.promoLandingUrl)}</a>`);
+  return `<div class="item-card">
+    <div style="display:flex;gap:12px;align-items:flex-start;width:100%">
+      <img src="${esc(cover)}" alt="封面" style="width:64px;height:86px;object-fit:cover;border-radius:8px;background:rgba(148,163,184,.2);flex:0 0 auto" onerror="this.style.display='none'" />
+      <div style="min-width:0;flex:1">
+        <div class="title">
+          ${esc(r.title || r.contentId || '未命名内容')}
+          ${badge(r.status, { SUCCESS: '成功', FAILED: '失败', NEEDS_MANUAL: '需人工', NEEDS_LOGIN: '需登录', UNVERIFIED: '待确认' })}
+          <span class="badge">${esc(platformLabel(r.platform))}</span>
+          ${r.language ? `<span class="lang-chip">${esc(LANGUAGE_LABELS[r.language] || r.language)}</span>` : ''}
+        </div>
+        <div class="meta">
+          账号：${esc(r.accountLabel || r.accountId || '-')} · 完成时间：${fmtTime(r.finishedAt)}
+          ${r.resultUrl ? ` · <a href="${esc(r.resultUrl)}" target="_blank" rel="noreferrer">查看发布结果</a>` : ''}
+          ${r.errorMessage ? ` · <span style="color:#ef4444">${esc(r.errorCode || '')} ${esc(r.errorMessage)}</span>` : ''}
+        </div>
+        ${r.copyText ? `<pre style="white-space:pre-wrap;word-break:break-word;background:rgba(15,23,42,.35);border-radius:8px;padding:8px 10px;margin:8px 0;font-size:12px;line-height:1.55">${esc(r.copyText)}</pre>` : ''}
+        ${links.length ? `<div class="meta">链接（${links.length} 条）：${links.map((x, i) => `${i + 1}. ${x}`).join(' &nbsp; ')}</div>` : ''}
+      </div>
+    </div>
+  </div>`;
+}
+
 /* ================= Action dispatch ================= */
 async function handleAction(action, el) {
   const id = el.dataset.id || '';
@@ -2615,6 +2820,21 @@ async function handleAction(action, el) {
   switch (action) {
     case 'goto-batches':
       switchTab('batches');
+      break;
+    case 'goto-records':
+      switchTab('records');
+      break;
+    case 'storage-cleanup':
+      await handleStorageCleanup();
+      break;
+    case 'rolling-plan':
+      await handleRollingPlan();
+      break;
+    case 'rolling-prepare-day':
+      await handleRollingPrepareDay(el.dataset.date || '');
+      break;
+    case 'rolling-reset':
+      await handleRollingReset();
       break;
     case 'batch-pick-new':
       await openBatchModal();

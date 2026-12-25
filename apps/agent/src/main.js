@@ -27,6 +27,8 @@ import {
   hostInfo,
 } from './chrome.js';
 import { contentPublicView, ensureContentAvailable, uploadRelay } from './media.js';
+import { buildCopySnapshot } from './copy.js';
+import { runCleanupSweep } from './cleanup.js';
 import { createServer } from './server.js';
 
 const TERMINAL_JOB_STATUSES = ['SUCCESS', 'FAILED', 'NEEDS_MANUAL', 'NEEDS_LOGIN', 'UNVERIFIED', 'CANCELLED'];
@@ -281,6 +283,11 @@ export class Agent {
       } catch (error) {
         this.log(`空闲清理异常：${error?.message || error}`);
       }
+      try {
+        await runCleanupSweep(this, { trigger: 'auto' });
+      } catch (error) {
+        this.log(`自动清理异常：${error?.message || error}`);
+      }
     }
   }
 
@@ -502,6 +509,40 @@ export class Agent {
       return;
     }
 
+    const localContent = this.store.state.contents?.[content.id] || {};
+    const mergedContent = {
+      ...content,
+      ...localContent,
+      title: content.title || localContent.title,
+      description: localContent.description || content.description || '',
+      language: localContent.language || job.content?.language || '',
+      dramaKey: localContent.dramaKey || job.content?.dramaKey || '',
+      promoGoUrl: localContent.promoGoUrl || job.content?.promoGoUrl || '',
+      promoLandingUrl: localContent.promoLandingUrl || job.content?.promoLandingUrl || '',
+      ownerSubId: localContent.ownerSubId || job.content?.ownerSubId || 'op_001',
+      source: localContent.source || job.content?.source || 'local',
+      sourceRef: localContent.sourceRef || job.content?.sourceRef || '',
+      apexSource: localContent.apexSource || '',
+      apexBaseId: localContent.apexBaseId || '',
+    };
+    const copySnapshot = buildCopySnapshot(mergedContent, job.options || {});
+    const isApex = mergedContent.source === 'apexslide';
+    if (isApex && !copySnapshot.validation?.ok) {
+      const msg = `推广文案/链接校验失败：${(copySnapshot.validation?.errors || []).join('；') || '链接数量异常'}`;
+      this.log(`任务 ${job.id} 被阻止：${msg}`);
+      await this.cloud
+        .jobStatus(job.id, {
+          status: 'FAILED',
+          step: '推广链接校验失败',
+          errorCode: 'E_PROMO_INVALID',
+          errorMessage: msg,
+          leaseId: job.leaseId,
+          copySnapshot,
+        })
+        .catch(() => undefined);
+      return;
+    }
+
     const tracker = {
       jobId: job.id,
       batchId: job.batchId,
@@ -509,6 +550,7 @@ export class Agent {
       envId: env.envId,
       contentId: content.id,
       remoteContent: Boolean(content.remote),
+      copySnapshot,
       startedAt: Date.now(),
     };
     this.jobTrackers.set(job.id, tracker);
@@ -551,13 +593,16 @@ export class Agent {
         timeoutMs: job.timeoutMs,
         content: {
           id: content.id,
-          title: content.title,
-          description: content.description || '',
+          title: copySnapshot.title || content.title,
+          description: copySnapshot.description || content.description || '',
           filename: content.filename,
           mime: content.mime,
           size: Number(content.size) || 0,
           durationMs: job.content?.durationMs || null,
           hash: job.content?.hash || content.hash || '',
+          language: mergedContent.language || '',
+          promoGoUrl: copySnapshot.promoGoUrl || '',
+          promoLandingUrl: copySnapshot.promoLandingUrl || '',
         },
         account: {
           id: account.id,
@@ -568,7 +613,15 @@ export class Agent {
           envId: env.envId,
           status: account.status || '',
         },
-        options: job.options || {},
+        options: {
+          ...(job.options || {}),
+          title: copySnapshot.title || job.options?.title || '',
+          description: copySnapshot.description || job.options?.description || '',
+          xText: copySnapshot.xText || '',
+          promoGoUrl: copySnapshot.promoGoUrl || '',
+          promoLandingUrl: copySnapshot.promoLandingUrl || '',
+          copySnapshot,
+        },
         expectedIdentity: job.expectedIdentity || {},
       },
       mediaUrl,
@@ -668,6 +721,7 @@ export class Agent {
       errorCode: body.errorCode,
       errorMessage: body.errorMessage,
       leaseId,
+      copySnapshot: tracker?.copySnapshot || body.copySnapshot || undefined,
     };
     let res;
     try {
@@ -700,6 +754,11 @@ export class Agent {
       }
       this.store.save();
       this.log(`任务 ${jobId} 结束：${status}${body.message ? `（${body.message}）` : ''}`);
+      if (status === 'SUCCESS' || status === 'FAILED' || status === 'UNVERIFIED') {
+        runCleanupSweep(this, { trigger: `terminal:${status}` }).catch((error) =>
+          this.log(`终态后清理检查失败：${error?.message || error}`)
+        );
+      }
       if (status === 'NEEDS_MANUAL' || status === 'NEEDS_LOGIN') {
         this.envs.front(env.envId).catch(() => undefined);
       } else {

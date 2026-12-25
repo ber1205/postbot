@@ -16,7 +16,9 @@ function sha256File(filePath) {
   });
 }
 
-export function contentPublicView(content) {
+export function contentPublicView(content, store = null) {
+  const coverPath = content.coverPath || '';
+  const coverExists = Boolean(coverPath && fs.existsSync(coverPath));
   return {
     id: content.id,
     title: content.title,
@@ -27,10 +29,25 @@ export function contentPublicView(content) {
     hash: content.hash || '',
     local: fs.existsSync(content.localPath || ''),
     relayStatus: content.relayStatus || 'NONE',
+    source: content.source || 'local',
+    sourceRef: content.sourceRef || '',
+    language: content.language || '',
+    dramaKey: content.dramaKey || '',
+    promoGoUrl: content.promoGoUrl || '',
+    promoLandingUrl: content.promoLandingUrl || '',
+    ownerSubId: content.ownerSubId || '',
+    coverUrl: coverExists ? `/local/covers/${encodeURIComponent(content.id)}` : '',
+    coverAvailable: coverExists,
     createdAt: content.createdAt,
     updatedAt: content.updatedAt,
-    source: content.source || 'local',
   };
+}
+
+export function coverFileFor(store, contentId) {
+  const id = String(contentId || '').replace(/[^A-Za-z0-9_-]/g, '');
+  if (!id) return '';
+  const names = fs.readdirSync(store.coversDir).filter((n) => n.startsWith(`${id}.`));
+  return names.length ? path.join(store.coversDir, names[0]) : '';
 }
 
 export async function saveUploadedContent(agent, req, url) {
@@ -239,7 +256,16 @@ export async function ensureContentAvailable(agent, jobContent) {
     size,
     hash: hash.digest('hex'),
     localPath: finalPath,
-    source: 'relay',
+    source: jobContent.source || 'relay',
+    sourceRef: jobContent.sourceRef || '',
+    language: jobContent.language || '',
+    dramaKey: jobContent.dramaKey || '',
+    promoGoUrl: jobContent.promoGoUrl || '',
+    promoLandingUrl: jobContent.promoLandingUrl || '',
+    ownerSubId: jobContent.ownerSubId || '',
+    apexSource: '',
+    apexBaseId: '',
+    attributionReady: jobContent.attributionReady !== false,
     relayStatus: 'READY',
     createdAt: now,
     updatedAt: now,

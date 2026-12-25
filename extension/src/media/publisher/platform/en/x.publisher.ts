@@ -184,7 +184,8 @@ export async function xPublish(ctx: any): Promise<any> {
 
     const textarea = await waitFor(() => query('tweetTextarea'), 45000, 'tweetTextarea');
 
-    const rawText = [ctx.title, ctx.description].filter(Boolean).join('\n\n').trim();
+    const xText = String((ctx.options as any)?.xText || '').trim();
+    const rawText = xText || [ctx.title, ctx.description].filter(Boolean).join('\n\n').trim();
     const tags = Array.isArray(ctx.options?.tags) ? ctx.options.tags : [];
     const tagText = tags
       .map((tag: string) => `#${String(tag).replace(/^#/, '').trim()}`)
@@ -192,7 +193,7 @@ export async function xPublish(ctx: any): Promise<any> {
       .join(' ');
     let fullText = [rawText, tagText].filter(Boolean).join('\n\n').trim();
     if (fullText.length > maxTextLength) {
-      fullText = fullText.slice(0, maxTextLength);
+      fullText = xText && !tagText ? (xText.length > maxTextLength ? xText.slice(0, maxTextLength) : xText) : fullText.slice(0, maxTextLength);
     }
     if (fullText) await fillEditable(textarea, fullText);
 
