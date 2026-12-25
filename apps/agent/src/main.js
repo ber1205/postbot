@@ -28,7 +28,8 @@ import {
 } from './chrome.js';
 import { contentPublicView, ensureContentAvailable, uploadRelay } from './media.js';
 import { buildCopySnapshot } from './copy.js';
-import { runCleanupSweep } from './cleanup.js';
+import { runCleanupSweep, assertSystemHealthy, runSelfCheck } from './cleanup.js';
+import { verifyPromoLink } from './linkHealth.js';
 import { createServer } from './server.js';
 
 const TERMINAL_JOB_STATUSES = ['SUCCESS', 'FAILED', 'NEEDS_MANUAL', 'NEEDS_LOGIN', 'UNVERIFIED', 'CANCELLED'];
@@ -288,6 +289,11 @@ export class Agent {
       } catch (error) {
         this.log(`自动清理异常：${error?.message || error}`);
       }
+      try {
+        await runSelfCheck(this, { force: false });
+      } catch (error) {
+        this.log(`每日自检异常：${error?.message || error}`);
+      }
     }
   }
 
@@ -484,6 +490,22 @@ export class Agent {
     this.log(
       `dispatchJob 进入：${job.id}（platform=${job.platform || '-'} env=${job.account?.envId || '-'} content=${job.content?.id || '-'}）`
     );
+    try {
+      await assertSystemHealthy(this, '发布任务');
+    } catch (error) {
+      const msg = error?.message || '系统自检异常，已暂停发布';
+      this.log(`任务 ${job.id} 被系统自检阻止：${msg}`);
+      await this.cloud
+        .jobStatus(job.id, {
+          status: 'FAILED',
+          step: '系统自检暂停',
+          errorCode: error?.code || 'E_SYSTEM_PAUSED',
+          errorMessage: msg,
+          leaseId: job.leaseId,
+        })
+        .catch(() => undefined);
+      return;
+    }
     const account = job.account || {};
     const env = this.findOrCreateEnv({
       accountId: account.id || null,
@@ -522,8 +544,8 @@ export class Agent {
       ownerSubId: localContent.ownerSubId || job.content?.ownerSubId || 'op_001',
       source: localContent.source || job.content?.source || 'local',
       sourceRef: localContent.sourceRef || job.content?.sourceRef || '',
-      apexSource: localContent.apexSource || '',
-      apexBaseId: localContent.apexBaseId || '',
+      apexSource: localContent.apexSource || job.content?.apexSource || '',
+      apexBaseId: localContent.apexBaseId || job.content?.apexBaseId || '',
     };
     const copySnapshot = buildCopySnapshot(mergedContent, job.options || {});
     const isApex = mergedContent.source === 'apexslide';
@@ -541,6 +563,31 @@ export class Agent {
         })
         .catch(() => undefined);
       return;
+    }
+    if (isApex) {
+      const check = await verifyPromoLink(this, {
+        promoGoUrl: copySnapshot.promoGoUrl || mergedContent.promoGoUrl,
+        promoLandingUrl: copySnapshot.promoLandingUrl || mergedContent.promoLandingUrl,
+        apexSource: mergedContent.apexSource || '',
+        apexBaseId: mergedContent.apexBaseId || '',
+        language: mergedContent.language || '',
+        ownerSubId: mergedContent.ownerSubId || this.store.state.apexSubId || 'op_001',
+      }).catch((error) => ({ ok: false, code: 'E_LINK_CHECK', reason: error?.message || String(error) }));
+      if (!check.ok) {
+        const msg = `推广链接实测未通过（${check.code || 'E_LINK_UNHEALTHY'}）：${check.reason || '链接不可用'}；已阻止发布，请换同语种健康剧目`;
+        this.log(`任务 ${job.id} 被阻止：${msg}`);
+        await this.cloud
+          .jobStatus(job.id, {
+            status: 'FAILED',
+            step: '推广链接实测未通过',
+            errorCode: 'E_PROMO_LINK_UNHEALTHY',
+            errorMessage: msg,
+            leaseId: job.leaseId,
+            copySnapshot,
+          })
+          .catch(() => undefined);
+        return;
+      }
     }
 
     const tracker = {

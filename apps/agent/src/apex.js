@@ -8,7 +8,8 @@ import crypto from 'node:crypto';
 import { CloudError } from './cloud.js';
 import { randomId, sanitizeFilename } from './store.js';
 import { normalizeApexLanding, validatePromoLinks } from './copy.js';
-import { assertDiskForImport } from './cleanup.js';
+import { assertDiskForImport, assertSystemHealthy } from './cleanup.js';
+import { verifyPromoLink } from './linkHealth.js';
 
 const SUPPORTED_SCHEMA = 'apexslide.handoff.v1';
 
@@ -257,6 +258,7 @@ export async function importApexAssets(agent, body = {}) {
       plannedBytes.push(Number(ep.size_bytes) || 0);
     }
   }
+  await assertSystemHealthy(agent, 'import');
   await assertDiskForImport(agent, plannedBytes.reduce((a, b) => a + b, 0));
 
   let processed = 0;
@@ -269,6 +271,7 @@ export async function importApexAssets(agent, body = {}) {
     const pv = promoValidation(agent, manifest, drama, promo, lang);
     const description = buildDescription(drama);
     const episodes = Array.isArray(drama.episodes) ? drama.episodes : [];
+    let linkCheck = null;
     for (const ep of episodes) {
       if (processed >= limit) break;
       const assetKey = String(ep.asset_key || '');
@@ -283,6 +286,24 @@ export async function importApexAssets(agent, body = {}) {
         // 生产推广链接强校验：账号、语种、剧、结构、就绪状态任意不符都拒绝导入
         if (!pv.ok) {
           errors.push({ assetKey, error: `推广链接校验失败：${pv.errors.join('；')}`, code: 'E_PROMO_INVALID' });
+          continue;
+        }
+        if (!linkCheck) {
+          linkCheck = await verifyPromoLink(agent, {
+            promoGoUrl: pv.promoGoUrl,
+            promoLandingUrl: pv.promoLandingUrl,
+            apexSource: drama.source,
+            apexBaseId: drama.base_id,
+            language: lang,
+            ownerSubId: pv.ownerSubId || pv.expectedSubId,
+          });
+        }
+        if (!linkCheck.ok) {
+          errors.push({
+            assetKey,
+            error: `推广链接实测未通过：${linkCheck.reason || linkCheck.code}`,
+            code: linkCheck.code || 'E_PROMO_LINK_UNHEALTHY',
+          });
           continue;
         }
         const existingId = byRef.get(assetKey);
@@ -373,6 +394,8 @@ export async function importApexAssets(agent, body = {}) {
           sourceRef: assetKey,
           language: lang,
           dramaKey: dKey,
+          apexSource: content.apexSource,
+          apexBaseId: content.apexBaseId,
           coverPath: coverLocal || content.coverSourcePath,
           promoGoUrl: pv.promoGoUrl,
           promoLandingUrl: pv.promoLandingUrl,

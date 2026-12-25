@@ -434,6 +434,8 @@ async function claimTask(env: Env, device: DeviceRow): Promise<any | null> {
                 promoGoUrl: content.promo_go_url || '',
                 promoLandingUrl: content.promo_landing_url || '',
                 ownerSubId: content.owner_sub_id || '',
+                apexSource: content.apex_source || '',
+                apexBaseId: content.apex_base_id || '',
                 attributionReady: content.attribution_ready === undefined || content.attribution_ready === null
                   ? true
                   : Number(content.attribution_ready) !== 0,
@@ -822,6 +824,8 @@ async function agentRegisterContent(req: Request, env: Env, device: DeviceRow): 
   const promoLandingUrl = body.promoLandingUrl ? String(body.promoLandingUrl).slice(0, 500) : null;
   const ownerSubId = body.ownerSubId ? String(body.ownerSubId).slice(0, 80) : null;
   const dubSource = body.dubSource ? String(body.dubSource).slice(0, 40) : null;
+  const apexSource = body.apexSource ? String(body.apexSource).slice(0, 40) : null;
+  const apexBaseId = body.apexBaseId ? String(body.apexBaseId).slice(0, 80) : null;
   const attributionReady = body.attributionReady === false ? 0 : 1;
   if (!hash) return fail(400, 'E_VALIDATION', '缺少文件哈希');
   const existing = await env.DB.prepare(`SELECT * FROM contents WHERE id = ?`).bind(id).first<any>();
@@ -833,20 +837,20 @@ async function agentRegisterContent(req: Request, env: Env, device: DeviceRow): 
     await env.DB.prepare(
       `UPDATE contents SET title = ?, description = ?, filename = ?, mime = ?, size = ?, hash = ?, duration_ms = ?,
        source = ?, source_ref = ?, language = ?, drama_key = ?, cover_path = ?, promo_go_url = ?, promo_landing_url = ?,
-       owner_sub_id = ?, dub_source = ?, storage_state = 'READY', purged_at = NULL, attribution_ready = ?, updated_at = ? WHERE id = ?`
+       owner_sub_id = ?, dub_source = ?, apex_source = ?, apex_base_id = ?, storage_state = 'READY', purged_at = NULL, attribution_ready = ?, updated_at = ? WHERE id = ?`
     )
-      .bind(title, description, filename, mime, size, hash, durationMs, source, sourceRef, language, dramaKey, coverPath, promoGoUrl, promoLandingUrl, ownerSubId, dubSource, attributionReady, now, id)
+      .bind(title, description, filename, mime, size, hash, durationMs, source, sourceRef, language, dramaKey, coverPath, promoGoUrl, promoLandingUrl, ownerSubId, dubSource, apexSource, apexBaseId, attributionReady, now, id)
       .run();
   } else {
     await env.DB.prepare(
       `INSERT INTO contents (id, owner_id, device_id, title, description, filename, mime, size, hash, duration_ms,
        source, source_ref, language, drama_key, cover_path, promo_go_url, promo_landing_url, owner_sub_id, dub_source,
-       storage_state, attribution_ready, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'READY', ?, ?, ?)`
+       apex_source, apex_base_id, storage_state, attribution_ready, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'READY', ?, ?, ?)`
     )
       .bind(id, device.owner_id, device.id, title, description, filename, mime, size, hash, durationMs,
         source, sourceRef, language, dramaKey, coverPath, promoGoUrl, promoLandingUrl, ownerSubId, dubSource,
-        attributionReady, now, now)
+        apexSource, apexBaseId, attributionReady, now, now)
       .run();
   }
   const row = await env.DB.prepare(`SELECT * FROM contents WHERE id = ?`).bind(id).first<any>();
@@ -1022,6 +1026,7 @@ async function agentContentPurged(req: Request, env: Env, device: DeviceRow, con
     for (let i = 0; i < chunks; i += 1) {
       await env.RELAY.delete(`relay/${contentId}/${i}`).catch(() => undefined);
     }
+    await env.RELAY.delete(`relay-cover/${contentId}`).catch(() => undefined);
   }
   await notifyOwner(env, device.owner_id, 'contents', device.id, { contentId, purged: true, reason: body.reason || '' });
   return json({ ok: true, contentId, storageState: 'PURGED', purgedAt: now, freedBytes: Math.max(0, Math.round(Number(body.freedBytes) || 0)) });
@@ -1094,9 +1099,32 @@ async function handleRelay(
     return json({ ok: true });
   }
 
+  if (action === 'cover' && method === 'POST') {
+    if (content.device_id !== device.id) return fail(403, 'E_CONFLICT', '只有上传该视频的原始设备可以上传封面');
+    const mime = String(req.headers.get('content-type') || 'image/jpeg').toLowerCase();
+    if (!/^image\/(jpeg|png|webp)$/.test(mime)) return fail(400, 'E_VALIDATION', '封面类型仅支持 jpeg/png/webp');
+    const buf = await req.arrayBuffer();
+    if (!buf.byteLength || buf.byteLength > 2 * 1024 * 1024) return fail(413, 'E_VALIDATION', '封面大小需在 2MB 以内');
+    await env.RELAY!.put(`relay-cover/${contentId}`, buf, { httpMetadata: { contentType: mime, cacheControl: 'private, max-age=1800' } });
+    return json({ ok: true, size: buf.byteLength, mime });
+  }
+  if (action === 'cover' && method === 'GET') {
+    const obj = await env.RELAY!.get(`relay-cover/${contentId}`);
+    if (!obj) return fail(404, 'E_NOT_FOUND', '封面不存在');
+    return new Response(obj.body, {
+      status: 200,
+      headers: {
+        'content-type': obj.httpMetadata?.contentType || 'image/jpeg',
+        'content-length': String(obj.size),
+        'cache-control': 'private, max-age=1800',
+      },
+    });
+  }
+
   if (action === 'meta' && method === 'GET') {
     const upload = await env.DB.prepare(`SELECT * FROM relay_uploads WHERE content_id = ?`).bind(contentId).first<any>();
     if (!upload || upload.status !== 'READY') return fail(409, 'E_CONFLICT', '中转文件尚未就绪');
+    const coverHead = await env.RELAY!.head(`relay-cover/${contentId}`).catch(() => null);
     return json({
       ok: true,
       meta: {
@@ -1108,6 +1136,7 @@ async function handleRelay(
         size: Number(upload.size || content.size || 0),
         chunks: Number(upload.chunks || 0),
         hash: upload.hash || content.hash,
+        coverAvailable: Boolean(coverHead),
       },
     });
   }
@@ -1131,6 +1160,7 @@ async function handleRelay(
       if (listed.objects.length > 0) await env.RELAY!.delete(listed.objects.map((o: any) => o.key));
       cursor = listed.truncated ? listed.cursor : undefined;
     } while (cursor);
+    await env.RELAY!.delete(`relay-cover/${contentId}`).catch(() => undefined);
     const now = nowIso();
     await env.DB.prepare(`UPDATE relay_uploads SET status = 'DELETED', updated_at = ? WHERE content_id = ?`).bind(now, contentId).run().catch(() => undefined);
     await env.DB.prepare(`UPDATE contents SET relay_status = 'DELETED', relay_chunks = 0, updated_at = ? WHERE id = ?`).bind(now, contentId).run().catch(() => undefined);

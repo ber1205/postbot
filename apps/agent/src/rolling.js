@@ -1,6 +1,8 @@
 // 多天滚动准备：只生成未来多天的素材选择元数据，实际仅导入“当天”的视频，避免预先占用 N 天磁盘。
 import { CloudError } from './cloud.js';
 import { listApexCatalog, importApexAssets } from './apex.js';
+import { assertSystemHealthy } from './cleanup.js';
+import { filterHealthyDramas } from './linkHealth.js';
 
 function todayStr(offsetDays = 0) {
   const d = new Date(Date.now() + offsetDays * 86400000);
@@ -34,7 +36,8 @@ export function isDramaEligible(drama, lang) {
 }
 
 export async function planRolling(agent, body = {}) {
-  const days = Math.min(14, Math.max(1, Number(body.days) || 1));
+  await assertSystemHealthy(agent, 'rolling-plan');
+  const days = Math.min(7, Math.max(1, Number(body.days) || 1));
   const startDate = /^\d{4}-\d{2}-\d{2}$/.test(String(body.startDate || '')) ? String(body.startDate) : todayStr(0);
   const languages = (Array.isArray(body.languages) && body.languages.length ? body.languages : ['ja', 'th', 'ar', 'es'])
     .map((x) => String(x).toLowerCase())
@@ -56,12 +59,18 @@ export async function planRolling(agent, body = {}) {
   const selections = {};
   const warnings = [];
   for (const lang of languages) {
-    const dramas = (catalog.dramas || []).filter((d) => {
+    const eligible = (catalog.dramas || []).filter((d) => {
       const e = isDramaEligible(d, lang);
       if (!e.ok && d.lang === lang) warnings.push(`${d.name || d.dramaKey}: ${e.reason}`);
       return e.ok;
     });
-    if (!dramas.length) warnings.push(`语种 ${lang} 没有符合条件（实测配音/推广就绪/文件存在）的素材`);
+    // 发布前链接实测：自动跳过失败/回退/仍在排队剧目，只从同语种健康剧目中选
+    const { healthy, skipped } = await filterHealthyDramas(agent, eligible, lang);
+    for (const item of skipped || []) {
+      warnings.push(`${item.name || item.dramaKey}: 推广链接实测未通过（${item.reason || item.code}），已跳过`);
+    }
+    const dramas = healthy;
+    if (!dramas.length) warnings.push(`语种 ${lang} 没有符合条件（实测配音/推广就绪/文件存在/链接健康）的素材`);
     // 轮转起点按语种保存，避免每天总选同一批剧
     if (!agent.store.state.rollingPointer || typeof agent.store.state.rollingPointer !== 'object') agent.store.state.rollingPointer = {};
     let cursor = Number(agent.store.state.rollingPointer[lang] || 0) % Math.max(1, dramas.length);
@@ -124,6 +133,7 @@ export async function planRolling(agent, body = {}) {
 }
 
 export async function prepareRollingDay(agent, date) {
+  await assertSystemHealthy(agent, 'rolling-prepare');
   const run = agent.store.state.rollingRun;
   if (!run) throw new CloudError('尚未生成多天滚动计划', 400, 'E_ROLLING_NO_PLAN');
   const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(String(date || '')) ? String(date) : run.startDate;

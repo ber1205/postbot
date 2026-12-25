@@ -174,6 +174,20 @@ export async function uploadRelay(agent, contentId) {
   if (chunks > MAX_RELAY_CHUNKS) throw new CloudError('视频分片过多，无法中转', 400, 'E_TOO_LARGE');
   const hash = content.hash || (await sha256File(content.localPath));
   await agent.cloud.relayInit(contentId, { size, chunks, hash });
+  // 同步封面快照到云端中转，供远程执行设备在发布后台账展示封面
+  try {
+    const coverPath = content.coverPath || coverFileFor(agent.store, contentId);
+    if (coverPath && fs.existsSync(coverPath)) {
+      const coverStat = fs.statSync(coverPath);
+      if (coverStat.size > 0 && coverStat.size <= 2 * 1024 * 1024) {
+        const lower = coverPath.toLowerCase();
+        const mime = lower.endsWith('.png') ? 'image/png' : lower.endsWith('.webp') ? 'image/webp' : 'image/jpeg';
+        await agent.cloud.relayCoverUpload(contentId, fs.readFileSync(coverPath), mime).catch((e) => agent.log(`封面上传中转失败（忽略）：${e?.message || e}`));
+      }
+    }
+  } catch (error) {
+    agent.log(`封面上传中转异常（忽略）：${error?.message || error}`);
+  }
   const fd = fs.openSync(content.localPath, 'r');
   try {
     for (let index = 0; index < chunks; index += 1) {
@@ -246,6 +260,19 @@ export async function ensureContentAvailable(agent, jobContent) {
     out.end(resolve);
   });
   fs.renameSync(tmpPath, finalPath);
+  let coverLocal = '';
+  try {
+    const cover = await agent.cloud.relayCoverDownload(contentId);
+    if (cover?.buffer?.length && cover.buffer.length <= 2 * 1024 * 1024) {
+      const ct = String(cover.contentType || '').toLowerCase();
+      const ext = ct.includes('png') ? '.png' : ct.includes('webp') ? '.webp' : '.jpg';
+      fs.mkdirSync(agent.store.coversDir, { recursive: true });
+      coverLocal = path.join(agent.store.coversDir, `${contentId}${ext}`);
+      fs.writeFileSync(coverLocal, cover.buffer);
+    }
+  } catch (error) {
+    agent.log(`下载远程内容封面失败（忽略）：${error?.message || error}`);
+  }
   const now = new Date().toISOString();
   const content = {
     id: contentId,
@@ -263,8 +290,9 @@ export async function ensureContentAvailable(agent, jobContent) {
     promoGoUrl: jobContent.promoGoUrl || '',
     promoLandingUrl: jobContent.promoLandingUrl || '',
     ownerSubId: jobContent.ownerSubId || '',
-    apexSource: '',
-    apexBaseId: '',
+    apexSource: jobContent.apexSource || '',
+    apexBaseId: jobContent.apexBaseId || '',
+    coverPath: coverLocal,
     attributionReady: jobContent.attributionReady !== false,
     relayStatus: 'READY',
     createdAt: now,

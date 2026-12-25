@@ -39,6 +39,10 @@ function emptyState() {
     contents: {},
     evidence: [],
     cleanupStats: { totalFiles: 0, totalBytes: 0, totalReleased: 0, lastAt: null, lastRun: null },
+    cleanupRetries: {},
+    linkHealth: {},
+    autoPause: { paused: false, reasons: [], at: null },
+    lastSelfCheck: null,
     rollingRun: null,
     usedAssets: {},
     apexSubId: 'op_001',
@@ -68,7 +72,8 @@ export class Store {
     this.tmpDir = path.join(dataDir, 'tmp');
     this.evidenceDir = path.join(dataDir, 'evidence');
     this.coversDir = path.join(dataDir, 'covers');
-    for (const dir of [this.dataDir, this.contentsDir, this.envsDir, this.chromeDir, this.logsDir, this.tmpDir, this.evidenceDir, this.coversDir]) {
+    this.reportsDir = path.join(dataDir, 'reports');
+    for (const dir of [this.dataDir, this.contentsDir, this.envsDir, this.chromeDir, this.logsDir, this.tmpDir, this.evidenceDir, this.coversDir, this.reportsDir]) {
       fs.mkdirSync(dir, { recursive: true });
     }
     this.load();
@@ -89,6 +94,9 @@ export class Store {
         }
         if (!this.state.storagePolicy || typeof this.state.storagePolicy !== 'object') {
           this.state.storagePolicy = emptyState().storagePolicy;
+        }
+        for (const key of ['cleanupRetries', 'linkHealth', 'autoPause']) {
+          if (!this.state[key] || typeof this.state[key] !== 'object') this.state[key] = key === 'autoPause' ? { paused: false, reasons: [], at: null } : {};
         }
         this.state.apexSubId = this.state.apexSubId || 'op_001';
       }

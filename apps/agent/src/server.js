@@ -5,7 +5,7 @@ import { APP_NAME, AGENT_VERSION, EXTENSION_WAIT_CAP_MS, PLATFORM_LOGIN_URLS } f
 import { renderBootstrapPage, renderLocalPage } from './ui.js';
 import { contentPublicView, coverFileFor, removeLocalContent, saveUploadedContent, serveMedia, uploadRelay, cleanupRelay } from './media.js';
 import { importApexAssets, listApexCatalog } from './apex.js';
-import { cleanupManual, storageStatus } from './cleanup.js';
+import { cleanupManual, runSelfCheck, storageStatus } from './cleanup.js';
 import { planRolling, prepareRollingDay, resetRolling, summarizeRolling } from './rolling.js';
 import { CloudError } from './cloud.js';
 
@@ -19,17 +19,23 @@ function isAllowedOrigin(origin) {
   return '';
 }
 
-function corsHeaders(req, wildcard = false) {
+function isExtensionOrigin(origin) {
+  return /^chrome-extension:\/\/[a-p]{32}$/.test(origin || '');
+}
+
+function corsHeaders(req) {
   const origin = req.headers.origin || '';
-  const allow = wildcard ? '*' : isAllowedOrigin(origin) || origin || '*';
-  return {
-    'access-control-allow-origin': allow,
+  // 仅允许 StreamX 控制台、本机控制台与已安装 Chrome 扩展（扩展页面源）；不再反射任意 Origin，也不下发通配符
+  const allow = isAllowedOrigin(origin) || (isExtensionOrigin(origin) ? origin : '');
+  const headers = {
     'access-control-allow-methods': 'GET,POST,PUT,PATCH,DELETE,HEAD,OPTIONS',
     'access-control-allow-headers': 'content-type, x-streamx-local, x-streamx-env-id, x-streamx-env-secret, range',
     'access-control-allow-private-network': 'true',
     'access-control-max-age': '600',
     vary: 'Origin',
   };
+  if (allow) headers['access-control-allow-origin'] = allow;
+  return headers;
 }
 
 function sendJson(req, res, status, data, options = {}) {
@@ -100,12 +106,19 @@ export function createServer(agent) {
     const path = url.pathname;
     const method = (req.method || 'GET').toUpperCase();
 
+    const origin = req.headers.origin || '';
+    if (origin && !isAllowedOrigin(origin) && !isExtensionOrigin(origin)) {
+      if (method === 'OPTIONS') {
+        res.writeHead(403, { 'content-type': 'application/json; charset=utf-8', vary: 'Origin' });
+        res.end(JSON.stringify({ ok: false, code: 'E_ORIGIN_DENIED', message: '来源不被本地 Agent 允许' }));
+        return;
+      }
+      sendJson(req, res, 403, { ok: false, code: 'E_ORIGIN_DENIED', message: '来源不被本地 Agent 允许' });
+      return;
+    }
+
     if (method === 'OPTIONS') {
-      const wildcard =
-        path.startsWith('/local/media/') || path.startsWith('/local/extension/') || path.startsWith('/local/evidence') ||
-        path.startsWith('/local/apex/') || path.startsWith('/local/covers/') || path.startsWith('/local/storage') ||
-        path.startsWith('/local/rolling');
-      res.writeHead(204, corsHeaders(req, wildcard));
+      res.writeHead(204, corsHeaders(req));
       res.end();
       return;
     }
@@ -251,6 +264,15 @@ export function createServer(agent) {
           return;
         }
         const result = await cleanupManual(agent);
+        sendJson(req, res, 200, result, { wildcard: true });
+        return;
+      }
+      if (method === 'POST' && path === '/local/storage/selfcheck') {
+        if (req.headers['x-streamx-local'] !== '1') {
+          sendJson(req, res, 403, { ok: false, code: 'E_CSRF', message: '缺少本地请求校验头' }, { wildcard: true });
+          return;
+        }
+        const result = await runSelfCheck(agent, { force: true });
         sendJson(req, res, 200, result, { wildcard: true });
         return;
       }

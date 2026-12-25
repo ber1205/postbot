@@ -638,7 +638,24 @@ function renderStoragePanel(st) {
   const levelLabel = { ok: '正常', warn: '注意', block: '空间不足（已阻止新导入）', emergency: '紧急', unknown: '未知' }[st.level] || st.level;
   const usage = st.usage || {};
   const stats = st.cleanupStats || {};
+  const health = st.health || {};
+  const mem = health.memory || {};
+  const orphan = health.apexOrphan || {};
+  const lh = health.linkHealth || st.linkHealth || {};
+  const pause = st.autoPause || { paused: false, reasons: [] };
+  const lastCheck = st.lastSelfCheck || null;
   const disks = Array.isArray(st.disks) && st.disks.length ? st.disks : (st.disk ? [st.disk] : []);
+  const pauseHtml = pause.paused
+    ? `<div style="margin:10px 0;padding:10px 12px;border:1px solid rgba(239,68,68,.5);background:rgba(127,29,29,.25);border-radius:10px">
+        <strong style="color:#fca5a5">新任务已自动暂停</strong>
+        <ul style="margin:6px 0 0 18px">${(pause.reasons || []).map((r) => `<li>${esc(r.message || '')}${r.steps ? `<br><span class="hint">建议：${esc(r.steps)}</span>` : ''}</li>`).join('')}</ul>
+      </div>`
+    : '';
+  const failedLinks = (lh.entries || []).filter((e) => !e.ok && !e.expired).slice(0, 6);
+  const memText = `${fmtSize(mem.freePhysBytes || 0)} 可用物理 / ${fmtSize(mem.freeCommitBytes || 0)} 可用提交 · WUDFHost ${fmtSize(mem.wudfHostBytes || 0)}${Number(mem.wudfHostBytes || 0) > 4 * 1024 ** 3 ? '（≥4GB，建议重启系统）' : ''}`;
+  const orphanText = `blob ${Number(orphan.blobFiles || 0)} 个 / ${fmtSize(orphan.blobBytes || 0)}，其中无引用 ${Number(orphan.orphanFiles || 0)} 个 / ${fmtSize(orphan.orphanBytes || 0)}；待处理释放 ${Number(orphan.pendingReleaseFiles || 0)}，待消费回执 ${Number(orphan.pendingAckFiles || 0)}，清理重试 ${Number(orphan.cleanupRetries || 0)}`;
+  const linkText = `健康 ${Number(lh.ok || 0)} / 缓存 ${Number(lh.total || 0)}${failedLinks.length ? `；最近失败：${failedLinks.map((e) => `${e.source}/${e.baseId || '-'}（${e.reason || e.code}）`).join('；')}` : ''}`;
+  const selfCheckText = lastCheck ? `${esc(lastCheck.status || '')} · ${fmtTime(lastCheck.at)}${lastCheck.alerts ? ` · 告警 ${lastCheck.alerts} 项` : ''}` : '尚未生成';
   const diskRows = disks.map((d) => {
     const freeGB = Number(d.freeGB || 0);
     const totalGB = Number(d.totalGB || 0);
@@ -655,11 +672,17 @@ function renderStoragePanel(st) {
       <h2>本机磁盘与素材回收</h2>
       <div class="actions">
         <span class="badge ${st.level === 'ok' ? 'ONLINE' : st.level === 'warn' ? 'PENDING' : 'FAILED'}">${esc(levelLabel)}</span>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="storage-selfcheck">运行每日自检</button>
         <button type="button" class="btn btn-ghost btn-sm" data-action="storage-cleanup">立即清理已完成素材</button>
       </div>
     </div>
+    ${pauseHtml}
     <div class="kv">
       ${diskRows}
+      <dt>系统内存</dt><dd>${esc(memText)}</dd>
+      <dt>ApexSlide Blob / 回执</dt><dd>${esc(orphanText)}</dd>
+      <dt>来源链接健康</dt><dd>${esc(linkText)}</dd>
+      <dt>每日自检</dt><dd>${selfCheckText}</dd>
       <dt>导入门禁</dt><dd>可用空间低于 ${Number((st.thresholds?.blockFreeBytes || 0) / 1073741824).toFixed(0)} GB 安全水位，或本次素材导入后会低于该水位时，自动阻止新素材导入</dd>
       <dt>空间占用</dt><dd>ApexSlide 源库 ${fmtSize(usage.apex?.bytes)} · StreamX 工作副本 ${fmtSize(usage.contents?.bytes)} · 封面 ${fmtSize(usage.covers?.bytes)} · Chrome 环境 ${fmtSize(usage.chrome?.bytes)} · 证据 ${fmtSize(usage.evidence?.bytes)}</dd>
       <dt>已自动回收</dt><dd>累计清理 ${Number(stats.totalFiles || 0)} 个文件 / 实际释放 ${fmtSize(stats.totalBytes)} · 已解除工作副本 ${Number(stats.totalReleased || 0)} 条（${fmtSize(stats.totalUnlinkedBytes)}）· 最近回收 ${fmtTime(stats.lastAt)}</dd>
@@ -721,6 +744,16 @@ async function handleStorageCleanup() {
     await loadOverview();
   } catch (error) {
     toast(error.message || '清理失败', 'error');
+  }
+}
+
+async function handleStorageSelfCheck() {
+  try {
+    const res = await agentFetch('/local/storage/selfcheck', { method: 'POST', body: {} }, 30000);
+    toast(`自检完成：${res.status === 'ok' ? '正常' : '发现告警'}${res.alerts ? `（${res.alerts} 项）` : ''}`, res.status === 'ok' ? 'success' : 'error');
+    await loadOverview();
+  } catch (error) {
+    toast(error.message || '自检失败', 'error');
   }
 }
 
@@ -2827,6 +2860,9 @@ async function handleAction(action, el) {
       break;
     case 'storage-cleanup':
       await handleStorageCleanup();
+      break;
+    case 'storage-selfcheck':
+      await handleStorageSelfCheck();
       break;
     case 'rolling-plan':
       await handleRollingPlan();

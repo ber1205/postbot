@@ -118,7 +118,7 @@ export function buildCopySnapshot(content = {}, options = {}) {
   const desc = stripUrls(descriptionRaw).slice(0, 1800);
   const isApex = String(content.source || options.source || '') === 'apexslide' || Boolean(goUrl || landingUrl);
 
-  if (!isApex || (!goUrl && !landingUrl)) {
+  if (!isApex) {
     return {
       title,
       description: descriptionRaw.slice(0, 5000),
@@ -151,6 +151,12 @@ export function buildCopySnapshot(content = {}, options = {}) {
     promoLandingUrl: landingUrl,
     urlCount: countUrls(body),
     language: lang,
-    validation: { ok: validation.ok && countUrls(body) === 2, errors: validation.errors },
+    validation: {
+      ok: validation.ok && countUrls(body) === 2,
+      errors: [
+        ...validation.errors,
+        ...(countUrls(body) !== 2 ? [`正文链接数量应为 2，实际为 ${countUrls(body)}`] : []),
+      ],
+    },
   };
 }

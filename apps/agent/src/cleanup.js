@@ -2,7 +2,13 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import os from 'node:os';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { CloudError } from './cloud.js';
+import { linkHealthSummary } from './linkHealth.js';
+
+const execFileAsync = promisify(execFile);
 
 const GB = 1024 * 1024 * 1024;
 const MB = 1024 * 1024;
@@ -80,6 +86,215 @@ function levelForDisk(disk, policy) {
 
 const LEVEL_RANK = { ok: 1, warn: 2, block: 3, emergency: 4, unknown: 5 };
 
+async function readMemoryHealth(agent) {
+  const now = Date.now();
+  if (agent._memoryCache && now - agent._memoryCache.at < 30000) return agent._memoryCache.value;
+  let value = {
+    platform: process.platform,
+    freePhysBytes: os.freemem(),
+    totalPhysBytes: os.totalmem(),
+    freeCommitBytes: 0,
+    totalCommitBytes: 0,
+    wudfHostBytes: 0,
+    wudfProcessCount: 0,
+    source: 'os',
+  };
+  if (process.platform === 'win32') {
+    try {
+      const script = [
+        '$os=Get-CimInstance Win32_OperatingSystem;',
+        '$w=@(Get-Process WUDFHost -ErrorAction SilentlyContinue);',
+        '$wmax=($w | Measure-Object PrivateMemorySize64 -Maximum).Maximum;',
+        '[pscustomobject]@{freePhys=[int64]$os.FreePhysicalMemory*1024;totalPhys=[int64]$os.TotalVisibleMemorySize*1024;freeVirt=[int64]$os.FreeVirtualMemory*1024;totalVirt=[int64]$os.TotalVirtualMemorySize*1024;wudf=if($wmax){[int64]$wmax}else{0};wudfCount=$w.Count} | ConvertTo-Json -Compress',
+      ].join(' ');
+      const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+        timeout: 8000,
+        windowsHide: true,
+        maxBuffer: 64 * 1024,
+      });
+      const parsed = JSON.parse(String(stdout || '{}').trim() || '{}');
+      value = {
+        platform: 'win32',
+        freePhysBytes: Number(parsed.freePhys) || value.freePhysBytes,
+        totalPhysBytes: Number(parsed.totalPhys) || value.totalPhysBytes,
+        freeCommitBytes: Number(parsed.freeVirt) || 0,
+        totalCommitBytes: Number(parsed.totalVirt) || 0,
+        wudfHostBytes: Number(parsed.wudf) || 0,
+        wudfProcessCount: Number(parsed.wudfCount) || 0,
+        source: 'windows',
+      };
+    } catch (error) {
+      agent.log(`读取 Windows 内存健康信息失败（回退 os）：${error?.message || error}`);
+    }
+  } else if (process.platform === 'linux') {
+    try {
+      const raw = fs.readFileSync('/proc/meminfo', 'utf8');
+      const kb = (name) => Number((raw.match(new RegExp(`^${name}:\\s+(\\d+)`, 'm')) || [])[1] || 0) * 1024;
+      value.freeCommitBytes = kb('CommitLimit') - kb('Committed_AS');
+      value.totalCommitBytes = kb('CommitLimit');
+      value.source = 'proc';
+    } catch {
+      /* ignore */
+    }
+  }
+  agent._memoryCache = { at: now, value };
+  return value;
+}
+
+async function readApexOrphanHealth(agent) {
+  const now = Date.now();
+  if (agent._apexHealthCache && now - agent._apexHealthCache.at < 60000) return agent._apexHealthCache.value;
+  const result = {
+    storageRoot: '',
+    blobFiles: 0,
+    blobBytes: 0,
+    orphanFiles: 0,
+    orphanBytes: 0,
+    userFiles: 0,
+    pendingReleaseFiles: 0,
+    pendingAckFiles: 0,
+    cleanupRetries: Object.keys(agent.store.state.cleanupRetries || {}).length,
+  };
+  try {
+    const handoffDir = handoffDirOf(agent);
+    result.pendingReleaseFiles = listDirSafe(path.join(handoffDir, 'release')).filter((n) => n.endsWith('.json')).length;
+    result.pendingAckFiles = listDirSafe(path.join(handoffDir, 'ack')).filter((n) => n.endsWith('.json')).length;
+    const manifest = JSON.parse(fs.readFileSync(manifestPathOf(agent), 'utf8').replace(/^\uFEFF/, ''));
+    result.storageRoot = String(manifest.storage_root || '');
+    if (result.storageRoot && fs.existsSync(result.storageRoot)) {
+      const userInodes = new Set();
+      const usersRoot = path.join(result.storageRoot, 'users');
+      const walkUsers = (dir) => {
+        for (const e of listDirSafe(dir)) {
+          const fp = path.join(dir, e);
+          const st = fs.statSync(fp, { throwIfNoEntry: false });
+          if (!st) continue;
+          if (st.isDirectory()) walkUsers(fp);
+          else if (st.isFile()) {
+            result.userFiles += 1;
+            userInodes.add(`${st.dev}:${st.ino}`);
+          }
+        }
+      };
+      walkUsers(usersRoot);
+      const blobRoot = path.join(result.storageRoot, 'blobs');
+      const walkBlobs = (dir, depth = 0) => {
+        if (depth > 3) return;
+        for (const e of listDirSafe(dir)) {
+          if (e === 'tmp' || e === 'subs') continue;
+          const fp = path.join(dir, e);
+          const st = fs.statSync(fp, { throwIfNoEntry: false });
+          if (!st) continue;
+          if (st.isDirectory()) walkBlobs(fp, depth + 1);
+          else if (st.isFile()) {
+            result.blobFiles += 1;
+            result.blobBytes += st.size;
+            const referenced = Number(st.nlink || 1) > 1 || userInodes.has(`${st.dev}:${st.ino}`);
+            if (!referenced) {
+              result.orphanFiles += 1;
+              result.orphanBytes += st.size;
+            }
+          }
+        }
+      };
+      walkBlobs(blobRoot);
+    }
+  } catch {
+    /* manifest 尚未生成时忽略 */
+  }
+  agent._apexHealthCache = { at: now, value: result };
+  return result;
+}
+
+function autoPauseReasonOf(status, health) {
+  const reasons = [];
+  const memory = health.memory || {};
+  if (Number(memory.wudfHostBytes || 0) > 4 * GB) {
+    reasons.push({
+      code: 'E_WUDF_MEMORY',
+      message: `WUDFHost 私有内存 ${(memory.wudfHostBytes / GB).toFixed(1)}GB（≥4GB），疑似 Windows 驱动宿主泄漏`,
+      steps: '保存工作后重启 Windows 释放内存；重启前不要启动新的发布/导入任务',
+    });
+  }
+  if (Number(memory.freeCommitBytes || 0) > 0 && Number(memory.freeCommitBytes) < 2 * GB) {
+    reasons.push({
+      code: 'E_SYSTEM_MEMORY',
+      message: `系统可用提交内存仅 ${(memory.freeCommitBytes / GB).toFixed(2)}GB（<2GB）`,
+      steps: '关闭未使用的 Chrome/程序并重启 Windows；确认内存恢复后再发布',
+    });
+  }
+  if (status.level === 'emergency') {
+    reasons.push({
+      code: 'E_DISK_CRITICAL',
+      message: `本地磁盘空间进入紧急水位（${Number(status.disk?.freeGB || 0).toFixed(2)}GB）`,
+      steps: '立即清理已完成素材与缓存，确认 D 盘可用空间恢复后再继续',
+    });
+  }
+  const orphanBytes = Number(health.apexOrphan?.orphanBytes || 0);
+  if (orphanBytes > 10 * GB) {
+    reasons.push({
+      code: 'E_APEX_ORPHAN_BLOBS',
+      message: `ApexSlide 无引用 blob 约 ${(orphanBytes / GB).toFixed(1)}GB（>10GB），回收链路可能未生效`,
+      steps: '确认 ApexSlide 无活跃下载后运行 GC/清理孤儿 blob，再继续新任务',
+    });
+  }
+  return {
+    paused: reasons.length > 0,
+    reasons,
+    at: new Date().toISOString(),
+  };
+}
+
+export async function assertSystemHealthy(agent, actionLabel = '新任务') {
+  const status = await storageStatus(agent, { bypassCache: true });
+  if (!status.autoPause?.paused) return;
+  const first = status.autoPause.reasons[0];
+  const lines = status.autoPause.reasons.map((r) => `${r.message}；建议：${r.steps}`).join(' | ');
+  throw new CloudError(
+    `系统自检异常，已自动暂停${actionLabel}：${lines}`,
+    503,
+    first.code || 'E_SYSTEM_PAUSED',
+    { autoPause: status.autoPause, health: status.health }
+  );
+}
+
+export async function runSelfCheck(agent, { force = false } = {}) {
+  const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date());
+  const last = agent.store.state.lastSelfCheck;
+  if (!force && last && last.date === day && last.status) return last;
+  const status = await storageStatus(agent, { bypassCache: true });
+  const report = {
+    date: day,
+    generatedAt: new Date().toISOString(),
+    status: status.autoPause?.paused ? 'paused' : 'ok',
+    level: status.level,
+    disks: status.disks,
+    memory: status.health?.memory || {},
+    apexOrphan: status.health?.apexOrphan || {},
+    linkHealth: status.health?.linkHealth || {},
+    autoPause: status.autoPause || { paused: false, reasons: [] },
+    cleanupStats: status.cleanupStats || {},
+    thresholds: status.thresholds,
+  };
+  const dir = path.join(agent.store.dataDir, 'reports');
+  const file = path.join(dir, `selfcheck-${day}.json`);
+  try {
+    writeJsonAtomicSync(file, report);
+    agent.log(`已生成每日自检报告：${file}（status=${report.status}）`);
+  } catch (error) {
+    agent.log(`写入每日自检报告失败：${error?.message || error}`);
+  }
+  agent.store.state.lastSelfCheck = {
+    date: day,
+    at: report.generatedAt,
+    status: report.status,
+    alerts: report.autoPause.reasons.length,
+    file,
+  };
+  agent.store.save();
+  return { ...agent.store.state.lastSelfCheck, report };
+}
+
 export async function storageStatus(agent, { bypassCache = false } = {}) {
   const now = Date.now();
   if (!bypassCache && agent._storageCache && now - agent._storageCache.at < 12000) {
@@ -123,6 +338,9 @@ export async function storageStatus(agent, { bypassCache = false } = {}) {
   const disks = apexView && apexView.drive.toLowerCase() !== dataView.drive.toLowerCase() ? [dataView, apexView] : [dataView];
   const worst = disks.reduce((acc, d) => (LEVEL_RANK[d.level] > LEVEL_RANK[acc.level] || (LEVEL_RANK[d.level] === LEVEL_RANK[acc.level] && d.free < acc.free) ? d : acc), disks[0]);
   const level = worst?.level || 'unknown';
+  const [memory, apexOrphan] = await Promise.all([readMemoryHealth(agent), readApexOrphanHealth(agent)]);
+  const linkHealth = linkHealthSummary(agent);
+  const health = { memory, apexOrphan, linkHealth };
   const value = {
     ok: true,
     disk: dataView,
@@ -139,10 +357,33 @@ export async function storageStatus(agent, { bypassCache = false } = {}) {
       apex,
       apexStorageRoot,
     },
+    health,
+    linkHealth,
+    autoPause: { paused: false, reasons: [], at: new Date(now).toISOString() },
+    lastSelfCheck: agent.store.state.lastSelfCheck || null,
     cleanupStats: agent.store.state.cleanupStats || { totalFiles: 0, totalBytes: 0, lastAt: null, lastRun: null },
     contentsCount: Object.keys(agent.store.state.contents || {}).length,
     updatedAt: new Date(now).toISOString(),
   };
+  value.autoPause = autoPauseReasonOf(value, health);
+  const prevPause = JSON.stringify(agent.store.state.autoPause || null);
+  const nextPause = JSON.stringify({ paused: value.autoPause.paused, codes: value.autoPause.reasons.map((r) => r.code) });
+  if (JSON.stringify({ paused: (agent.store.state.autoPause || {}).paused || false, codes: (agent.store.state.autoPause || { reasons: [] }).reasons?.map((r) => r.code) || [] }) !== nextPause) {
+    agent.store.state.autoPause = {
+      paused: value.autoPause.paused,
+      at: value.autoPause.at,
+      reasons: value.autoPause.reasons,
+    };
+    agent.store.save();
+    agent.log(
+      value.autoPause.paused
+        ? `系统自检进入自动暂停：${value.autoPause.reasons.map((r) => r.code).join(',')}`
+        : '系统自检恢复正常，自动暂停已解除'
+    );
+  } else if (prevPause === 'null' && value.autoPause.paused) {
+    agent.store.state.autoPause = { paused: true, at: value.autoPause.at, reasons: value.autoPause.reasons };
+    agent.store.save();
+  }
   agent._storageCache = { at: now, value };
   return value;
 }
@@ -200,18 +441,47 @@ async function purgeLocalContent(agent, contentId, info) {
   if (fs.existsSync(dir)) {
     const st = await dirStats(dir);
     unlinkedBytes = st.bytes;
-    fs.rmSync(dir, { recursive: true, force: true });
   }
+  const retries = agent.store.state.cleanupRetries || (agent.store.state.cleanupRetries = {});
+  // 先通知云端标记 PURGED；失败则保留本地文件并进入重试队列，绝不先删本地造成云端/本地不一致
+  try {
+    await agent.cloud.markContentPurged(contentId, {
+      reason: info?.reason || 'all_success',
+      freedBytes: unlinkedBytes,
+      unlinkedBytes,
+      copies: info?.copies || [],
+    });
+  } catch (e) {
+    retries[contentId] = {
+      stage: 'mark_failed',
+      attempts: Number(retries[contentId]?.attempts || 0) + 1,
+      lastError: String(e?.message || e),
+      nextAt: new Date(Date.now() + 60 * 1000).toISOString(),
+      info: { reason: info?.reason || 'all_success', copies: info?.copies || [] },
+    };
+    agent.store.save();
+    agent.log(`标记内容已清理失败，已保留本地文件并加入重试队列（${contentId}）：${e?.message || e}`);
+    return null;
+  }
+  try {
+    if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+  } catch (e) {
+    retries[contentId] = {
+      stage: 'local_delete_failed',
+      attempts: Number(retries[contentId]?.attempts || 0) + 1,
+      lastError: String(e?.message || e),
+      nextAt: new Date(Date.now() + 60 * 1000).toISOString(),
+      contentId,
+    };
+    agent.store.save();
+    agent.log(`云端已标记 PURGED 但本地删除失败，已加入重试队列（${contentId}）：${e?.message || e}`);
+    return null;
+  }
+  delete retries[contentId];
   // 若启用了 R2 临时中转，清理云端分片
   if (content.relayStatus && content.relayStatus !== 'NONE' && content.relayStatus !== 'DELETED') {
     await agent.cloud.relayCleanup(contentId).catch(() => undefined);
   }
-  await agent.cloud.markContentPurged(contentId, {
-    reason: info?.reason || 'all_success',
-    freedBytes: 0,
-    unlinkedBytes,
-    copies: info?.copies || [],
-  }).catch((e) => agent.log(`标记内容已清理失败（${contentId}）：${e?.message || e}`));
 
   // 只有 ApexSlide 来源素材才发释放回执；ApexSlide 负责删源文件与 blob 回收
   if (content.source === 'apexslide' && content.sourceRef) {
@@ -481,6 +751,28 @@ export async function runCleanupSweep(agent, { trigger = 'auto', _retry = 0 } = 
       status: null,
       at: new Date().toISOString(),
     };
+    // 重试队列：处理 cloud 已 PURGED 但本地删除失败的残留目录
+    const retries = agent.store.state.cleanupRetries || {};
+    for (const [cid, entry] of Object.entries(retries)) {
+      if (entry?.stage !== 'local_delete_failed') continue;
+      try {
+        const dir = path.join(agent.store.contentsDir, cid);
+        if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+        delete retries[cid];
+        const content = agent.store.state.contents[cid];
+        if (content) {
+          if (content.relayStatus && content.relayStatus !== 'NONE' && content.relayStatus !== 'DELETED') {
+            await agent.cloud.relayCleanup(cid).catch(() => undefined);
+          }
+          delete agent.store.state.contents[cid];
+        }
+        agent.log(`清理重试成功：${cid}`);
+      } catch (e) {
+        entry.attempts = Number(entry.attempts || 0) + 1;
+        entry.lastError = String(e?.message || e);
+        entry.nextAt = new Date(Date.now() + 60 * 1000).toISOString();
+      }
+    }
     // 包含 localPath 已缺失但 state.contents 仍残留的记录，避免永远不清理/不发 release
     const localIds = Object.values(agent.store.state.contents || {})
       .filter((c) => c && c.id)

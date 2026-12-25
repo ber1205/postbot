@@ -379,6 +379,8 @@ async function initSchema(env: Env): Promise<void> {
   await ensureColumn(env, 'contents', 'promo_landing_url', 'TEXT');
   await ensureColumn(env, 'contents', 'owner_sub_id', 'TEXT');
   await ensureColumn(env, 'contents', 'dub_source', 'TEXT');
+  await ensureColumn(env, 'contents', 'apex_source', 'TEXT');
+  await ensureColumn(env, 'contents', 'apex_base_id', 'TEXT');
   await ensureColumn(env, 'contents', 'storage_state', "TEXT NOT NULL DEFAULT 'READY'");
   await ensureColumn(env, 'contents', 'purged_at', 'TEXT');
   await ensureColumn(env, 'contents', 'attribution_ready', 'INTEGER NOT NULL DEFAULT 1');

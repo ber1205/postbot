@@ -172,6 +172,33 @@ export class CloudClient {
     }
   }
 
+  relayCoverUpload(contentId, buffer, mime = 'image/jpeg') {
+    return this.request('POST', `/api/agent/relay/${encodeURIComponent(contentId)}/cover`, {
+      body: buffer,
+      headers: { 'content-type': mime },
+      timeoutMs: 20000,
+    });
+  }
+
+  async relayCoverDownload(contentId, timeoutMs = 15000) {
+    try {
+      const res = await request(`${this.base}/api/agent/relay/${encodeURIComponent(contentId)}/cover`, {
+        headers: {
+          accept: 'image/*',
+          'x-device-id': this.store.state.deviceId,
+          'x-device-token': this.store.state.deviceToken,
+        },
+        timeoutMs,
+      });
+      if (!res.ok) return null;
+      const buffer = res.buffer();
+      if (!buffer?.length) return null;
+      return { buffer, contentType: res.headers.get('content-type') || 'image/jpeg' };
+    } catch {
+      return null;
+    }
+  }
+
   relayCleanup(contentId) {
     return this.request('POST', `/api/agent/relay/${encodeURIComponent(contentId)}/cleanup`, { body: {}, timeoutMs: 20000 });
   }
