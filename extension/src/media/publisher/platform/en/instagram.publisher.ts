@@ -30,22 +30,12 @@ export async function instagramPublish(ctx: any): Promise<any> {
       return null;
     }
   };
-  /** 只选择支持视频的输入框（优先弹窗内），避免误用图片专用控件导致选了视频却无反应 */
+  /** 按文档顺序选择真正支持视频的输入框（不带 video 的图片控件会导致选了视频无反应） */
   const anyFileInput = (): HTMLInputElement | null => {
     const selector = sel.fileInput || 'input[type=file]';
     try {
-      const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter((d) =>
-        visible(d)
-      ) as HTMLElement[];
-      const all = Array.from(document.querySelectorAll(selector)) as HTMLInputElement[];
-      const isVideo = (el: HTMLInputElement) => /video|mp4/i.test(el.accept || '');
-      for (const dialog of dialogs) {
-        const inDialog = Array.from(dialog.querySelectorAll('input[type=file]')) as HTMLInputElement[];
-        const v = inDialog.find(isVideo);
-        if (v) return v;
-      }
-      // IG 新建弹窗打开后上传控件有时挂载在 portal/页面根部，按视频 accept 全局查找
-      return all.find(isVideo) || null;
+      const list = Array.from(document.querySelectorAll(selector)) as HTMLInputElement[];
+      return list.find((el) => (el.accept || '').includes('video')) || null;
     } catch {
       return null;
     }
