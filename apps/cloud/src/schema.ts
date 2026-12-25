@@ -263,6 +263,50 @@ CREATE TABLE IF NOT EXISTS relay_uploads (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS plans (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  language TEXT NOT NULL DEFAULT '',
+  mode TEXT NOT NULL DEFAULT 'full_matrix',
+  status TEXT NOT NULL DEFAULT 'ACTIVE',
+  start_date TEXT NOT NULL,
+  days INTEGER NOT NULL DEFAULT 1,
+  config_json TEXT NOT NULL DEFAULT '{}',
+  stats_json TEXT NOT NULL DEFAULT '{}',
+  idempotency_key TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_plans_owner ON plans(owner_id, created_at);
+
+CREATE TABLE IF NOT EXISTS plan_items (
+  id TEXT PRIMARY KEY,
+  plan_id TEXT NOT NULL,
+  owner_id TEXT NOT NULL,
+  content_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  language TEXT,
+  drama_key TEXT,
+  slot_date TEXT NOT NULL,
+  publish_at TEXT NOT NULL,
+  upload_at TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'B',
+  native_schedule INTEGER NOT NULL DEFAULT 0,
+  title TEXT,
+  options_json TEXT NOT NULL DEFAULT '{}',
+  request_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'SCHEDULED',
+  job_id TEXT,
+  batch_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_plan_items_plan ON plan_items(plan_id, publish_at);
+CREATE INDEX IF NOT EXISTS idx_plan_items_due ON plan_items(status, upload_at);
 `;
 
 let readyPromise: Promise<void> | null = null;
@@ -294,6 +338,20 @@ async function initSchema(env: Env): Promise<void> {
       }
     }
   }
+
+  // 增量字段（已有库升级用，重复执行安全）
+  await ensureColumn(env, 'accounts', 'languages_json', "TEXT NOT NULL DEFAULT '[]'");
+  await ensureColumn(env, 'contents', 'source', 'TEXT');
+  await ensureColumn(env, 'contents', 'source_ref', 'TEXT');
+  await ensureColumn(env, 'contents', 'language', 'TEXT');
+  await ensureColumn(env, 'contents', 'drama_key', 'TEXT');
+  await ensureColumn(env, 'contents', 'cover_path', 'TEXT');
+  await ensureColumn(env, 'contents', 'promo_go_url', 'TEXT');
+  await ensureColumn(env, 'contents', 'attribution_ready', 'INTEGER NOT NULL DEFAULT 1');
+  await ensureColumn(env, 'jobs', 'publish_at', 'TEXT');
+  await ensureColumn(env, 'jobs', 'plan_id', 'TEXT');
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_jobs_plan ON jobs(plan_id, publish_at)`).run().catch(() => undefined);
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_plan_items_owner ON plan_items(owner_id, publish_at)`).run().catch(() => undefined);
 
   const ts = nowIso();
   await env.DB.prepare(
@@ -327,6 +385,17 @@ async function initSchema(env: Env): Promise<void> {
         ts
       )
       .run();
+  }
+}
+
+async function ensureColumn(env: Env, table: string, column: string, ddl: string): Promise<void> {
+  try {
+    const info = await env.DB.prepare(`PRAGMA table_info(${table})`).all<any>();
+    const cols = (info.results || []).map((r: any) => String(r.name));
+    if (cols.includes(column)) return;
+    await env.DB.prepare(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`).run();
+  } catch (error) {
+    console.warn(`[schema] ensureColumn ${table}.${column} failed`, error);
   }
 }
 

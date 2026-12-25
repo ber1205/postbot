@@ -4,6 +4,7 @@ import {
   getDeviceSettings,
   notifyOwner,
   parseJsonSafe,
+  realtimeEnabled,
   wakeWait,
   type DeviceRow,
 } from './context';
@@ -125,6 +126,7 @@ export async function handleAgentApi(req: Request, env: Env, url: URL, parts: st
 }
 
 async function touchDevice(env: Env, device: DeviceRow, patch: Record<string, any> = {}) {
+  const wasOffline = device.status !== 'ONLINE';
   const now = nowIso();
   const fields: string[] = ['status = ?', 'last_seen_at = ?', 'updated_at = ?'];
   const binds: any[] = ['ONLINE', now, now];
@@ -152,6 +154,43 @@ async function touchDevice(env: Env, device: DeviceRow, patch: Record<string, an
   await env.DB.prepare(`UPDATE devices SET ${fields.join(', ')} WHERE id = ?`).bind(...binds).run();
   device.status = 'ONLINE';
   device.last_seen_at = now;
+
+  // R5：设备恢复在线后，自动为被系统置为 OFFLINE 的账号排队检测（不直接置回 ONLINE，避免假在线）
+  if (wasOffline) {
+    try {
+      const offlineAccounts = await env.DB.prepare(
+        `SELECT a.id, a.platform FROM accounts a
+         WHERE a.device_id = ? AND a.owner_id = ? AND a.enabled = 1 AND a.status = 'OFFLINE'
+           AND NOT EXISTS (
+             SELECT 1 FROM account_checks c
+             WHERE c.account_id = a.id AND c.status IN ('PENDING','RUNNING')
+           )
+         ORDER BY a.created_at ASC
+         LIMIT 30`
+      )
+        .bind(device.id, device.owner_id)
+        .all<any>();
+      const rows = offlineAccounts.results || [];
+      if (rows.length) {
+        const stmts: any[] = [];
+        for (const account of rows) {
+          const checkId = newIdSafe('chk');
+          stmts.push(
+            env.DB.prepare(
+              `INSERT INTO account_checks (id, owner_id, account_id, device_id, platform, status, requested_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?)`
+            ).bind(checkId, device.owner_id, account.id, device.id, account.platform, now, now)
+          );
+          stmts.push(
+            env.DB.prepare(`UPDATE accounts SET status = 'CHECKING', updated_at = ? WHERE id = ?`).bind(now, account.id)
+          );
+        }
+        await env.DB.batch(stmts);
+      }
+    } catch {
+      /* 自动排队检测失败不阻断同步 */
+    }
+  }
 }
 
 async function agentHeartbeat(req: Request, env: Env, url: URL, device: DeviceRow): Promise<Response> {
@@ -395,6 +434,8 @@ async function claimTask(env: Env, device: DeviceRow): Promise<any | null> {
             : null,
           options: parseJsonSafe(updated.options_json, {}),
           expectedIdentity: parseJsonSafe(updated.expected_identity_json, {}),
+          publishAt: updated.publish_at || null,
+          planId: updated.plan_id || null,
         },
       };
     }
@@ -414,15 +455,21 @@ async function agentSync(req: Request, env: Env, url: URL, device: DeviceRow): P
   });
   await recoverStale(env, device.owner_id);
   const deadline = Date.now() + waitSec * 1000;
+  const realtime = realtimeEnabled(env);
   let loops = 0;
   while (true) {
     const task = await claimTask(env, device);
     if (task) return json({ ok: true, task, serverTime: nowIso() });
     const remaining = deadline - Date.now();
     if (remaining < 300 || waitSec <= 0) return json({ ok: true, task: null, serverTime: nowIso() });
-    if (loops >= 2) return json({ ok: true, task: null, serverTime: nowIso() });
-    loops += 1;
-    await wakeWait(env, device.owner_id, device.id, Math.min(25000, remaining));
+    if (realtime) {
+      if (loops >= 2) return json({ ok: true, task: null, serverTime: nowIso() });
+      loops += 1;
+      await wakeWait(env, device.owner_id, device.id, Math.min(25000, remaining));
+    } else {
+      // 实时推送关闭：在请求内按 5 秒节奏轮询，保持与原有长轮询一致的等待时长
+      await new Promise((resolve) => setTimeout(resolve, Math.min(5000, Math.max(0, remaining - 300))));
+    }
     if (Date.now() >= deadline) {
       const lastChance = await claimTask(env, device);
       return json({ ok: true, task: lastChance, serverTime: nowIso() });
@@ -478,6 +525,10 @@ async function agentJobStatus(req: Request, env: Env, device: DeviceRow, jobId: 
       .bind(...accountBinds)
       .run();
     await refreshBatch(env, job.batch_id);
+    await env.DB.prepare(`UPDATE plan_items SET status = ?, updated_at = ? WHERE job_id = ? AND owner_id = ?`)
+      .bind(status, now, jobId, device.owner_id)
+      .run()
+      .catch(() => undefined);
     await notifyOwner(env, device.owner_id, 'job', device.id, { jobId, status });
   } else {
     await env.DB.prepare(
@@ -564,12 +615,60 @@ async function agentCheckResult(req: Request, env: Env, device: DeviceRow, check
   if (account) {
     if (mapped === 'ONLINE') {
       const firstTarget = targets[0] || {};
-      // 保留用户已选择的目标身份（如 Facebook 公共主页），仅在缺失时用检测结果补全
-      const matchedTarget = account.target_id
-        ? targets.find((t: any) => String(t?.id || '') === String(account.target_id))
+      // R2：历史脏数据（例如把显示名写成 target_id）不保留，改为从检测结果中挑选合法身份
+      const FB_RESERVED_TARGETS = new Set([
+        'l.php', 'l', 'm', 'wap', 'messenger', 'messenger_ads', 'inbox', 'home', 'create',
+        'profile', 'account', 'accounts', 'jobs', 'careers', 'weather', 'recent', 'feeds',
+        'filters', 'nearby', 'campus', 'games', 'page', 'pages', 'r', 'ajax', 'connect',
+        'login', 'login.php', 'logout', 'logout.php', 'settings', 'friends', 'messages',
+        'notifications', 'watch', 'marketplace', 'groups', 'gaming', 'video', 'reels',
+        'bookmarks', 'memories', 'events', 'stories', 'feed', 'home.php', 'photo.php',
+        'photos', 'about', 'help', 'privacy', 'policies', 'ads', 'business', 'share',
+        'sharer', 'share.php', 'dialog', 'plugins', 'search', 'hashtag', 'people',
+        'places', 'saved', 'offers', 'fundraisers', 'live', 'p', 'permalink.php',
+        'story.php', 'checkpoint', 'recover', 'r.php', 'reg', 'signup', 'mobile', 'lite',
+      ]);
+      const isValidTargetId = (value: any): boolean => {
+        const v = String(value || '').trim();
+        if (!/^(profile\.php\?id=\d+|\d+|[A-Za-z0-9._-]{2,80})$/.test(v)) return false;
+        if (/\.php$/i.test(v) && !/^profile\.php\?id=\d+$/i.test(v)) return false;
+        if (String(account.platform || '').toLowerCase() === 'facebook' && FB_RESERVED_TARGETS.has(v.toLowerCase())) {
+          return false;
+        }
+        return true;
+      };
+      const existingId = String(account.target_id || '').trim();
+      const existingValid = isValidTargetId(existingId);
+      const matchedTarget = existingValid
+        ? targets.find((t: any) => String(t?.id || '') === existingId)
         : null;
-      const targetId = String(account.target_id || firstTarget.id || body.targetId || '').slice(0, 120);
-      const targetName = String(matchedTarget?.name || account.target_name || body.displayName || firstTarget.name || '').slice(0, 120);
+      const sameTypeTarget = targets.find(
+        (t: any) =>
+          String(t?.type || '').toLowerCase() === String(account.target_type || '').toLowerCase() &&
+          isValidTargetId(t?.id)
+      );
+      const chosen =
+        matchedTarget ||
+        (existingValid ? { id: existingId, name: account.target_name } : null) ||
+        sameTypeTarget ||
+        targets.find((t: any) => isValidTargetId(t?.id)) ||
+        firstTarget;
+      const targetId = String(chosen?.id || (existingValid ? existingId : '') || body.targetId || '')
+        .trim()
+        .slice(0, 120);
+      const targetName = String(
+        chosen?.name || account.target_name || body.displayName || firstTarget.name || ''
+      ).slice(0, 120);
+      // 公共主页账号必须拿到合法主页 ID 才算 ONLINE，否则提示重新绑定
+      if (String(account.target_type || '').toLowerCase() === 'page' && !targetId) {
+        await env.DB.prepare(
+          `UPDATE accounts SET status = 'CHECK_FAILED', last_check_at = ?, last_error = ?, updated_at = ? WHERE id = ?`
+        )
+          .bind(now, '未检测到可管理的公共主页（缺少唯一 ID），请重新检测或重新绑定', now, account.id)
+          .run();
+        await notifyOwner(env, device.owner_id, 'accounts', device.id, { checkId, accountId: check.account_id });
+        return json({ ok: true });
+      }
       await env.DB.prepare(
         `UPDATE accounts SET status = 'ONLINE', target_id = ?, target_name = ?, last_check_at = ?, last_online_at = ?, last_error = NULL, updated_at = ? WHERE id = ?`
       )
@@ -580,7 +679,7 @@ async function agentCheckResult(req: Request, env: Env, device: DeviceRow, check
       await env.DB.prepare(
         `UPDATE accounts SET status = 'NEEDS_LOGIN', last_check_at = ?, last_error = ?, updated_at = ? WHERE id = ?`
       )
-        .bind(now, '需要重新登录', now, account.id)
+        .bind(now, String(body.errorMessage || '需要重新登录').slice(0, 300), now, account.id)
         .run();
     } else {
       await env.DB.prepare(
@@ -686,6 +785,13 @@ async function agentRegisterContent(req: Request, env: Env, device: DeviceRow): 
   const size = Math.max(0, Math.round(Number(body.size) || 0));
   const hash = String(body.hash || '').slice(0, 128);
   const durationMs = body.durationMs ? Math.max(0, Math.round(Number(body.durationMs))) : null;
+  const source = String(body.source || 'local').slice(0, 40);
+  const sourceRef = body.sourceRef ? String(body.sourceRef).slice(0, 200) : null;
+  const language = body.language ? String(body.language).slice(0, 20) : null;
+  const dramaKey = body.dramaKey ? String(body.dramaKey).slice(0, 200) : null;
+  const coverPath = body.coverPath ? String(body.coverPath).slice(0, 500) : null;
+  const promoGoUrl = body.promoGoUrl ? String(body.promoGoUrl).slice(0, 500) : null;
+  const attributionReady = body.attributionReady === false ? 0 : 1;
   if (!hash) return fail(400, 'E_VALIDATION', '缺少文件哈希');
   const existing = await env.DB.prepare(`SELECT * FROM contents WHERE id = ?`).bind(id).first<any>();
   const now = nowIso();
@@ -694,16 +800,19 @@ async function agentRegisterContent(req: Request, env: Env, device: DeviceRow): 
       return fail(409, 'E_CONFLICT', '内容 ID 已被占用');
     }
     await env.DB.prepare(
-      `UPDATE contents SET title = ?, description = ?, filename = ?, mime = ?, size = ?, hash = ?, duration_ms = ?, updated_at = ? WHERE id = ?`
+      `UPDATE contents SET title = ?, description = ?, filename = ?, mime = ?, size = ?, hash = ?, duration_ms = ?,
+       source = ?, source_ref = ?, language = ?, drama_key = ?, cover_path = ?, promo_go_url = ?, attribution_ready = ?, updated_at = ? WHERE id = ?`
     )
-      .bind(title, description, filename, mime, size, hash, durationMs, now, id)
+      .bind(title, description, filename, mime, size, hash, durationMs, source, sourceRef, language, dramaKey, coverPath, promoGoUrl, attributionReady, now, id)
       .run();
   } else {
     await env.DB.prepare(
-      `INSERT INTO contents (id, owner_id, device_id, title, description, filename, mime, size, hash, duration_ms, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO contents (id, owner_id, device_id, title, description, filename, mime, size, hash, duration_ms,
+       source, source_ref, language, drama_key, cover_path, promo_go_url, attribution_ready, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
-      .bind(id, device.owner_id, device.id, title, description, filename, mime, size, hash, durationMs, now, now)
+      .bind(id, device.owner_id, device.id, title, description, filename, mime, size, hash, durationMs,
+        source, sourceRef, language, dramaKey, coverPath, promoGoUrl, attributionReady, now, now)
       .run();
   }
   const row = await env.DB.prepare(`SELECT * FROM contents WHERE id = ?`).bind(id).first<any>();
@@ -823,4 +932,60 @@ async function handleRelay(
   }
 
   return fail(404, 'E_NOT_FOUND', '接口不存在');
+}
+
+/** 公开发布媒体地址：将 R2 临时中转分片按顺序合并返回，供浏览器发布页安全拉取视频 */
+export async function serveRelayMedia(req: Request, env: any, contentId: string): Promise<Response> {
+  const cors: Record<string, string> = {
+    'access-control-allow-origin': '*',
+    'access-control-allow-methods': 'GET, HEAD, OPTIONS',
+    'access-control-allow-headers': '*',
+    'access-control-allow-private-network': 'true',
+    'cache-control': 'no-store',
+  };
+  if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
+  if (!env.RELAY) return json({ code: 'E_RELAY_UNAVAILABLE', message: '未配置中转存储' }, 501);
+  const upload = await env.DB.prepare(`SELECT * FROM relay_uploads WHERE content_id = ?`).bind(contentId).first<any>();
+  if (!upload || upload.status !== 'READY') {
+    return new Response(JSON.stringify({ code: 'E_RELAY_NOT_READY', message: '媒体尚未准备好' }), {
+      status: 404,
+      headers: { ...cors, 'content-type': 'application/json; charset=utf-8' },
+    });
+  }
+  const chunks = Number(upload.chunks) || 0;
+  if (chunks < 1 || chunks > 500) {
+    return new Response(JSON.stringify({ code: 'E_RELAY_INVALID', message: '分片信息无效' }), {
+      status: 409,
+      headers: { ...cors, 'content-type': 'application/json; charset=utf-8' },
+    });
+  }
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for (let i = 0; i < chunks; i += 1) {
+    const obj = await env.RELAY.get(`relay/${contentId}/${i}`);
+    if (!obj) {
+      return new Response(JSON.stringify({ code: 'E_RELAY_MISSING', message: `缺少分片 ${i}` }), {
+        status: 404,
+        headers: { ...cors, 'content-type': 'application/json; charset=utf-8' },
+      });
+    }
+    const buf = new Uint8Array(await obj.arrayBuffer());
+    parts.push(buf);
+    total += buf.byteLength;
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return new Response(out, {
+    status: 200,
+    headers: {
+      ...cors,
+      'content-type': 'video/mp4',
+      'content-length': String(total),
+      'accept-ranges': 'none',
+    },
+  });
 }

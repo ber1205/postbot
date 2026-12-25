@@ -37,6 +37,7 @@ function emptyState() {
     accountEnvs: {},
     bindEnvs: {},
     contents: {},
+    evidence: [],
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
@@ -53,7 +54,8 @@ export class Store {
     this.extensionDir = path.join(dataDir, 'extension');
     this.logsDir = path.join(dataDir, 'logs');
     this.tmpDir = path.join(dataDir, 'tmp');
-    for (const dir of [this.dataDir, this.contentsDir, this.envsDir, this.chromeDir, this.logsDir, this.tmpDir]) {
+    this.evidenceDir = path.join(dataDir, 'evidence');
+    for (const dir of [this.dataDir, this.contentsDir, this.envsDir, this.chromeDir, this.logsDir, this.tmpDir, this.evidenceDir]) {
       fs.mkdirSync(dir, { recursive: true });
     }
     this.load();
@@ -67,6 +69,7 @@ export class Store {
         for (const key of ['envs', 'accountEnvs', 'bindEnvs', 'contents']) {
           if (!this.state[key] || typeof this.state[key] !== 'object') this.state[key] = {};
         }
+        if (!Array.isArray(this.state.evidence)) this.state.evidence = [];
       }
     } catch (error) {
       const backup = `${this.path}.corrupt-${Date.now()}`;

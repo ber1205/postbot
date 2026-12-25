@@ -20,7 +20,7 @@
           </span>
           <div>
             <strong>StreamX 控制台</strong>
-            <span>多平台多账号发布控制面</span>
+            <span>多平台多账号发布工作台</span>
           </div>
         </div>
         <form id="login-form" autocomplete="on">
@@ -70,6 +70,9 @@
           <button type="button" class="nav-item" data-tab="contents">
             <span class="nav-dot"></span>视频内容
           </button>
+          <button type="button" class="nav-item" data-tab="plans">
+            <span class="nav-dot"></span>发布计划
+          </button>
           <button type="button" class="nav-item" data-tab="batches">
             <span class="nav-dot"></span>发布任务
             <span class="nav-badge" id="badge-batches"></span>
@@ -97,7 +100,7 @@
             <p id="page-subtitle" class="page-subtitle">StreamX 多平台多账号发布控制台</p>
           </div>
           <div class="topbar-actions">
-            <span id="ws-pill" class="conn-pill"><i></i><span>实时连接中…</span></span>
+            <span id="ws-pill" class="conn-pill"><i></i><span>连接中…</span></span>
             <button type="button" class="btn btn-ghost btn-sm" id="refresh-btn">刷新</button>
           </div>
         </header>
@@ -108,6 +111,6 @@
     <div id="modal-host" class="modal-backdrop hidden"></div>
     <div id="toast-host" class="toast-host"></div>
 
-    <script type="module" src="/console/app.js"></script>
+    <script type="module" src="/console/app.js?v=20261225c"></script>
   </body>
 </html>

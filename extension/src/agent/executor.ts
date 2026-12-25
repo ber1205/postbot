@@ -19,7 +19,7 @@ import instagramSelectors from '~media/publisher/selectors/instagram.json';
 import xSelectors from '~media/publisher/selectors/x.json';
 
 import { youtubePublish, youtubeVerify } from '~media/publisher/platform/en/youtube.publisher';
-import { tiktokPublish } from '~media/publisher/platform/en/tiktok.publisher';
+import { tiktokPublish, tiktokVerify } from '~media/publisher/platform/en/tiktok.publisher';
 import { facebookPublish } from '~media/publisher/platform/en/facebook.publisher';
 import { instagramPublish } from '~media/publisher/platform/en/instagram.publisher';
 import { xPublish } from '~media/publisher/platform/en/x.publisher';
@@ -41,7 +41,7 @@ interface Adapter {
 
 const ADAPTERS: Record<string, Adapter> = {
   youtube: { selectors: youtubeSelectors, publish: youtubePublish, meta: youtubeMeta, verify: youtubeVerify },
-  tiktok: { selectors: tiktokSelectors, publish: tiktokPublish, meta: tiktokMeta },
+  tiktok: { selectors: tiktokSelectors, publish: tiktokPublish, meta: tiktokMeta, verify: tiktokVerify },
   facebook: { selectors: facebookSelectors, publish: facebookPublish, meta: facebookMeta },
   instagram: { selectors: instagramSelectors, publish: instagramPublish, meta: instagramMeta },
   x: { selectors: xSelectors, publish: xPublish, meta: xMeta },
@@ -212,6 +212,9 @@ function buildJobContext(cmd: JobCommand, adapter: Adapter) {
   const job = cmd.job;
   const content = job.content || ({} as any);
   const account = job.account || ({} as any);
+  const options = job.options || {};
+  const optionTitle = typeof options.title === 'string' ? options.title.trim() : '';
+  const optionDescription = typeof options.description === 'string' ? options.description : '';
   return {
     jobId: job.id,
     id: job.id,
@@ -224,10 +227,13 @@ function buildJobContext(cmd: JobCommand, adapter: Adapter) {
     content,
     fileName: content.filename,
     mediaType: content.mime,
-    title: content.title,
-    description: content.description || '',
+    title: optionTitle || content.title,
+    description: optionDescription || content.description || '',
     durationMs: content.durationMs ?? undefined,
-    options: job.options || {},
+    publishAt: typeof options.publishAt === 'string' ? options.publishAt : undefined,
+    timezone: typeof options.timezone === 'string' ? options.timezone : undefined,
+    nativeSchedule: Boolean(options.nativeSchedule),
+    options,
     account,
     target: {
       type: account.targetType || 'account',
@@ -249,8 +255,14 @@ function publishUrlFor(job: JobCommand['job'], adapter: Adapter): string {
     if (type === 'page' && id) {
       if (/^profile\.php\?id=\d+$/i.test(id)) return `https://www.facebook.com/${id}`;
       if (/^\d+$/.test(id)) return `https://www.facebook.com/profile.php?id=${id}`;
-      return `https://www.facebook.com/${encodeURIComponent(id)}`;
+      // R2：target_id 必须是合法主页 slug；显示名（含空格/中文）直接拒绝，避免拼出非法 URL
+      if (/^[A-Za-z0-9._-]{2,80}$/.test(id)) return `https://www.facebook.com/${encodeURIComponent(id)}`;
+      return '';
     }
+  }
+  if (job.platform === 'youtube') {
+    // 2026 版 Studio：/upload 会重定向到当前频道并自动弹出上传对话框（直接拼 channel 路径只会进入内容列表）
+    return 'https://www.youtube.com/upload';
   }
   return base;
 }
@@ -284,6 +296,18 @@ export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void>
 
     const ctx = buildJobContext(cmd, adapter);
     const publishUrl = publishUrlFor(job, adapter);
+    if (!publishUrl) {
+      await reportStatus(env, jobId, {
+        status: 'NEEDS_MANUAL',
+        progress: 90,
+        step: '等待处理',
+        errorCode: 'E_TARGET_INVALID_ID',
+        errorMessage:
+          '目标公共主页 ID 不合法（疑似显示名），请重新检测账号并选择带唯一 ID 的公共主页后再发布',
+        leaseId,
+      }).catch(() => undefined);
+      return;
+    }
     tabId = await openTab(publishUrl, true);
     await waitForTab(tabId);
 
@@ -296,31 +320,52 @@ export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void>
     }).catch(() => undefined);
 
     let output: any;
-    try {
-      output = await withTimeout(
-        inject(tabId, adapter.publish, [ctx]),
-        Math.min(Number(job.timeoutMs) || 30 * 60 * 1000, 30 * 60 * 1000)
-      );
-    } catch (injectError: any) {
-      const reason = String(injectError?.message || injectError);
-      const tab = await chrome.tabs.get(tabId).catch(() => null);
-      // YouTube 点击发布后页面跳转可能销毁注入上下文，转为核验流程而不是直接判失败
-      if (
-        job.platform === 'youtube' &&
-        tab &&
-        /(frame|context|navigat|destroyed|closed|cannot access|no tab|receiving end|ipc)/i.test(reason)
-      ) {
-        output = {
-          status: 'UNVERIFIED',
-          logs: [`${new Date().toISOString()} 发布脚本因页面跳转中断：${reason.slice(0, 160)}`],
-          message: '页面在提交过程中跳转，转入结果核验',
-        };
-      } else {
+    const preLogs: string[] = [];
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        output = await withTimeout(
+          inject(tabId, adapter.publish, [ctx]),
+          Math.min(Number(job.timeoutMs) || 30 * 60 * 1000, 30 * 60 * 1000)
+        );
+      } catch (injectError: any) {
+        const reason = String(injectError?.message || injectError);
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        const pageGone = /(frame|context|navigat|destroyed|closed|cannot access|no tab|receiving end|ipc)/i.test(reason);
+        // TikTok Studio 清理旧草稿或异常恢复时可能整页刷新，重载一次再注入重试
+        if (job.platform === 'tiktok' && pageGone && attempt === 0) {
+          preLogs.push(`${new Date().toISOString()} 发布脚本因页面刷新中断，重新加载后重试：${reason.slice(0, 160)}`);
+          await chrome.tabs.update(tabId, { url: publishUrl });
+          await waitForTab(tabId, 90000, publishUrl);
+          await sleep(4000);
+          continue;
+        }
+        // YouTube 点击发布后页面跳转可能销毁注入上下文，转为核验流程而不是直接判失败
+        if (job.platform === 'youtube' && tab && pageGone) {
+          output = {
+            status: 'UNVERIFIED',
+            logs: [`${new Date().toISOString()} 发布脚本因页面跳转中断：${reason.slice(0, 160)}`],
+            message: '页面在提交过程中跳转，转入结果核验',
+          };
+          break;
+        }
         throw injectError;
       }
+      const reloadable =
+        attempt === 0 &&
+        (output?.errorCode === 'E_PAGE_RELOAD' || (job.platform === 'tiktok' && output?.status === 'FAILED'));
+      if (reloadable) {
+        preLogs.push(
+          `${new Date().toISOString()} 发布页状态异常（${output?.errorCode || output?.errorMessage || 'E_PAGE_RELOAD'}），重新加载后重试一次`
+        );
+        await chrome.tabs.update(tabId, { url: publishUrl });
+        await waitForTab(tabId, 90000, publishUrl);
+        await sleep(4000);
+        continue;
+      }
+      break;
     }
 
-    let logs: string[] = Array.isArray(output?.logs) ? output.logs.slice(0, 300) : [];
+    let logs: string[] = [...preLogs, ...(Array.isArray(output?.logs) ? output.logs.slice(0, 300) : [])];
     if (output === undefined || output === null) {
       logs.push(
         `${new Date().toISOString()} 警告：发布脚本未返回值（页面可能已跳转），转入结果核验`
@@ -338,7 +383,7 @@ export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void>
       else message = status;
     }
 
-    // YouTube：提交后在 Studio 内容管理页按标题核验视频是否真实存在
+    // R6：提交后在平台内容管理页按标题核验视频是否真实存在（YouTube / TikTok）
     const skipVerify =
       !adapter.verify ||
       status === 'SUCCESS' ||
@@ -349,9 +394,18 @@ export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void>
       try {
         await sleep(6000);
         const targetId = String(ctx.target?.id || '').trim();
-        const verifyUrl = targetId
-          ? `https://studio.youtube.com/channel/${encodeURIComponent(targetId)}/videos/upload`
-          : 'https://studio.youtube.com/';
+        let verifyUrl: string;
+        if (job.platform === 'tiktok') {
+          verifyUrl = String(
+            (adapter.selectors as any)?.urls?.content ||
+              (adapter.selectors as any)?.urls?.check ||
+              'https://www.tiktok.com/tiktokstudio/content'
+          );
+        } else {
+          verifyUrl = targetId
+            ? `https://studio.youtube.com/channel/${encodeURIComponent(targetId)}/videos/upload`
+            : 'https://studio.youtube.com/';
+        }
         if (tabId !== null) {
           await chrome.tabs.update(tabId, { url: verifyUrl });
           await waitForTab(tabId, 60000, verifyUrl);
@@ -378,7 +432,9 @@ export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void>
         } else {
           status = 'UNVERIFIED';
           resultUrl = verified?.resultUrl || resultUrl;
-          message = verified?.message || '发布后核验未确认成功，请人工查看 YouTube Studio';
+          message =
+            verified?.message ||
+            `发布后核验未确认成功，请人工查看 ${job.platform === 'tiktok' ? 'TikTok Studio' : 'YouTube Studio'}`;
           errorCode = verified?.errorCode;
           errorMessage = verified?.errorMessage || message;
         }
@@ -395,9 +451,10 @@ export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void>
       await reportLog(env, jobId, 'info', 'PUBLISHER', String(line).slice(0, 480)).catch(() => undefined);
     }
 
-    // 先截图再上报终态，避免 Agent 收到终态后最小化窗口导致截图失败
-    if (status !== 'SUCCESS' && tabId !== null) {
-      await captureEvidence(env, jobId, tabId);
+    // R3：先截图再上报终态（成功与失败都留证），且必须在关闭标签页之前完成
+    if (tabId !== null) {
+      const tabAlive = await chrome.tabs.get(tabId).catch(() => null);
+      if (tabAlive) await captureEvidence(env, jobId, tabId);
     }
 
     await reportStatus(env, jobId, {
@@ -419,7 +476,10 @@ export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void>
     }
   } catch (error: any) {
     const code = error?.code || (String(error?.message).startsWith('E_') ? error.message : 'E_EXECUTOR');
-    if (tabId !== null) await captureEvidence(env, jobId, tabId);
+    if (tabId !== null) {
+      const tabAlive = await chrome.tabs.get(tabId).catch(() => null);
+      if (tabAlive) await captureEvidence(env, jobId, tabId);
+    }
     await reportStatus(env, jobId, {
       status: 'FAILED',
       errorCode: code,
@@ -449,7 +509,48 @@ async function openReusableTab(
       keepTabs.delete(key);
     }
   }
-  return openTab(url, active);
+  // 复用同一环境内已打开的同域名标签页（例如启动时已导航到登录页），避免重复标签页
+  try {
+    const targetHost = new URL(url).hostname.toLowerCase();
+    const tabs = await chrome.tabs.query({});
+    const reusable = tabs.find((tab) => {
+      if (!tab.id || !tab.url || !/^https?:/i.test(tab.url)) return false;
+      if (tab.url.startsWith('http://127.0.0.1')) return false;
+      try {
+        return new URL(tab.url).hostname.toLowerCase() === targetHost;
+      } catch {
+        return false;
+      }
+    });
+    if (reusable?.id) {
+      await chrome.tabs.update(reusable.id, { url, active });
+      await sleep(400);
+      return reusable.id;
+    }
+  } catch {
+    /* ignore and fall back to opening a new tab */
+  }
+  const opened = await openTab(url, active);
+  // 启动页可能稍后才跳转到同一登录页：短暂等待后关闭同域名的重复标签页
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    await sleep(1800);
+    const tabs = await chrome.tabs.query({});
+    for (const tab of tabs) {
+      if (!tab.id || tab.id === opened || !tab.url) continue;
+      if (tab.url.startsWith('http://127.0.0.1')) continue;
+      try {
+        if (new URL(tab.url).hostname.toLowerCase() === host) {
+          await chrome.tabs.remove(tab.id);
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return opened;
 }
 
 function normalizeCheckStatus(value: string): 'ONLINE' | 'NEEDS_LOGIN' | 'INCONCLUSIVE' {
@@ -477,7 +578,15 @@ export async function executeCheck(env: EnvConfig, cmd: CheckCommand): Promise<v
     const checkUrl =
       adapter.selectors.urls?.check || adapter.selectors.urls?.publish || 'https://www.google.com/';
     tabId = await openReusableTab(env, cmd.platform, checkUrl, true);
-    await waitForTab(tabId, 60000, checkUrl);
+    // 检测页可能被重定向（未登录时跳到首页/登录页）：等加载结束后交给 meta 判定登录态，不再强制等待目标域名
+    const checkStarted = Date.now();
+    while (Date.now() - checkStarted < 45000) {
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab) break;
+      const url = String(tab.url || '');
+      if (tab.status === 'complete' && /^https?:\/\//i.test(url)) break;
+      await sleep(500);
+    }
     await focusTab(tabId);
     const output = await withTimeout(
       inject(tabId, adapter.meta, [{ platform: cmd.platform }]),
@@ -583,8 +692,22 @@ export async function executeBind(env: EnvConfig, cmd: BindCommand): Promise<voi
                 detectedId,
                 detectedName,
                 targets,
+                error: '',
               }).catch(() => undefined);
             }
+          } else if (
+            output?.status === 'NEEDS_LOGIN' &&
+            output?.errorCode === 'E_NO_CHANNEL' &&
+            output?.errorMessage &&
+            String(output.errorMessage) !== lastDetectedKey
+          ) {
+            // 仅在需要用户处理（如未开通 YouTube 频道）时把原因回显到绑定卡片
+            lastDetectedKey = String(output.errorMessage);
+            await reportBindResult(env, {
+              sessionId,
+              status: 'WAITING_LOGIN',
+              error: String(output.errorMessage),
+            }).catch(() => undefined);
           }
         }
       } catch {

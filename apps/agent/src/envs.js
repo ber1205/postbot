@@ -19,6 +19,19 @@ function randomSecret() {
   return crypto.randomBytes(24).toString('base64url');
 }
 
+async function cdpAlive(port) {
+  if (!port) return false;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 1800);
+    const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: ctrl.signal });
+    clearTimeout(timer);
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export class EnvManager {
   constructor(agent) {
     this.agent = agent;
@@ -103,14 +116,35 @@ export class EnvManager {
   async launchEnv(env, { loginUrl } = {}) {
     const rt = this.getRuntime(env.envId);
     if (env.running && env.pid && this.isPidAlive(env.pid)) {
-      if (loginUrl) {
-        try {
-          await navigateUrl(env.debugPort, loginUrl);
-        } catch {
-          /* ignore */
+      // 进程存活不代表浏览器可用：调试端口无响应时回收并重启，避免任务卡死
+      const cdp = await cdpAlive(env.debugPort);
+      if (cdp) {
+        if (!env.extensionReady) {
+          try {
+            const params = new URLSearchParams({
+              envId: env.envId,
+              secret: env.secret,
+              platform: env.platform || '',
+            });
+            await navigateUrl(
+              env.debugPort,
+              `http://127.0.0.1:${this.agent.port}/local/bootstrap?${params.toString()}`
+            );
+          } catch {
+            /* ignore */
+          }
         }
+        if (loginUrl) {
+          try {
+            await navigateUrl(env.debugPort, loginUrl);
+          } catch {
+            /* ignore */
+          }
+        }
+        return env;
       }
-      return env;
+      this.agent.log(`环境调试端口无响应，重新启动：${env.envId}（${env.platform || '-'}）`);
+      this.closeEnv(env.envId, 'cdp-hung');
     }
     if (this.launching.has(env.envId)) return this.launching.get(env.envId);
     const promise = (async () => {
@@ -119,6 +153,31 @@ export class EnvManager {
       const debugPort = await getFreePort();
       env.profileDir = path.join(this.store.envsDir, env.envId);
       fs.mkdirSync(env.profileDir, { recursive: true });
+      // 扩展更新后清理 Chrome 的 Service Worker / 缓存，避免继续执行缓存的旧脚本
+      let extFingerprint = String(ext.manifest?.version || '');
+      try {
+        const bg = path.join(ext.dir, 'static', 'background', 'index.js');
+        const st = fs.statSync(bg);
+        extFingerprint = `${extFingerprint}:${st.size}:${Math.floor(st.mtimeMs)}`;
+      } catch {
+        /* ignore */
+      }
+      const newExtVersion = String(ext.manifest?.version || '');
+      const extensionChanged =
+        (env.extensionVersion && newExtVersion && env.extensionVersion !== newExtVersion) ||
+        (env.extensionFingerprint && env.extensionFingerprint !== extFingerprint) ||
+        (!env.extensionFingerprint && Boolean(env.extensionVersion));
+      if (extensionChanged) {
+        for (const sub of ['Default\\Service Worker', 'Default\\Cache']) {
+          try {
+            fs.rmSync(path.join(env.profileDir, sub), { recursive: true, force: true });
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      env.extensionFingerprint = extFingerprint;
+      env.extensionReady = false;
       const params = new URLSearchParams({
         envId: env.envId,
         secret: env.secret,
@@ -146,19 +205,31 @@ export class EnvManager {
         rt.child = null;
         this.store.save();
       });
-      const cdp = await waitForCdp(debugPort, 25000);
-      if (!cdp) throw new Error('Chrome 启动后调试端口未就绪');
-      await new Promise((resolve) => setTimeout(resolve, 1200));
-      // 如果扩展尚未通过 bootstrap 页面完成握手，再补一次导航
-      if (!env.extensionReady) {
-        try {
-          await navigateUrl(debugPort, bootstrapUrl);
-        } catch {
-          /* ignore */
-        }
-        await new Promise((resolve) => setTimeout(resolve, 1500));
+      const cdp = await waitForCdp(debugPort, 40000);
+      if (!cdp) {
+        this.closeEnv(env.envId, 'cdp-timeout');
+        throw new Error('Chrome 启动后调试端口未就绪');
       }
-      const targetUrl = loginUrl || PLATFORM_LOGIN_URLS[env.platform] || '';
+      // 等待扩展通过 bootstrap 页面完成握手，避免把任务交给尚未连接的扩展
+      const readyDeadline = Date.now() + 40000;
+      let navRetried = false;
+      while (Date.now() < readyDeadline) {
+        if (env.extensionReady) break;
+        if (!navRetried && Date.now() > readyDeadline - 32000) {
+          navRetried = true;
+          try {
+            await navigateUrl(debugPort, bootstrapUrl);
+          } catch {
+            /* ignore */
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+      if (!env.extensionReady) {
+        this.closeEnv(env.envId, 'extension-timeout');
+        throw new Error('启动后扩展未连接');
+      }
+      const targetUrl = loginUrl || '';
       if (targetUrl) {
         try {
           await navigateUrl(debugPort, targetUrl);

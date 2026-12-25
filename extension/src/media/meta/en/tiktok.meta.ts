@@ -13,26 +13,36 @@ export async function tiktokMeta(ctx: any): Promise<any> {
   };
   const visibleInput = (selector: string) =>
     Array.from(document.querySelectorAll(selector)).some((el) => visible(el));
-  const appRoot = () =>
-    document.querySelector(
-      '[data-e2e="user-name"], [data-e2e="profile-icon"], [data-e2e="upload-icon"], [data-e2e="upload-btn"], a[href*="/tiktokstudio/upload"]'
-    ) as HTMLElement | null;
   const loginForm = () =>
     location.pathname.includes('/login') ||
     visibleInput('input[type="password"]') ||
     visibleInput('input[name="username"]');
+  const appRoot = () =>
+    document.querySelector(
+      '[data-e2e="user-name"], [data-e2e="profile-icon"], [data-e2e="upload-icon"], [data-e2e="upload-btn"], a[href*="/tiktokstudio/upload"]'
+    ) as HTMLElement | null;
+  // TikTok Studio 新版上传页已改为文件选择区，不再提供旧版头像/上传图标选择器
+  const studioShell = () =>
+    location.pathname.startsWith('/tiktokstudio') &&
+    !loginForm() &&
+    (Boolean(
+      document.querySelector(
+        'input[type="file"][accept*="video"], input[type="file"], div[contenteditable="true"]'
+      )
+    ) ||
+      /tiktok studio/i.test(document.title));
 
   try {
     logs.push(`url=${location.href}`);
-    for (let i = 0; i < 20; i += 1) {
+    for (let i = 0; i < 40; i += 1) {
       if (loginForm()) {
         return { status: 'NEEDS_LOGIN', logs, errorMessage: '检测到 TikTok 登录表单' };
       }
-      if (appRoot()) break;
+      if (appRoot() || studioShell()) break;
       await sleep(500);
     }
 
-    if (!appRoot()) {
+    if (!appRoot() && !studioShell()) {
       return {
         status: 'INCONCLUSIVE',
         logs,

@@ -19,6 +19,7 @@
   },
   "urls": {
     "publish": "https://www.tiktok.com/tiktokstudio/upload?from=webupload",
-    "check": "https://www.tiktok.com/tiktokstudio"
+    "check": "https://www.tiktok.com/tiktokstudio/upload?from=webupload",
+    "content": "https://www.tiktok.com/tiktokstudio/content"
   }
 }

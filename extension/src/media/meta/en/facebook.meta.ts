@@ -19,8 +19,11 @@ export async function facebookMeta(ctx: any): Promise<any> {
     ) as HTMLElement | null;
   const loginForm = () =>
     location.pathname.includes('/login') ||
-    (visibleInput('input[name="email"]') && visibleInput('input[name="pass"]')) ||
-    (visibleInput('input[name="email"]') && visibleInput('input[type="password"]'));
+    visibleInput('input[name="email"]') ||
+    visibleInput('input[name="pass"]') ||
+    visibleInput('input[type="password"]') ||
+    Boolean(document.querySelector('#login_form, [data-testid="royal_login_form"]')) ||
+    /登录|登錄|log in|sign up|注册|註冊/i.test(document.title || '');
 
   const RESERVED_PATHS = new Set([
     'login', 'login.php', 'logout', 'logout.php', 'settings', 'friends', 'messages',
@@ -30,6 +33,11 @@ export async function facebookMeta(ctx: any): Promise<any> {
     'share', 'sharer', 'share.php', 'dialog', 'plugins', 'search', 'hashtag', 'profile.php',
     'people', 'places', 'saved', 'offers', 'fundraisers', 'live', 'p', 'permalink.php',
     'story.php', 'checkpoint', 'recover', 'r.php', 'reg', 'signup', 'mobile', 'lite',
+    // R2：过滤导航/跳转/消息类链接，避免把 "l.php"（Messenger 跳转）等误当成公共主页 ID
+    'l.php', 'l', 'm', 'wap', 'messenger', 'messenger_ads', 'inbox', 'home', 'create',
+    'profile', 'account', 'accounts', 'jobs', 'weather', 'recent', 'feeds', 'filters',
+    'nearby', 'campus', 'games', 'find-friends', 'page', 'pages', 'p', 'r', 'rsrc.php',
+    'ajax', 'connect', 'bootloader.php', 'q', 'c', 's', 'e', 'a', 'b', 'tm',
   ]);
 
   /** 从 href 解析可发布身份 id：profile.php?id=123 保留完整形式，其余取第一段路径 */
@@ -44,7 +52,9 @@ export async function facebookMeta(ctx: any): Promise<any> {
       const seg = u.pathname.replace(/^\/+|\/+$/g, '').split('/');
       if (seg.length !== 1) return '';
       const first = seg[0];
-      if (!first || RESERVED_PATHS.has(first.toLowerCase())) return '';
+      const low = first.toLowerCase();
+      if (!first || RESERVED_PATHS.has(low)) return '';
+      if (low.endsWith('.php')) return '';
       if (!/^[A-Za-z0-9._-]{2,80}$/.test(first)) return '';
       return first;
     } catch {
@@ -110,12 +120,16 @@ export async function facebookMeta(ctx: any): Promise<any> {
       }
       const scopeNodes = Array.from(
         document.querySelectorAll(
-          '[role="menu"] a[href], [role="dialog"] a[href], [aria-label*="profile"] a[href], [data-pagelet*="Profile"] a[href]'
+          '[role="menu"] a[href], [role="dialog"] a[href], [aria-label*="profile" i] a[href], [aria-label*="账号"] a[href], [aria-label*="账户"] a[href], [data-pagelet*="Profile"] a[href], [data-pagelet*="Account"] a[href]'
         )
       ) as HTMLAnchorElement[];
+      // 菜单打不开时不回退到“全页所有链接”（容易把 l.php/Messenger 等误判为主页），
+      // 只保留带头像的可见链接作为保守兜底
       const anchors = scopeNodes.length
         ? scopeNodes
-        : (Array.from(document.querySelectorAll('a[href]')) as HTMLAnchorElement[]);
+        : (Array.from(document.querySelectorAll('a[href]')).filter(
+            (a) => a.querySelector('img[alt]') && visible(a)
+          ) as HTMLAnchorElement[]);
       for (const a of anchors) {
         if (!visible(a)) continue;
         const href = a.getAttribute('href') || '';

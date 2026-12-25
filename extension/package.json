@@ -1,7 +1,7 @@
 {
   "name": "StreamX",
   "displayName": "StreamX 内容同步助手",
-  "version": "2.0.0",
+  "version": "2.2.1",
   "description": "StreamX 内容同步助手",
   "author": "GitCoffee Team @GitCoffee",
   "scripts": {
@@ -33,6 +33,7 @@
   },
   "manifest": {
     "host_permissions": [
+      "<all_urls>",
       "https://*/*",
       "http://127.0.0.1/*",
       "http://localhost/*"

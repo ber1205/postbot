@@ -592,7 +592,7 @@ tr:last-child td {
   background: rgba(79, 140, 255, 0.04);
 }
 
-.agent-state {
+.helper-state {
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -600,15 +600,66 @@ tr:last-child td {
   color: var(--muted);
 }
 
-.agent-state i {
+.helper-state i {
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: var(--danger);
 }
 
-.agent-state.ok i {
+.helper-state.ok i {
   background: var(--success);
+}
+
+/* ---------- 语言标签与发布计划 ---------- */
+.lang-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-top: 4px;
+}
+
+.lang-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.lang-option input[type='checkbox'] {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--primary, #6366f1);
+}
+
+.lang-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 18px;
+  border: 1px solid rgba(99, 102, 241, 0.45);
+  background: rgba(99, 102, 241, 0.14);
+  color: #c7d2fe;
+}
+
+.lang-chip.ok {
+  border-color: rgba(34, 197, 94, 0.45);
+  background: rgba(34, 197, 94, 0.14);
+  color: #bbf7d0;
+}
+
+.lang-chip.danger {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.16);
+  color: #fecaca;
+}
+
+.text-danger {
+  color: #fca5a5;
 }
 
 .file-progress {

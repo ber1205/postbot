@@ -22,11 +22,30 @@ export async function facebookPublish(ctx: any): Promise<any> {
     const r = (el as HTMLElement).getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   };
+  /** 定位创建帖子弹窗（避免误命中页面通知/评论区的 contenteditable 与文件输入） */
+  const composerDialog = (): HTMLElement | null => {
+    const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')) as HTMLElement[];
+    return (
+      dialogs.find((d) => {
+        if (!visible(d)) return false;
+        const hasEditor = !!d.querySelector("div[contenteditable='true'][role='textbox'], div[contenteditable='true']");
+        return hasEditor || /创建帖子|Create post/i.test(d.innerText || '');
+      }) ||
+      dialogs.find((d) => visible(d)) ||
+      null
+    );
+  };
   const query = (key: string): HTMLElement | null => {
     const s = sel[key];
     if (!s) return null;
     try {
       const list = Array.from(document.querySelectorAll(s));
+      const dialog = key === 'textbox' || key === 'post' ? composerDialog() : null;
+      if (dialog) {
+        const inDialog = list.filter((el) => dialog.contains(el) && visible(el));
+        if (inDialog.length) return inDialog[0] as HTMLElement;
+      }
+      if (key === 'textbox' || key === 'post') return null;
       return (list.find((el) => visible(el)) as HTMLElement) || null;
     } catch {
       return null;
@@ -35,8 +54,14 @@ export async function facebookPublish(ctx: any): Promise<any> {
   const anyFileInput = (): HTMLInputElement | null => {
     const selector = sel.fileInput || 'input[type=file]';
     try {
+      const all = Array.from(document.querySelectorAll("input[type='file']")) as HTMLInputElement[];
+      const dialog = composerDialog();
+      const inDialog = dialog ? all.filter((el) => dialog.contains(el)) : [];
+      const dlVideo = inDialog.find((el) => /video|mp4/i.test(el.accept || ''));
+      if (dlVideo) return dlVideo;
+      if (inDialog.length) return inDialog[0];
       const list = Array.from(document.querySelectorAll(selector)) as HTMLInputElement[];
-      return list.find((el) => (el.accept || '').includes('video')) || list[0] || null;
+      return list.find((el) => /video|mp4/i.test(el.accept || '')) || list[0] || all[0] || null;
     } catch {
       return null;
     }
@@ -50,20 +75,20 @@ export async function facebookPublish(ctx: any): Promise<any> {
     }
     throw Object.assign(new Error(`E_SELECTOR:${label}`), { code: 'E_SELECTOR' });
   };
-  const byText = (candidates: string[]) => {
+  const byText = (candidates: string[], root?: HTMLElement | null) => {
+    const scope: ParentNode = root || document;
     const nodes = Array.from(
-      document.querySelectorAll('div[role="button"], button, [role="button"]')
+      scope.querySelectorAll('div[role="button"], button, [role="button"]')
     ) as HTMLElement[];
+    // 图标按钮（如「照片/视频」）文字为空，需要同时匹配 aria-label
+    const hayOf = (el: HTMLElement) =>
+      `${(el.textContent || '').trim()} ${(el.getAttribute('aria-label') || '').trim()}`.trim().toLowerCase();
     return (
       nodes.find(
-        (el) =>
-          visible(el) &&
-          candidates.some((t) => (el.textContent || '').trim().toLowerCase() === t.toLowerCase())
+        (el) => visible(el) && candidates.some((t) => hayOf(el) === t.toLowerCase())
       ) ||
       nodes.find(
-        (el) =>
-          visible(el) &&
-          candidates.some((t) => (el.textContent || '').trim().toLowerCase().includes(t.toLowerCase()))
+        (el) => visible(el) && candidates.some((t) => hayOf(el).includes(t.toLowerCase()))
       ) ||
       null
     );
@@ -148,7 +173,7 @@ export async function facebookPublish(ctx: any): Promise<any> {
     return toastTexts().some((t) => PROGRESS_RE.test(t));
   };
   const findPost = (): HTMLElement | null =>
-    query('post') || byText(texts.post || ['Post', '发布']);
+    query('post') || byText(texts.post || ['Post', '发布'], composerDialog());
   const isDisabled = (el: HTMLElement | null): boolean => {
     if (!el) return true;
     if (el.getAttribute('aria-disabled') === 'true') return true;
@@ -204,11 +229,30 @@ export async function facebookPublish(ctx: any): Promise<any> {
       log(`已确认目标主页身份：${location.href}`);
     }
 
+    // 打开主页的「创建帖子」弹窗（点“照片/视频”容易命中评论框附件，改用文字入口）
     let input = anyFileInput();
     if (!input) {
-      const trigger = byText(texts.photoVideo || ['Photo/video', 'Photo/Video', '照片/视频']);
-      await click(trigger, 'photoVideo');
-      log('已打开视频发布弹窗');
+      const existingDialog = composerDialog();
+      const hasEditor = !!existingDialog?.querySelector("div[contenteditable='true']");
+      if (!hasEditor) {
+        const triggers = [
+          '分享新鲜事',
+          '分享想法...',
+          '分享想法',
+          "What's on your mind",
+          'Create post',
+          '创建帖子',
+          ...(texts.photoVideo || ['Photo/video', 'Photo/Video', '照片/视频']),
+        ];
+        const trigger = byText(triggers);
+        if (trigger) {
+          await click(trigger, 'composer');
+          log('已打开创建帖子弹窗');
+          await sleep(1800);
+        } else {
+          log('未找到创建帖入口按钮，等待页面已有编辑区');
+        }
+      }
       input = await waitFor(anyFileInput, 30000, 'fileInput');
     }
 
@@ -278,6 +322,11 @@ export async function facebookPublish(ctx: any): Promise<any> {
         });
       }
       if (!isCreatePage()) {
+        const snippet = String(ctx.title || '').trim().slice(0, 24);
+        if (snippet && (document.body.innerText || '').includes(snippet)) {
+          log(`离开发布页且在主页看到刚发布的帖子：${location.href}`);
+          return out('SUCCESS', { resultUrl: location.href, message: '发布成功' });
+        }
         if (!leftAt) {
           leftAt = Date.now();
           log(`已离开发布页：${location.href}`);

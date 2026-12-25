@@ -25,6 +25,11 @@ export interface DeviceRow {
   updated_at: string;
 }
 
+/** 实时推送默认关闭，仅当 REALTIME=on 时启用 */
+export function realtimeEnabled(env: Env): boolean {
+  return String(env.REALTIME || '').trim().toLowerCase() === 'on';
+}
+
 export async function notifyOwner(
   env: Env,
   ownerId: string,
@@ -32,6 +37,7 @@ export async function notifyOwner(
   deviceId?: string | null,
   data?: unknown
 ): Promise<void> {
+  if (!realtimeEnabled(env)) return;
   try {
     const id = env.ROOM.idFromName(`owner:${ownerId}`);
     const stub = env.ROOM.get(id);
@@ -51,6 +57,10 @@ export async function wakeWait(
   deviceId: string,
   timeoutMs: number
 ): Promise<boolean> {
+  if (!realtimeEnabled(env)) {
+    // 关闭实时推送时不做房间唤醒，由调用方按轮询节奏自行等待
+    return false;
+  }
   try {
     const id = env.ROOM.idFromName(`owner:${ownerId}`);
     const stub = env.ROOM.get(id);

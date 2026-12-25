@@ -1,11 +1,31 @@
 {
   "platform": "youtube",
-  "version": 1,
-  "updatedAt": "2026-11-29",
+  "version": 2,
+  "updatedAt": "2026-12-25",
   "selectors": {
     "fileInput": "input[type=file]",
-    "title": "ytcp-social-suggestions-textbox#title-textarea #textbox, #title-textarea #textbox, ytcp-textarea#title-textarea textarea",
-    "description": "#description-textarea #textbox, ytcp-social-suggestions-textbox#description-textarea #textbox, ytcp-textarea#description-textarea textarea",
+    "title": [
+      "ytcp-social-suggestions-textbox#title-textarea #textbox",
+      "#title-textarea #textbox",
+      "#title-textarea [contenteditable='true']",
+      "#title-textarea textarea",
+      "ytcp-social-suggestions-textbox#title-textarea [role='textbox']",
+      "ytcp-textarea#title-textarea textarea",
+      "ytcp-textarea#title-textarea [contenteditable='true']",
+      "ytd-textarea#title-textarea textarea",
+      "#textbox[contenteditable='true']",
+      "div[contenteditable='true'][role='textbox']",
+      "textarea[placeholder*='标题'], textarea[placeholder*='title' i]"
+    ],
+    "description": [
+      "#description-textarea #textbox",
+      "ytcp-social-suggestions-textbox#description-textarea #textbox",
+      "#description-textarea [contenteditable='true']",
+      "#description-textarea textarea",
+      "ytcp-textarea#description-textarea textarea",
+      "ytcp-social-suggestions-textbox#description-textarea [role='textbox']",
+      "textarea[placeholder*='说明'], textarea[placeholder*='description' i]"
+    ],
     "coverInput": "input[type=file][accept*='image']",
     "save": "ytcp-button#save-button button, #save-button button",
     "next": "ytcp-button#next-button button, #next-button button",

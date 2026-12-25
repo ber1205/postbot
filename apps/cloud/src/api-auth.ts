@@ -1,6 +1,6 @@
 import type { Env } from './env';
 import { ensureSchema, hashToken, issueSessionToken, verifyPassword } from './schema';
-import { getSessionUser } from './context';
+import { getSessionUser, realtimeEnabled } from './context';
 import { addMs, fail, json, nowIso, parseCookies, readJson } from './util';
 
 const SESSION_DAYS = 30;
@@ -42,7 +42,7 @@ export async function handleAuth(req: Request, env: Env, url: URL): Promise<Resp
       )
       .run();
     return json(
-      { ok: true, user: { id: user.id, username: user.username, role: user.role }, expiresAt },
+      { ok: true, user: { id: user.id, username: user.username, role: user.role }, expiresAt, realtime: realtimeEnabled(env) },
       200,
       { 'set-cookie': sessionCookie(req, token, SESSION_DAYS * 24 * 60 * 60) }
     );
@@ -60,7 +60,7 @@ export async function handleAuth(req: Request, env: Env, url: URL): Promise<Resp
   if (path === '/api/auth/me' && req.method === 'GET') {
     const user = await getSessionUser(req, env);
     if (!user) return fail(401, 'E_AUTH_REQUIRED', '未登录或会话已过期');
-    return json({ ok: true, user });
+    return json({ ok: true, user, realtime: realtimeEnabled(env) });
   }
 
   return fail(404, 'E_NOT_FOUND', '接口不存在');

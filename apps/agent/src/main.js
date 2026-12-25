@@ -26,7 +26,7 @@ import {
   extensionHealth,
   hostInfo,
 } from './chrome.js';
-import { contentPublicView, ensureContentAvailable } from './media.js';
+import { contentPublicView, ensureContentAvailable, uploadRelay } from './media.js';
 import { createServer } from './server.js';
 
 const TERMINAL_JOB_STATUSES = ['SUCCESS', 'FAILED', 'NEEDS_MANUAL', 'NEEDS_LOGIN', 'UNVERIFIED', 'CANCELLED'];
@@ -45,6 +45,7 @@ export class Agent {
     this.installState = {};
     this.installTasks = {};
     this.jobTrackers = new Map();
+    this.checkTimers = new Map();
     this.stopping = false;
     this.loopsStarted = false;
     this.syncBusy = false;
@@ -58,8 +59,13 @@ export class Agent {
         fs.renameSync(this.logFile, `${this.logFile}.old`);
       }
       fs.appendFileSync(this.logFile, `${line}\n`, 'utf8');
-    } catch {
-      /* ignore log write errors */
+    } catch (error) {
+      // 文件写入失败时降级到 stderr，避免静默丢失诊断信息
+      try {
+        process.stderr.write(`[StreamX Agent log-fallback] ${line}\n`);
+      } catch {
+        /* ignore */
+      }
     }
   }
 
@@ -312,7 +318,7 @@ export class Agent {
       );
     } else if (kind === 'JOB') {
       this.dispatchJob(task.job).catch((error) =>
-        this.log(`处理发布任务失败：${error?.message || error}`)
+        this.log(`处理发布任务失败：${error?.stack || error?.message || error}`)
       );
     }
   }
@@ -387,7 +393,7 @@ export class Agent {
       delete this.store.state.bindEnvs[bs.id];
       this.store.save();
       await this.cloud.bindUpdate(bs.id, { status: 'FAILED', error: error?.message || '环境启动失败' }).catch(() => undefined);
-      if (!env.accountId) this.envs.closeEnv(env.envId, 'launch-failed');
+      this.envs.closeEnv(env.envId, 'launch-failed');
     }
   }
 
@@ -414,19 +420,46 @@ export class Agent {
       targetName: check.targetName || '',
       envId: env.envId,
     });
+    const previous = this.checkTimers.get(checkId);
+    if (previous) clearTimeout(previous);
+    const timer = setTimeout(() => {
+      this.checkTimers.delete(checkId);
+      if (env.pendingCheck !== checkId) return;
+      env.pendingCheck = null;
+      this.store.save();
+      this.log(`账号检测超时：${checkId}（${check.platform}）`);
+      this.cloud
+        .checkResult(checkId, {
+          status: 'FAILED',
+          targets: [],
+          errorCode: 'E_CHECK_TIMEOUT',
+          errorMessage: '检测超时，已自动结束；请重试或检查网络/页面是否可正常打开',
+        })
+        .catch(() => undefined);
+      const rt = this.envs.getRuntime(env.envId);
+      if (!env.activeBind && rt.activeJobs.size === 0) {
+        this.envs.closeEnv(env.envId, 'check-timeout');
+      }
+    }, 130000);
+    timer.unref?.();
+    this.checkTimers.set(checkId, timer);
     try {
+      // 检测页由扩展按平台自动打开；这里不再预导航登录页，避免重定向/页面卡死
       await this.envs.ensureEnv({
         envId: env.envId,
         accountId: check.accountId,
         platform: check.platform,
         label: check.label || '',
-        loginUrl: PLATFORM_LOGIN_URLS[check.platform] || '',
       });
-      await this.envs.minimize(env.envId);
+      await this.envs.front(env.envId);
     } catch (error) {
+      const t = this.checkTimers.get(checkId);
+      if (t) clearTimeout(t);
+      this.checkTimers.delete(checkId);
       this.log(`启动检测环境失败（${checkId}）：${error?.message || error}`);
       env.pendingCheck = null;
       this.store.save();
+      if (!env.activeBind) this.envs.closeEnv(env.envId, 'check-launch-failed');
       await this.cloud
         .checkResult(checkId, {
           status: 'FAILED',
@@ -441,6 +474,9 @@ export class Agent {
   async dispatchJob(job) {
     if (!job || !job.id) return;
     if (this.jobTrackers.has(job.id)) return;
+    this.log(
+      `dispatchJob 进入：${job.id}（platform=${job.platform || '-'} env=${job.account?.envId || '-'} content=${job.content?.id || '-'}）`
+    );
     const account = job.account || {};
     const env = this.findOrCreateEnv({
       accountId: account.id || null,
@@ -479,7 +515,27 @@ export class Agent {
     this.envs.markJobActive(env.envId, job.id);
     this.envs.touch(env);
 
-    const mediaUrl = `http://127.0.0.1:${this.port}/local/media/${encodeURIComponent(content.id)}`;
+    let mediaUrl = `http://127.0.0.1:${this.port}/local/media/${encodeURIComponent(content.id)}`;
+    try {
+      if (!content.remote) {
+        const existing = this.store.state.contents?.[content.id];
+        let relayReady = existing?.relayStatus === 'READY';
+        if (relayReady) {
+          try {
+            await this.cloud.relayMeta(content.id);
+          } catch {
+            relayReady = false;
+          }
+        }
+        if (!relayReady) {
+          const uploaded = await uploadRelay(this, content.id);
+          this.log(`视频已上传云端临时中转：${content.id}（${uploaded.chunks} 个分片）`);
+        }
+        mediaUrl = `${this.cloud.base}/api/media/relay/${encodeURIComponent(content.id)}`;
+      }
+    } catch (error) {
+      this.log(`云端中转准备失败，回退本机媒体地址：${error?.message || error}`);
+    }
     const loginUrl = PLATFORM_LOGIN_URLS[job.platform] || '';
     this.envs.enqueueCommand(env.envId, {
       type: 'JOB',
@@ -536,9 +592,9 @@ export class Agent {
         accountId: account.id,
         platform: job.platform,
         label: account.label || '',
-        loginUrl,
       });
-      await this.envs.minimize(env.envId);
+      // 发布期间保持窗口正常显示，且不再预导航登录页（避免额外标签页抢占焦点/抢走激活态）
+      await this.envs.front(env.envId);
     } catch (error) {
       this.log(`任务 ${job.id} 启动环境失败：${error?.message || error}`);
       this.jobTrackers.delete(job.id);
@@ -590,11 +646,8 @@ export class Agent {
         env.activeBind = null;
         delete this.store.state.bindEnvs[sessionId];
         this.store.save();
-        if (!env.accountId) {
-          this.envs.closeEnv(env.envId, `bind-${status.toLowerCase()}`);
-        } else {
-          this.envs.minimize(env.envId).catch(() => undefined);
-        }
+        // 绑定/重登结束后关闭对应浏览器环境，避免遗留多个登录窗口占用并发
+        this.envs.closeEnv(env.envId, `bind-${status.toLowerCase()}`);
         this.log(`绑定会话 ${sessionId} 已结束：${status}`);
       }
     }
@@ -684,15 +737,97 @@ export class Agent {
     if (approxBytes > EVIDENCE_MAX_BYTES + 4096) {
       return { ok: true, stored: false, reason: 'TOO_LARGE' };
     }
+
+    // R3：证据默认存本机，尽量不占用云端资源；仅显式开启 STREAMX_EVIDENCE_CLOUD=1 时才上传云端
+    let localPath = '';
+    try {
+      const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
+      const safeJob = String(jobId || 'job').replace(/[^A-Za-z0-9_-]/g, '_');
+      const stamp = Date.now();
+      const fileName = `${safeJob}-${stamp}.${ext}`;
+      const file = path.join(this.store.evidenceDir, fileName);
+      fs.mkdirSync(this.store.evidenceDir, { recursive: true });
+      const buf = Buffer.from(dataBase64, 'base64');
+      fs.writeFileSync(file, buf);
+      localPath = file;
+      if (!Array.isArray(this.store.state.evidence)) this.store.state.evidence = [];
+      this.store.state.evidence.push({
+        id: fileName,
+        jobId: safeJob,
+        file: fileName,
+        mime,
+        size: buf.length,
+        type: String(body.type || 'screenshot').slice(0, 40),
+        createdAt: new Date(stamp).toISOString(),
+      });
+      if (this.store.state.evidence.length > 600) {
+        this.store.state.evidence.splice(0, this.store.state.evidence.length - 600);
+      }
+      this.store.save();
+      this.log(`已保存证据截图：${file}（${approxBytes} 字节）`);
+    } catch (error) {
+      this.log(`证据截图本地保存失败：${error?.message || error}`);
+    }
+
+    const cloudEnabled = String(process.env.STREAMX_EVIDENCE_CLOUD || '').trim() === '1';
+    if (!cloudEnabled) {
+      return { ok: true, stored: Boolean(localPath), localPath, cloud: false };
+    }
     const res = await this.cloud.jobEvidence(jobId, {
       type: body.type || 'screenshot',
       mime,
       dataBase64,
     });
-    return res || { ok: true };
+    return { ...(res || { ok: true }), localPath, cloud: true };
+  }
+
+  listLocalEvidence(jobId = '') {
+    const wanted = String(jobId || '').trim();
+    const meta = Array.isArray(this.store.state.evidence) ? this.store.state.evidence : [];
+    const seen = new Set();
+    const items = [];
+    const pushItem = (item) => {
+      if (!item || !item.file || seen.has(item.file)) return;
+      if (wanted && item.jobId !== wanted) return;
+      const shared = path.join(this.store.evidenceDir, item.file);
+      if (!fs.existsSync(shared)) return;
+      seen.add(item.file);
+      items.push({ ...item, url: `/local/evidence/file/${encodeURIComponent(item.file)}` });
+    };
+    for (const item of meta) pushItem(item);
+    // 兼容升级前已落盘、但尚未写入元数据的截图文件（文件名格式：<jobId>-<时间戳>.<ext>）
+    try {
+      if (fs.existsSync(this.store.evidenceDir)) {
+        for (const name of fs.readdirSync(this.store.evidenceDir)) {
+          if (seen.has(name) || !/\.(jpg|png|webp)$/i.test(name)) continue;
+          const dash = name.lastIndexOf('-');
+          const jobIdPart = dash > 0 ? name.slice(0, dash) : '';
+          if (wanted && jobIdPart !== wanted) continue;
+          const full = path.join(this.store.evidenceDir, name);
+          const st = fs.statSync(full);
+          const ext = name.split('.').pop().toLowerCase();
+          pushItem({
+            id: name,
+            jobId: jobIdPart,
+            file: name,
+            mime: ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg',
+            size: st.size,
+            type: 'screenshot',
+            createdAt: st.mtime.toISOString(),
+          });
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    items.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    return items;
   }
 
   async handleExtensionCheckResult(env, checkId, body = {}) {
+    const timer = this.checkTimers.get(checkId);
+    if (timer) clearTimeout(timer);
+    this.checkTimers.delete(checkId);
     const res = await this.cloud.checkResult(checkId, {
       status: body.status,
       targets: Array.isArray(body.targets) ? body.targets : [],
@@ -763,11 +898,30 @@ async function main() {
   });
 
   const server = createServer(agent);
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(agent.port, LOCAL_HOST, resolve);
-  });
-  agent.log(`StreamX Agent v${AGENT_VERSION} 已启动：http://${LOCAL_HOST}:${agent.port}，数据目录 ${agent.store.dataDir}`);
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(agent.port, LOCAL_HOST, resolve);
+    });
+  } catch (error) {
+    // R4：单实例保护，避免计划任务/手工启动重复占用端口
+    if (error?.code === 'EADDRINUSE') {
+      agent.log(`端口 ${agent.port} 已被占用（可能已有 Agent 实例在运行），本次启动退出`);
+      console.log(`[StreamX Agent] 端口 ${agent.port} 已被占用，可能已有实例在运行`);
+      return null;
+    }
+    throw error;
+  }
+  agent.log(
+    `StreamX Agent v${AGENT_VERSION} 已启动：http://${LOCAL_HOST}:${agent.port}，数据目录 ${agent.store.dataDir}，PID ${process.pid}，Node ${process.version}，平台 ${process.platform}-${process.arch}`
+  );
+  const extInfo = extensionHealth(agent.store);
+  const chromeInfo = chromeHealth(agent.store);
+  agent.log(
+    `运行环境：扩展 ${extInfo.installed ? `v${extInfo.version} @ ${extInfo.path}` : '未安装'}；Chrome ${
+      chromeInfo.installed ? `${chromeInfo.version || ''} @ ${chromeInfo.path || ''}`.trim() : '未安装'
+    }`
+  );
   console.log(`[StreamX Agent] v${AGENT_VERSION} 正在运行：http://${LOCAL_HOST}:${agent.port}`);
   console.log(`[StreamX Agent] 数据目录：${agent.store.dataDir}`);
   console.log(

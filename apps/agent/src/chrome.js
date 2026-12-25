@@ -52,14 +52,7 @@ export function detectChromePath(store) {
     const found = findInDir(dir, p.rel);
     if (found) return found;
   }
-  try {
-    for (const entry of fs.readdirSync(store.chromeDir)) {
-      const found = findInDir(path.join(store.chromeDir, entry), p.rel);
-      if (found) return found;
-    }
-  } catch {
-    /* ignore */
-  }
+  // 只使用当前指定版本，避免沿用旧版本导致现代平台页面卡死/不兼容
   return '';
 }
 
@@ -186,7 +179,7 @@ export async function ensureExtension(agent, options = {}) {
     agent.installState.extension = { stage: 'downloading', percent: 0 };
     const tmpZip = path.join(agent.store.tmpDir, `streamx-extension-${Date.now()}.zip`);
     let downloaded = false;
-    const urls = [`${agent.store.cloudUrl}/downloads/streamx-extension.zip`];
+    const urls = [`${agent.store.cloudUrl}/downloads/streamx-components.zip?t=${Date.now()}`];
     let lastError = null;
     for (const url of urls) {
       try {
@@ -450,12 +443,15 @@ export function launchChrome({ exePath, profileDir, extensionDir, debugPort, sta
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-background-networking',
+    '--disable-background-timer-throttling',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
     '--disable-sync',
     '--disable-default-apps',
     '--disable-popup-blocking',
     '--disable-session-crashed-bubble',
     '--hide-crash-restore-bubble',
-    '--disable-features=Translate,MediaRouter,OptimizationHints,ChromeWhatsNewUI',
+    '--disable-features=Translate,MediaRouter,OptimizationHints,ChromeWhatsNewUI,CalculateNativeWinOcclusion',
     '--window-size=1280,860',
     '--lang=zh-CN',
   ];

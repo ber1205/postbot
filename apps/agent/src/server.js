@@ -1,7 +1,10 @@
 import http from 'node:http';
+import fs from 'node:fs';
+import nodePath from 'node:path';
 import { APP_NAME, AGENT_VERSION, EXTENSION_WAIT_CAP_MS, PLATFORM_LOGIN_URLS } from './constants.js';
 import { renderBootstrapPage, renderLocalPage } from './ui.js';
 import { contentPublicView, removeLocalContent, saveUploadedContent, serveMedia, uploadRelay, cleanupRelay } from './media.js';
+import { importApexAssets, listApexCatalog } from './apex.js';
 import { CloudError } from './cloud.js';
 
 const MAX_JSON_BYTES = 6 * 1024 * 1024;
@@ -96,14 +99,16 @@ export function createServer(agent) {
     const method = (req.method || 'GET').toUpperCase();
 
     if (method === 'OPTIONS') {
-      const wildcard = path.startsWith('/local/media/') || path.startsWith('/local/extension/');
+      const wildcard =
+        path.startsWith('/local/media/') || path.startsWith('/local/extension/') || path.startsWith('/local/evidence') || path.startsWith('/local/apex/');
       res.writeHead(204, corsHeaders(req, wildcard));
       res.end();
       return;
     }
 
     const segments = path.split('/').filter(Boolean).map((s) => decodeURIComponent(s));
-    const wildcardCors = path.startsWith('/local/media/') || path.startsWith('/local/extension/');
+    const wildcardCors =
+      path.startsWith('/local/media/') || path.startsWith('/local/extension/') || path.startsWith('/local/evidence') || path.startsWith('/local/apex/');
 
     try {
       if (method === 'GET' && path === '/') {
@@ -117,6 +122,60 @@ export function createServer(agent) {
 
       if (path.startsWith('/local/media/') && (method === 'GET' || method === 'HEAD')) {
         serveMedia(req, res, agent.store, segments[2] || '');
+        return;
+      }
+
+      // ApexSlide 素材清单（manifest v1）：目录与导入
+      if (method === 'GET' && path === '/local/apex/catalog') {
+        const catalog = listApexCatalog(agent);
+        sendJson(req, res, 200, catalog, { wildcard: true });
+        return;
+      }
+      if (method === 'POST' && path === '/local/apex/import') {
+        if (req.headers['x-streamx-local'] !== '1') {
+          sendJson(req, res, 403, { ok: false, code: 'E_CSRF', message: '缺少本地请求校验头' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const result = await importApexAssets(agent, body);
+        sendJson(req, res, 200, result, { wildcard: true });
+        return;
+      }
+
+      // 本机证据截图：列表与文件读取（仅允许 evidence 目录下的图片文件）
+      if (method === 'GET' && path === '/local/evidence') {
+        const jobId = url.searchParams.get('jobId') || '';
+        const items = agent.listLocalEvidence(jobId);
+        sendJson(req, res, 200, { ok: true, items }, { wildcard: true });
+        return;
+      }
+      if (method === 'GET' && segments[0] === 'local' && segments[1] === 'evidence' && segments[2] === 'file' && segments[3]) {
+        if (segments.length !== 4) {
+          sendJson(req, res, 404, { ok: false, code: 'E_NOT_FOUND', message: '证据不存在' }, { wildcard: true });
+          return;
+        }
+        const name = String(segments[3]);
+        if (!/^[A-Za-z0-9_.-]+$/.test(name) || /\.\.|[/\\]/.test(name) || !/\.(jpg|jpeg|png|webp)$/i.test(name)) {
+          sendJson(req, res, 400, { ok: false, code: 'E_VALIDATION', message: '证据文件名不合法' }, { wildcard: true });
+          return;
+        }
+        const filePath = nodePath.resolve(agent.store.evidenceDir, name);
+        const baseDir = nodePath.resolve(agent.store.evidenceDir);
+        if (!filePath.startsWith(baseDir + nodePath.sep) || !fs.existsSync(filePath)) {
+          sendJson(req, res, 404, { ok: false, code: 'E_NOT_FOUND', message: '证据不存在' }, { wildcard: true });
+          return;
+        }
+        const lower = name.toLowerCase();
+        const mime = lower.endsWith('.png') ? 'image/png' : lower.endsWith('.webp') ? 'image/webp' : 'image/jpeg';
+        const buf = fs.readFileSync(filePath);
+        const headers = {
+          'content-type': mime,
+          'cache-control': 'private, max-age=300',
+          'content-length': buf.length,
+          ...corsHeaders(req, true),
+        };
+        res.writeHead(200, headers);
+        res.end(buf);
         return;
       }
 

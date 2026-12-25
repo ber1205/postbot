@@ -20,23 +20,79 @@ export async function youtubeMeta(ctx: any): Promise<any> {
     visibleInput('input[type="password"]') ||
     visibleInput('input[type="email"]') ||
     location.pathname.includes('/signin');
+  // 未登录访问 studio.youtube.com 会被重定向到 www.youtube.com 首页，右上角出现“登录/Sign in”
+  const signInVisible = () =>
+    Array.from(
+      document.querySelectorAll(
+        'a[href*="accounts.google.com"], ytd-button-renderer, tp-yt-paper-button, button, a'
+      )
+    ).some((el) => visible(el) && /^(sign in|登录|登入)$/i.test((el.textContent || '').trim()));
 
+  const host = location.hostname.toLowerCase();
+  const isStudio = host === 'studio.youtube.com';
+  const isYouTubeWeb = /(^|\.)youtube\.com$/.test(host) && !isStudio;
+  const noChannelPage = () => {
+    const href = location.href || '';
+    if (/channel_creation_token/i.test(href)) return true;
+    const text = (document.body?.innerText || '').slice(0, 4000);
+    return /创建频道|建立频道|Create a channel|Start a channel/i.test(text);
+  };
   try {
     logs.push(`url=${location.href}`);
     for (let i = 0; i < 20; i += 1) {
       if (location.hostname.includes('accounts.google.com')) {
-        return { status: 'NEEDS_LOGIN', logs, errorMessage: '跳转到 Google 登录页' };
+        return {
+          status: 'NEEDS_LOGIN',
+          logs,
+          errorMessage: '需要登录 YouTube：请重新登录并选择已开通 YouTube 频道的 Google 账号',
+        };
       }
       if (loginForm()) {
         return { status: 'NEEDS_LOGIN', logs, errorMessage: '检测到登录表单' };
       }
-      const root = appRoot();
-      if (root) break;
+      // 只有 Studio 才代表可发布的频道环境；www.youtube.com 重定向不判 ONLINE
+      if (isStudio) {
+        if (appRoot()) break;
+      } else if (isYouTubeWeb) {
+        if (noChannelPage()) {
+          return {
+            status: 'NEEDS_LOGIN',
+            logs,
+            errorCode: 'E_NO_CHANNEL',
+            errorMessage: '已登录 Google，但该账号尚未开通 YouTube 频道，请先在浏览器中创建频道或改用已有频道的账号重新登录',
+          };
+        }
+        if (signInVisible()) {
+          return { status: 'NEEDS_LOGIN', logs, errorMessage: '页面出现登录入口，账号未登录' };
+        }
+        if (document.readyState === 'complete' && i >= 3) {
+          return {
+            status: 'NEEDS_LOGIN',
+            logs,
+            errorMessage: `未登录或未进入 YouTube Studio（当前页面 ${location.host}）`,
+          };
+        }
+      }
       await sleep(500);
     }
 
-    const root = appRoot();
+    const root = isStudio ? appRoot() : null;
     if (!root) {
+      if (isYouTubeWeb) {
+        if (noChannelPage()) {
+          return {
+            status: 'NEEDS_LOGIN',
+            logs,
+            errorCode: 'E_NO_CHANNEL',
+            errorMessage: '已登录 Google，但该账号尚未开通 YouTube 频道，请先在浏览器中创建频道或改用已有频道的账号重新登录',
+          };
+        }
+        return {
+          status: 'NEEDS_LOGIN',
+          logs,
+          errorMessage: `未登录：Studio 被重定向到 ${location.host}`,
+        };
+      }
       return {
         status: 'INCONCLUSIVE',
         logs,

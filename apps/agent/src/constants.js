@@ -13,14 +13,15 @@ export const PLATFORM_LABELS = {
   x: 'X',
 };
 export const PLATFORM_LOGIN_URLS = {
-  youtube: 'https://www.youtube.com/',
-  facebook: 'https://www.facebook.com/',
+  // 直接打开各平台登录页：YouTube 走 Google 登录后回到 Studio，便于识别频道身份
+  youtube: 'https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fstudio.youtube.com%2F',
+  facebook: 'https://www.facebook.com/login',
   instagram: 'https://www.instagram.com/accounts/login/',
   tiktok: 'https://www.tiktok.com/login',
-  x: 'https://x.com/',
+  x: 'https://x.com/i/flow/login',
 };
 
-export const CHROME_VERSION = '131.0.6778.85';
+export const CHROME_VERSION = '159.0.8154.112';
 export const CHROME_API_BASE = `https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}`;
 
 export const MAX_VIDEO_BYTES = 1024 * 1024 * 1024;

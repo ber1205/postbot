@@ -9,7 +9,8 @@ import type { Env } from './env';
 import { ensureSchema } from './schema';
 import { handleAuth } from './api-auth';
 import { handleConsoleApi } from './api-console';
-import { handleAgentApi, recoverStale } from './api-agent';
+import { handleAgentApi, recoverStale, serveRelayMedia } from './api-agent';
+import { materializePlans } from './planner';
 import { json } from './util';
 
 export { Room } from './room';
@@ -31,7 +32,9 @@ export default {
       const parts = path.split('/').filter(Boolean);
       try {
         let res: Response;
-        if (parts[1] === 'auth') {
+        if (parts[1] === 'media' && parts[2] === 'relay' && parts[3]) {
+          res = await serveRelayMedia(req, env, decodeURIComponent(parts[3]));
+        } else if (parts[1] === 'auth') {
           res = await handleAuth(req, env, url);
         } else if (parts[1] === 'agent') {
           res = await handleAgentApi(req, env, url, parts);
@@ -112,6 +115,14 @@ export default {
     const owners = (await env.DB.prepare(`SELECT DISTINCT owner_id FROM users`).all<{ owner_id: string }>()).results || [];
     for (const row of owners) {
       if (row.owner_id) await recoverStale(env, row.owner_id);
+    }
+
+    // 发布计划滚动物化：把未来 24 小时内到上传时间的计划项生成批次与任务（幂等）
+    try {
+      const result = await materializePlans(env);
+      if (result.materialized > 0) console.log(`[scheduled] materialized plan items: ${result.materialized}`);
+    } catch (error) {
+      console.warn('[scheduled] materializePlans failed', error);
     }
 
     // 过期的 R2 中转文件清理（如启用）

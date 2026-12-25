@@ -6,7 +6,7 @@ export function renderBootstrapPage() {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>StreamX 环境初始化</title>
+<title>StreamX 初始化</title>
 <style>
   html,body{height:100%;margin:0;background:#0b1020;color:#c7d2fe;font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
   .box{height:100%;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px}
@@ -18,8 +18,8 @@ export function renderBootstrapPage() {
 <body>
   <div class="box">
     <div class="dot"></div>
-    <div>StreamX 环境正在初始化…</div>
-    <small>该页面由本地 Agent 提供，用于向浏览器扩展注入环境凭证，可忽略。</small>
+    <div>正在准备运行环境…</div>
+    <small>请稍候，完成后会自动继续。</small>
   </div>
 </body>
 </html>`;
@@ -31,7 +31,7 @@ export function renderLocalPage() {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>StreamX 本地 Agent</title>
+<title>StreamX 本机助手</title>
 <style>
   :root{--bg:#0b1020;--panel:#111831;--panel2:#0e1529;--border:#1e2a4a;--text:#e5e9f5;--muted:#8b96b3;--accent:#6366f1;--accent2:#818cf8;--ok:#22c55e;--warn:#f59e0b;--danger:#ef4444}
   *{box-sizing:border-box}
@@ -63,7 +63,6 @@ export function renderLocalPage() {
   table{width:100%;border-collapse:collapse;font-size:13px}
   th,td{padding:8px 8px;border-bottom:1px solid var(--border);text-align:left;vertical-align:middle}
   th{color:var(--muted);font-weight:500;font-size:12px}
-  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}
   .kv{display:flex;gap:6px;flex-wrap:wrap;font-size:13px}
   .kv b{color:var(--muted);font-weight:500}
   .bar{height:6px;background:#1a2440;border-radius:999px;overflow:hidden;margin-top:8px}
@@ -79,8 +78,8 @@ export function renderLocalPage() {
 <div class="wrap">
   <header>
     <div>
-      <h1>Stream<span>X</span> 本地 Agent</h1>
-      <div class="muted">版本 v${AGENT_VERSION} · 本地地址 127.0.0.1 · 仅出站连接云端，视频默认只保存在本机</div>
+      <h1>Stream<span>X</span> 本机助手</h1>
+      <div class="muted">版本 v${AGENT_VERSION} · 仅本机可访问 · 视频仅保存在本机</div>
     </div>
     <div class="row">
       <span id="status-pill" class="pill">加载中…</span>
@@ -91,11 +90,6 @@ export function renderLocalPage() {
   <div class="card" id="pair-card">
     <h2>设备配对</h2>
     <div id="pair-body" class="muted">加载中…</div>
-  </div>
-
-  <div class="card">
-    <h2>运行环境</h2>
-    <div id="runtime-body" class="grid"></div>
   </div>
 
   <div class="card">
@@ -116,7 +110,7 @@ export function renderLocalPage() {
   </div>
 
   <div class="card">
-    <h2>账号环境（每账号独立 Chrome 用户目录）</h2>
+    <h2>账号登录环境</h2>
     <div id="envs-body" class="muted">加载中…</div>
   </div>
 
@@ -167,20 +161,18 @@ function renderPair(status) {
   const pill = $('status-pill');
   if (status.paired) {
     pill.className = 'pill ok';
-    pill.textContent = '已配对';
+    pill.textContent = '已连接';
     if (pairView === 'paired') return;
     pairView = 'paired';
     body.innerHTML =
       '<div class="kv" style="margin-bottom:10px">' +
-      '<span><b>设备：</b>' + esc(status.deviceName || status.deviceId) + '</span>' +
-      '<span><b>设备 ID：</b><span class="mono">' + esc(status.deviceId) + '</span></span>' +
-      '<span><b>云端：</b>' + esc(status.cloudUrl) + '</span>' +
+      '<span><b>设备名称：</b>' + esc(status.deviceName || '已配对设备') + '</span>' +
       '</div>' +
       '<div class="row"><button class="ghost small" id="unpair-btn">解除配对</button>' +
-      '<span class="muted" style="font-size:12px">在控制台「设备」页可生成配对码，或用命令行重新启动 Agent 后输入新配对码。</span></div>';
+      '<span class="muted" style="font-size:12px">在控制台「设备」页可生成新的配对码；解除配对后本机视频与登录环境会保留。</span></div>';
     const un = $('unpair-btn');
     if (un) un.onclick = async () => {
-      if (!confirm('确定解除设备配对吗？本地视频与环境目录会保留。')) return;
+      if (!confirm('确定解除设备配对吗？本地视频与登录环境会保留。')) return;
       try { await localFetch('/local/unpair', { method: 'POST' }); toast('已解除配对'); refresh(); }
       catch (e) { toast(e.message); }
     };
@@ -196,7 +188,7 @@ function renderPair(status) {
     '<label class="grow">设备名称<input id="pair-name" maxlength="60" placeholder="例如：工作室电脑" /></label>' +
     '<button id="pair-btn">配对</button>' +
     '</div>' +
-    '<div class="muted" style="margin-top:8px;font-size:12px">在控制台「设备」页点击「添加设备」生成一次性配对码，10 分钟内有效。</div>' +
+    '<div class="muted" style="margin-top:8px;font-size:12px">在控制台「设备」页点击「生成配对码」获取一次性配对码，10 分钟内有效。</div>' +
     '<div id="pair-error" style="margin-top:8px;font-size:12px;color:var(--danger);display:none"></div>';
   const btn = $('pair-btn');
   if (btn) btn.onclick = async () => {
@@ -219,77 +211,24 @@ function renderPair(status) {
   };
 }
 
-function renderRuntime(status) {
-  const chrome = status.chrome || {};
-  const ext = status.extension || {};
-  const installing = status.installing || {};
-  const parts = [];
-  parts.push(
-    '<div class="card" style="background:var(--panel2)">' +
-    '<h2>Chrome for Testing</h2>' +
-    '<div class="row"><span class="pill ' + (chrome.installed ? 'ok' : 'warn') + '">' + (chrome.installed ? '已安装 v' + esc(chrome.version) : '未安装') + '</span>' +
-    (chrome.installed ? '' : '<button class="small" id="install-chrome-btn"' + (installing.chrome ? ' disabled' : '') + '>' + (installing.chrome ? '下载中…' : '下载固定版本') + '</button>') +
-    '</div>' +
-    (installing.chrome ? '<div class="muted" style="font-size:12px;margin-top:8px">' + esc(installing.chrome.stage || '') + ' ' + (installing.chrome.percent || 0) + '%</div>' : '') +
-    (chrome.path ? '<div class="mono muted" style="margin-top:8px;word-break:break-all">' + esc(chrome.path) + '</div>' : '') +
-    '</div>'
-  );
-  parts.push(
-    '<div class="card" style="background:var(--panel2)">' +
-    '<h2>浏览器扩展</h2>' +
-    '<div class="row"><span class="pill ' + (ext.installed ? 'ok' : 'warn') + '">' + (ext.installed ? '已就绪 v' + esc(ext.version) : '未安装') + '</span>' +
-    '<button class="small ghost" id="install-ext-btn">重新获取</button></div>' +
-    (ext.path ? '<div class="mono muted" style="margin-top:8px;word-break:break-all">' + esc(ext.path) + '</div>' : '') +
-    '</div>'
-  );
-  $('runtime-body').innerHTML = parts.join('');
-  const ic = $('install-chrome-btn');
-  if (ic) ic.onclick = async () => {
-    try { await localFetch('/local/install/chrome', { method: 'POST' }); toast('开始下载 Chrome for Testing'); refresh(); }
-    catch (e) { toast(e.message); }
-  };
-  const ie = $('install-ext-btn');
-  if (ie) ie.onclick = async () => {
-    try { await localFetch('/local/install/extension', { method: 'POST' }); toast('开始获取扩展'); refresh(); }
-    catch (e) { toast(e.message); }
-  };
-}
-
 function renderContents(status) {
   const list = status.contents || [];
   const body = $('contents-body');
   if (!list.length) { body.innerHTML = '<div class="empty">还没有上传视频。配对后在控制台「视频内容」页或本页上传，视频只保存在本机。</div>'; return; }
   body.innerHTML =
-    '<table><thead><tr><th>标题</th><th>文件</th><th>大小</th><th>中转状态</th><th>上传时间</th><th>操作</th></tr></thead><tbody>' +
+    '<table><thead><tr><th>标题</th><th>文件</th><th>大小</th><th>上传时间</th><th>操作</th></tr></thead><tbody>' +
     list.map((c) =>
       '<tr>' +
       '<td>' + esc(c.title) + '</td>' +
       '<td class="mono">' + esc(c.filename) + '</td>' +
       '<td>' + fmtSize(c.size) + '</td>' +
-      '<td>' + esc(c.relayStatus || 'NONE') + '</td>' +
       '<td>' + fmtTime(c.createdAt) + '</td>' +
       '<td><div class="row" style="gap:6px">' +
-      '<button class="small ghost" data-relay="' + esc(c.id) + '">临时中转</button>' +
-      '<button class="small ghost" data-cleanup="' + esc(c.id) + '">清理中转</button>' +
       '<button class="small danger" data-del="' + esc(c.id) + '">删除</button>' +
       '</div></td>' +
       '</tr>'
     ).join('') +
     '</tbody></table>';
-  body.querySelectorAll('[data-relay]').forEach((b) => {
-    b.onclick = async () => {
-      b.disabled = true;
-      toast('正在分片上传到云端临时中转…');
-      try { const r = await localFetch('/local/contents/' + encodeURIComponent(b.dataset.relay) + '/relay', { method: 'POST' }); toast(r.message || '中转已就绪'); refresh(); }
-      catch (e) { toast(e.message); b.disabled = false; }
-    };
-  });
-  body.querySelectorAll('[data-cleanup]').forEach((b) => {
-    b.onclick = async () => {
-      try { const r = await localFetch('/local/contents/' + encodeURIComponent(b.dataset.cleanup) + '/relay/cleanup', { method: 'POST' }); toast(r.message || '已清理'); refresh(); }
-      catch (e) { toast(e.message); }
-    };
-  });
   body.querySelectorAll('[data-del]').forEach((b) => {
     b.onclick = async () => {
       if (!confirm('确定删除本机该视频文件吗？')) return;
@@ -302,16 +241,15 @@ function renderContents(status) {
 function renderEnvs(status) {
   const envs = status.environments || [];
   const body = $('envs-body');
-  if (!envs.length) { body.innerHTML = '<div class="empty">还没有账号环境。在控制台绑定账号后，Agent 会自动创建独立 Chrome 环境。</div>'; return; }
+  if (!envs.length) { body.innerHTML = '<div class="empty">还没有账号登录环境。在控制台绑定账号后会自动创建独立环境。</div>'; return; }
   body.innerHTML =
-    '<table><thead><tr><th>平台</th><th>账号 / 标签</th><th>状态</th><th>最近活动</th><th>环境 ID</th></tr></thead><tbody>' +
+    '<table><thead><tr><th>平台</th><th>账号 / 标签</th><th>状态</th><th>最近使用</th></tr></thead><tbody>' +
     envs.map((e) =>
       '<tr>' +
       '<td>' + esc(PLATFORM_LABELS[e.platform] || e.platform || '-') + '</td>' +
-      '<td>' + esc(e.label || '-') + '<div class="mono muted">' + esc(e.accountId || '') + '</div></td>' +
+      '<td>' + esc(e.label || '-') + '</td>' +
       '<td>' + (e.running ? '<span class="pill ok">运行中</span>' : '<span class="pill">已关闭</span>') + '</td>' +
       '<td>' + fmtTime(e.lastUsedAt) + '</td>' +
-      '<td class="mono">' + esc(e.envId) + '</td>' +
       '</tr>'
     ).join('') +
     '</tbody></table>';
@@ -322,12 +260,11 @@ async function refresh() {
     const status = await fetch('/local/status').then((r) => r.json());
     lastStatus = status;
     renderPair(status);
-    renderRuntime(status);
     renderContents(status);
     renderEnvs(status);
   } catch (e) {
     $('status-pill').className = 'pill bad';
-    $('status-pill').textContent = 'Agent 未连接';
+    $('status-pill').textContent = '本机助手未连接';
   }
 }
 
@@ -344,7 +281,7 @@ $('up-btn').onclick = () => {
   const btn = $('up-btn');
   btn.disabled = true;
   $('up-bar').style.width = '0%';
-  $('up-status').textContent = '正在上传到本地 Agent…';
+  $('up-status').textContent = '正在上传…';
   xhr.open('POST', '/local/contents?' + params.toString());
   xhr.setRequestHeader('x-streamx-local', '1');
   xhr.setRequestHeader('content-type', file.type || 'application/octet-stream');
@@ -352,7 +289,7 @@ $('up-btn').onclick = () => {
     if (ev.lengthComputable) {
       const pct = Math.round((ev.loaded / ev.total) * 100);
       $('up-bar').style.width = pct + '%';
-      $('up-status').textContent = '正在上传到本地 Agent… ' + pct + '%';
+      $('up-status').textContent = '正在上传… ' + pct + '%';
     }
   };
   xhr.onload = () => {
@@ -361,7 +298,7 @@ $('up-btn').onclick = () => {
     try { data = JSON.parse(xhr.responseText); } catch {}
     if (xhr.status >= 200 && xhr.status < 300) {
       $('up-bar').style.width = '100%';
-      $('up-status').textContent = '已上传并登记：' + (data && data.content ? data.content.title : '');
+      $('up-status').textContent = '已上传：' + (data && data.content ? data.content.title : '');
       toast('视频已上传到本机');
       $('up-file').value = '';
       $('up-title').value = '';
@@ -372,7 +309,7 @@ $('up-btn').onclick = () => {
       toast((data && data.message) || ('上传失败（' + xhr.status + '）'));
     }
   };
-  xhr.onerror = () => { btn.disabled = false; $('up-status').textContent = ''; toast('上传失败：无法连接本地 Agent'); };
+  xhr.onerror = () => { btn.disabled = false; $('up-status').textContent = ''; toast('上传失败：无法连接本机助手'); };
   xhr.send(file);
 };
 

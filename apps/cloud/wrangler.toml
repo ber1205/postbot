@@ -35,8 +35,10 @@ crons = ["*/5 * * * *"]
 [vars]
 PUBLIC_ORIGIN = "https://streamx.cc.cd"
 ENVIRONMENT = "production"
+# 实时推送默认关闭（保留轮询刷新）；如需开启改为 "on"
+REALTIME = "off"
 
-# 默认不绑定 R2（纯本地媒体、零 R2）。如需跨设备临时中转，可取消注释并创建 bucket：
-# [[r2_buckets]]
-# binding = "RELAY"
-# bucket_name = "streamx-relay"
+# 临时中转桶：发布前由 Agent 分片上传、发布后由定时任务清理（纯临时，不长期保存）
+[[r2_buckets]]
+binding = "RELAY"
+bucket_name = "streamx-relay"

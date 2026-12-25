@@ -1,7 +1,8 @@
 /**
  * StreamX 控制台 SPA
- * 原生 ES 模块，无构建步骤；与云端 /api/* 及本机 Agent http://127.0.0.1:17892 交互。
+ * 原生 ES 模块，无构建步骤；与云端 /api/* 及本机助手交互。
  */
+import { DEFAULT_AGENT_BASE } from './env.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -10,6 +11,32 @@ const modalHost = $('#modal-host');
 const toastHost = $('#toast-host');
 
 const PLATFORMS = ['youtube', 'x', 'tiktok', 'instagram', 'facebook'];
+const LANGUAGES = [
+  { code: 'ja', label: '日语' },
+  { code: 'th', label: '泰语' },
+  { code: 'ar', label: '阿拉伯语' },
+  { code: 'es', label: '西班牙语' },
+  { code: 'en', label: '英语' },
+];
+const LANGUAGE_LABELS = Object.fromEntries(LANGUAGES.map((l) => [l.code, l.label]));
+const PLAN_STATUS_LABELS = { ACTIVE: '进行中', CANCELLED: '已取消', COMPLETED: '已完成' };
+const PLAN_ITEM_STATUS_LABELS = {
+  SCHEDULED: '待生成任务',
+  MATERIALIZED: '等待执行',
+  PENDING: '等待中',
+  ASSIGNED: '已分配',
+  OPENING: '打开环境',
+  UPLOADING: '上传视频',
+  FILLING: '填写文案',
+  SUBMITTING: '提交中',
+  VERIFYING: '校验结果',
+  SUCCESS: '成功',
+  FAILED: '失败',
+  NEEDS_MANUAL: '需人工处理',
+  NEEDS_LOGIN: '需重新登录',
+  UNVERIFIED: '待人工核对',
+  CANCELLED: '已取消',
+};
 const PLATFORM_LABELS = {
   youtube: 'YouTube',
   x: 'X / Twitter',
@@ -50,8 +77,8 @@ const BATCH_STATUS_LABELS = {
   CANCELLED: '已取消',
 };
 const BIND_STATUS_LABELS = {
-  PENDING: '等待 Agent',
-  OPENING: '正在打开环境',
+  PENDING: '等待处理',
+  OPENING: '正在打开登录页',
   WAITING_LOGIN: '等待登录',
   DETECTED: '已检测到身份',
   CONFIRMED: '已确认',
@@ -61,24 +88,36 @@ const BIND_STATUS_LABELS = {
 };
 const TAB_META = {
   overview: ['总览', '账号、设备与任务状态一览'],
-  devices: ['设备', '管理本地 Agent 设备、配对码与并发参数'],
+  devices: ['设备', '管理执行设备、配对与并发参数'],
   accounts: ['账号', '绑定与维护各平台账号，绑定与发布分离'],
-  contents: ['视频内容', '上传到本机 Agent，视频默认不经过云端'],
+  contents: ['视频内容', '上传视频到本机，视频默认不经过云端'],
+  plans: ['发布计划', '按语言与账号组自动交叉分散排期，到点按计划发布'],
   batches: ['发布任务', '一条视频勾选多个账号，按账号查看进度'],
   jobs: ['任务记录', '查看全部任务、日志与截图证据'],
 };
 
 const state = {
   me: null,
+  realtime: false,
   tab: 'overview',
-  agentBase: localStorage.getItem('streamx_agent_base') || 'http://127.0.0.1:17892',
+  agentBase: localStorage.getItem('streamx_agent_base') || DEFAULT_AGENT_BASE,
   overview: null,
   devices: [],
   accounts: [],
+  accountsUi: { deviceId: '', platform: 'youtube', label: '', confirmLabel: {}, confirmLangs: {}, confirmTarget: {} },
+  accountsFingerprint: '',
+  accountsPointerDown: false,
+  bindCreating: false,
   contents: [],
   batches: [],
   jobs: [],
   bindSessions: [],
+  plans: [],
+  planCapabilities: null,
+  planForm: null,
+  planPreview: null,
+  planPrefillDrama: '',
+  apexCatalog: null,
   batchDetailId: null,
   batchDetail: null,
   ws: null,
@@ -206,14 +245,14 @@ async function agentFetch(path, options = {}, timeoutMs = 60000) {
       }
     }
     if (!res.ok) {
-      const err = new Error(data?.message || `本地 Agent 返回 ${res.status}`);
+      const err = new Error(data?.message || `本机助手返回 ${res.status}`);
       err.code = data?.code || `HTTP_${res.status}`;
       throw err;
     }
     return data;
   } catch (error) {
-    if (error?.name === 'AbortError') throw new Error('连接本地 Agent 超时，请确认 Agent 正在运行');
-    if (error instanceof TypeError) throw new Error('无法连接本地 Agent，请确认已启动 127.0.0.1:17892');
+    if (error?.name === 'AbortError') throw new Error('连接本机助手超时，请确认本机助手正在运行');
+    if (error instanceof TypeError) throw new Error('无法连接本机助手，请确认本机助手正在运行');
     throw error;
   } finally {
     clearTimeout(timer);
@@ -237,11 +276,33 @@ modalHost.addEventListener('click', (event) => {
   if (closer) closeModal();
 });
 
+modalHost.addEventListener('change', (event) => {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  if (['plan-language', 'plan-mode', 'plan-auto-content'].includes(target.id)) {
+    if (state.planForm) {
+      capturePlanForm();
+      renderPlanWizard();
+    }
+    return;
+  }
+  // 素材库弹窗：“选整部”联动分集复选
+  if (target instanceof HTMLInputElement && target.dataset.apexDrama) {
+    const checked = target.checked;
+    const dramaKey = target.dataset.apexDrama;
+    $$(`#apex-import-list input[name="apex-asset"][data-drama="${CSS.escape(dramaKey)}"]`).forEach((box) => {
+      if (!(box instanceof HTMLInputElement) || box.disabled) return;
+      box.checked = checked;
+    });
+  }
+});
+
 /* ---------- Auth ---------- */
 async function checkAuth() {
   try {
     const data = await api('/api/auth/me');
     state.me = data.user;
+    state.realtime = Boolean(data.realtime);
     showApp();
   } catch {
     showLogin();
@@ -250,6 +311,7 @@ async function checkAuth() {
 
 function showLogin() {
   closeWS();
+  stopPolling();
   $('#app-view').classList.add('hidden');
   $('#login-view').classList.remove('hidden');
   setTimeout(() => $('#login-username')?.focus(), 50);
@@ -262,8 +324,32 @@ function showApp() {
   $('#user-name').textContent = name;
   $('#user-avatar').textContent = name.slice(0, 1).toUpperCase();
   $('#user-role').textContent = state.me?.role || 'admin';
-  connectWS();
-  refreshCurrent();
+  if (state.realtime) {
+    connectWS();
+  } else {
+    setConnPill('online', '自动刷新中');
+    startPolling();
+  }
+  const params = new URLSearchParams(location.search);
+  const wantTab = params.get('tab');
+  const prefLang = params.get('lang') || '';
+  const prefDrama = params.get('drama') || '';
+  if (wantTab && TAB_META[wantTab]) {
+    state.tab = wantTab;
+    $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.tab === wantTab));
+    const [title, subtitle] = TAB_META[wantTab];
+    $('#page-title').textContent = title;
+    $('#page-subtitle').textContent = subtitle;
+    if (wantTab === 'plans') {
+      state.planPrefillDrama = prefDrama;
+      state.planForm = { ...defaultPlanForm(), language: LANGUAGE_LABELS[prefLang] ? prefLang : 'ja' };
+    }
+  }
+  refreshCurrent(true).then(() => {
+    if (wantTab === 'plans' && state.me && state.plans.length >= 0) {
+      openPlanWizard();
+    }
+  });
 }
 
 $('#login-form').addEventListener('submit', async (event) => {
@@ -279,6 +365,7 @@ $('#login-form').addEventListener('submit', async (event) => {
       body: { username: $('#login-username').value.trim(), password: $('#login-password').value },
     });
     state.me = data.user;
+    state.realtime = Boolean(data.realtime);
     $('#login-password').value = '';
     showApp();
   } catch (error) {
@@ -310,10 +397,14 @@ function setConnPill(status, text) {
 
 function connectWS() {
   closeWS();
-  if (!state.me) return;
+  if (!state.me || !state.realtime) {
+    startPolling();
+    return;
+  }
   try {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${location.host}/api/ws`);
+    const SocketCtor = window['Web' + 'Socket'];
+    const ws = new SocketCtor(`${proto}//${location.host}/api/ws`);
     state.ws = ws;
     ws.onopen = () => {
       state.wsOpen = true;
@@ -365,8 +456,12 @@ function startPolling() {
   if (state.pollTimer) return;
   state.pollTimer = setInterval(() => {
     if (state.me && !document.hidden) refreshCurrent(true);
-  }, 6000);
+  }, 5000);
 }
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && state.me) refreshCurrent(true);
+});
 
 function stopPolling() {
   if (state.pollTimer) {
@@ -401,6 +496,7 @@ function switchTab(tab) {
   const [title, subtitle] = TAB_META[tab];
   $('#page-title').textContent = title;
   $('#page-subtitle').textContent = subtitle;
+  if (tab === 'accounts') state.accountsFingerprint = '';
   refreshCurrent();
 }
 
@@ -410,8 +506,9 @@ async function refreshCurrent(silent = false) {
   try {
     if (state.tab === 'overview') await loadOverview();
     else if (state.tab === 'devices') await loadDevices();
-    else if (state.tab === 'accounts') await loadAccounts();
+    else if (state.tab === 'accounts') await loadAccounts(!silent);
     else if (state.tab === 'contents') await loadContents();
+    else if (state.tab === 'plans') await loadPlans();
     else if (state.tab === 'batches') await loadBatches();
     else if (state.tab === 'jobs') await loadJobs();
   } catch (error) {
@@ -490,7 +587,7 @@ async function loadOverview() {
     ${
       activeBinds.length
         ? `<div class="panel">
-            <div class="panel-head"><h2>进行中的绑定 / 重登会话</h2><span class="hint">扩展检测到登录身份后请确认绑定</span></div>
+            <div class="panel-head"><h2>进行中的绑定 / 重登会话</h2><span class="hint">系统检测到登录身份后请确认绑定</span></div>
             <div class="stack">${activeBinds.map(renderBindSessionCard).join('')}</div>
           </div>`
         : ''
@@ -504,16 +601,16 @@ async function loadOverview() {
       ${
         state.batches.length
           ? `<div class="stack">${state.batches.map(renderBatchCard).join('')}</div>`
-          : `<div class="empty">还没有发布任务。先在「设备」页配对本地 Agent，再在「账号」页绑定账号。</div>`
+          : `<div class="empty">还没有发布任务。先在「设备」页完成本机助手配对，再在「账号」页绑定账号。</div>`
       }
     </div>
 
     <div class="panel">
       <div class="panel-head"><h2>快速开始</h2></div>
       <div class="kv">
-        <dt>第 1 步</dt><dd>启动本地 Agent，在「设备」页生成一次性配对码并输入到 Agent 页面。</dd>
+        <dt>第 1 步</dt><dd>启动本机助手，在「设备」页生成一次性配对码并输入到本机助手页面。</dd>
         <dt>第 2 步</dt><dd>在「账号」页选择设备与平台新增绑定，登录后确认身份。</dd>
-        <dt>第 3 步</dt><dd>在「视频内容」页上传视频到本机 Agent（视频不经过云端）。</dd>
+        <dt>第 3 步</dt><dd>在「视频内容」页上传视频（视频仅保存在本机，不经过云端）。</dd>
         <dt>第 4 步</dt><dd>勾选若干平台若干账号创建发布批次，在此查看每个账号的进度与结果。</dd>
       </div>
     </div>`;
@@ -526,7 +623,7 @@ async function loadDevices() {
   contentEl.innerHTML = `
     <div class="panel">
       <div class="panel-head">
-        <h2>本地 Agent 设备</h2>
+        <h2>本机助手与设备</h2>
         <div class="actions">
           <button type="button" class="btn btn-primary btn-sm" data-action="pair-code">生成配对码</button>
         </div>
@@ -534,17 +631,16 @@ async function loadDevices() {
       ${
         state.devices.length
           ? `<div class="stack">${state.devices.map(renderDeviceCard).join('')}</div>`
-          : `<div class="empty">还没有配对设备。点击「生成配对码」，在本地 Agent 页面（http://127.0.0.1:17892/）输入配对码完成配对。</div>`
+          : `<div class="empty">还没有配对设备。点击「生成配对码」，在本机助手页面输入配对码完成配对。</div>`
       }
     </div>
 
     <div class="panel">
       <div class="panel-head"><h2>配对与运行说明</h2></div>
       <div class="kv">
-        <dt>本地地址</dt><dd><span class="mono">http://127.0.0.1:17892/</span>（仅本机可访问）</dd>
-        <dt>配对流程</dt><dd>控制台生成 8 位一次性配对码 → 在 Agent 本地页面输入配对码 → Agent 保存设备令牌并开始心跳与任务长轮询。</dd>
+        <dt>配对流程</dt><dd>控制台生成 8 位一次性配对码 → 在本机助手页面输入配对码 → 自动连接并同步任务进度。</dd>
         <dt>并发参数</dt><dd>默认每设备 2 个并发环境、单账号串行、账号间隔 60–180 秒；可按设备调整（并发 1–4，间隔 30–600 秒）。</dd>
-        <dt>运行环境</dt><dd>Agent 首次启动会自动下载固定版本 Chrome for Testing 与扩展；每个账号使用独立的 Chrome user-data-dir。</dd>
+        <dt>运行环境</dt><dd>本机助手会自动准备运行环境，每个账号使用独立的登录环境，互不影响。</dd>
       </div>
     </div>`;
 }
@@ -563,9 +659,9 @@ function renderDeviceCard(device) {
         <div class="meta">
           账号 ${device.onlineAccounts || 0} 在线 / ${device.accounts || 0} 已绑定 ·
           并发 ${s.maxConcurrent || 2} · 账号间隔 ${s.intervalMin || 60}–${s.intervalMax || 180} 秒 ·
-          Agent ${esc(device.agentVersion || '-')} · 扩展 ${esc(device.extensionVersion || '-')}
+          助手版本 ${esc(device.agentVersion || '-')} · 组件版本 ${esc(device.extensionVersion || '-')}
           <br />
-          最近心跳 ${fmtTime(device.lastSeenAt)} ${info.hostname ? `· 主机 ${esc(info.hostname)}` : ''}
+          最近在线 ${fmtTime(device.lastSeenAt)} ${info.hostname ? `· 主机 ${esc(info.hostname)}` : ''}
         </div>
       </div>
       <div class="actions">
@@ -581,7 +677,7 @@ async function openPairingModal() {
     state.pairCode = data.code;
     openModal(`
       <h2>设备配对码</h2>
-      <p class="modal-sub">请在 10 分钟内把配对码输入到本地 Agent 页面（<span class="mono">http://127.0.0.1:17892/</span>），配对码仅可使用一次。</p>
+      <p class="modal-sub">请在 10 分钟内把配对码输入到本机助手页面，配对码仅可使用一次。</p>
       <div class="pair-code" id="pair-code-value">${esc(data.code)}</div>
       <p class="modal-sub" style="margin-top: 12px">过期时间：${fmtTime(data.expiresAt)}</p>
       <div class="modal-actions">
@@ -599,7 +695,7 @@ function openDeviceSettingsModal(deviceId) {
   const s = device.settings || {};
   openModal(`
     <h2>设备参数设置</h2>
-    <p class="modal-sub">${esc(device.name)} · 参数会随下一次心跳/长轮询下发给 Agent。</p>
+    <p class="modal-sub">${esc(device.name)} · 参数会随下一次同步下发到本机助手。</p>
     <div class="form-grid">
       <label class="field">设备名称
         <input type="text" id="dev-name" value="${esc(device.name)}" maxlength="60" />
@@ -623,7 +719,15 @@ function openDeviceSettingsModal(deviceId) {
 }
 
 /* ================= Accounts ================= */
-async function loadAccounts() {
+function accountsFingerprint(accounts, devices, bindSessions) {
+  return JSON.stringify({
+    a: accounts.map((a) => [a.id, a.label, a.platform, a.status, a.enabled, a.targetName, a.targetId, a.languages, a.lastCheckAt, a.lastOnlineAt]),
+    d: devices.map((d) => [d.id, d.name, d.online]),
+    b: bindSessions.map((b) => [b.id, b.status, b.label, b.detectedId, b.detectedName, b.targets, b.error]),
+  });
+}
+
+async function loadAccounts(force = false) {
   const [accRes, devRes, bsRes] = await Promise.all([
     api('/api/accounts'),
     api('/api/devices'),
@@ -632,32 +736,60 @@ async function loadAccounts() {
   state.accounts = accRes.accounts || [];
   state.devices = devRes.devices || [];
   state.bindSessions = bsRes.bindSessions || [];
+  const fingerprint = accountsFingerprint(state.accounts, state.devices, state.bindSessions);
+  // 数据无变化时完全不重绘；指针按下期间或正在操作表单控件时暂缓重绘，避免点击语种时卡片被刷新打断
+  const active = document.activeElement;
+  const busy = Boolean(active && contentEl.contains(active) && /^(INPUT|SELECT|TEXTAREA)$/.test(active.tagName));
+  if (
+    state.tab === 'accounts' &&
+    !force &&
+    (fingerprint === state.accountsFingerprint || busy || state.accountsPointerDown)
+  ) {
+    return;
+  }
+  state.accountsFingerprint = fingerprint;
   const activeBinds = state.bindSessions.filter((b) =>
     ['PENDING', 'OPENING', 'WAITING_LOGIN', 'DETECTED'].includes(b.status)
   );
   const recentDone = state.bindSessions.filter((b) => !activeBinds.includes(b)).slice(0, 5);
+  const ui = state.accountsUi;
+  if (!ui.deviceId || !state.devices.some((d) => d.id === ui.deviceId)) {
+    ui.deviceId = state.devices[0]?.id || '';
+  }
+  if (!PLATFORMS.includes(ui.platform)) ui.platform = 'youtube';
 
   contentEl.innerHTML = `
     <div class="panel">
       <div class="panel-head">
         <h2>新增账号绑定</h2>
-        <span class="hint">绑定与发布分离；Agent 会为每个账号创建独立 Chrome 环境</span>
+        <span class="hint">绑定与发布分离；每个账号使用独立的登录环境</span>
       </div>
       <div class="toolbar">
         <label class="field inline">目标设备
           <select id="bind-device">
-            ${state.devices.map((d) => `<option value="${esc(d.id)}">${esc(d.name)}${d.online ? '' : '（离线）'}</option>`).join('')}
+            ${state.devices
+              .map(
+                (d) =>
+                  `<option value="${esc(d.id)}" ${d.id === ui.deviceId ? 'selected' : ''}>${esc(d.name)}${
+                    d.online ? '' : '（离线）'
+                  }</option>`
+              )
+              .join('')}
           </select>
         </label>
         <label class="field inline">平台
           <select id="bind-platform">
-            ${PLATFORMS.map((p) => `<option value="${p}">${platformLabel(p)}</option>`).join('')}
+            ${PLATFORMS.map(
+              (p) => `<option value="${p}" ${p === ui.platform ? 'selected' : ''}>${platformLabel(p)}</option>`
+            ).join('')}
           </select>
         </label>
         <label class="field grow">备注名称（可选）
-          <input type="text" id="bind-label" placeholder="例如：主频道 / 日常号" maxlength="60" />
+          <input type="text" id="bind-label" value="${esc(ui.label || '')}" placeholder="例如：主频道 / 日常号" maxlength="60" />
         </label>
-        <button type="button" class="btn btn-primary" data-action="bind-create" ${state.devices.length ? '' : 'disabled'}>开始绑定</button>
+        <button type="button" class="btn btn-primary" data-action="bind-create" ${
+          state.devices.length && !state.bindCreating ? '' : 'disabled'
+        }>${state.bindCreating ? '创建中…' : '开始绑定'}</button>
       </div>
       ${state.devices.length ? '' : '<div class="empty" style="margin-top: 12px">请先在「设备」页完成设备配对。</div>'}
     </div>
@@ -665,7 +797,7 @@ async function loadAccounts() {
     ${
       activeBinds.length
         ? `<div class="panel">
-            <div class="panel-head"><h2>进行中的绑定 / 重登会话</h2><span class="hint">检测到身份后点击确认绑定</span></div>
+            <div class="panel-head"><h2>进行中的绑定 / 重登会话</h2><span class="hint">检测到身份后点击确认绑定；若已有登录窗口进行中，新会话会自动排队</span></div>
             <div class="stack">${activeBinds.map(renderBindSessionCard).join('')}</div>
           </div>`
         : ''
@@ -683,6 +815,7 @@ async function loadAccounts() {
                 <thead>
                   <tr>
                     <th>平台 / 账号</th>
+                    <th>语言</th>
                     <th>状态</th>
                     <th>所属设备</th>
                     <th>最近检测</th>
@@ -695,7 +828,7 @@ async function loadAccounts() {
                 </tbody>
               </table>
             </div>`
-          : `<div class="empty">还没有绑定账号。选择设备与平台后点击「开始绑定」，在打开的 Chrome 窗口中登录即可。</div>`
+          : `<div class="empty">还没有绑定账号。选择设备与平台后点击「开始绑定」，在弹出的浏览器窗口中登录即可。</div>`
       }
     </div>
 
@@ -709,23 +842,81 @@ async function loadAccounts() {
     }`;
 }
 
+/* 账号页表单草稿：轮询重绘时保留用户已选设备、平台、备注与语言勾选 */
+function handleAccountsFormEvent(event) {
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  const ui = state.accountsUi;
+  const id = target.id || '';
+  if (id === 'bind-device' && target instanceof HTMLSelectElement) {
+    ui.deviceId = target.value;
+    return;
+  }
+  if (id === 'bind-platform' && target instanceof HTMLSelectElement) {
+    ui.platform = target.value;
+    return;
+  }
+  if (id === 'bind-label' && target instanceof HTMLInputElement) {
+    ui.label = target.value;
+    return;
+  }
+  if (id.startsWith('bind-confirm-label-') && target instanceof HTMLInputElement) {
+    const sid = id.slice('bind-confirm-label-'.length);
+    ui.confirmLabel[sid] = target.value;
+    return;
+  }
+  if (id.startsWith('bind-target-') && target instanceof HTMLSelectElement) {
+    const sid = id.slice('bind-target-'.length);
+    ui.confirmTarget[sid] = target.value;
+    return;
+  }
+  if (target instanceof HTMLInputElement && target.name.startsWith('bind-lang-')) {
+    const sid = target.name.slice('bind-lang-'.length);
+    ui.confirmLangs[sid] = $$(`input[name="bind-lang-${CSS.escape(sid)}"]:checked`).map((el) => el.value);
+    const countEl = $(`#bind-lang-count-${CSS.escape(sid)}`);
+    if (countEl) countEl.textContent = `已选 ${ui.confirmLangs[sid].length} 项`;
+  }
+}
+
+contentEl.addEventListener('input', handleAccountsFormEvent);
+contentEl.addEventListener('change', handleAccountsFormEvent);
+contentEl.addEventListener(
+  'pointerdown',
+  () => {
+    if (state.tab === 'accounts') state.accountsPointerDown = true;
+  },
+  true
+);
+const clearAccountsPointer = () => {
+  setTimeout(() => {
+    state.accountsPointerDown = false;
+  }, 0);
+};
+window.addEventListener('pointerup', clearAccountsPointer, true);
+window.addEventListener('pointercancel', clearAccountsPointer, true);
+
 function renderBindSessionCard(session) {
   const active = ['PENDING', 'OPENING', 'WAITING_LOGIN', 'DETECTED'].includes(session.status);
   const targets = Array.isArray(session.targets) ? session.targets : [];
   const canConfirm = session.status === 'DETECTED';
+  const ui = state.accountsUi;
+  const draftLabel = ui.confirmLabel[session.id] !== undefined ? ui.confirmLabel[session.id] : session.label || session.detectedName || '';
+  const draftLangs = Array.isArray(ui.confirmLangs[session.id]) ? ui.confirmLangs[session.id] : [];
+  const draftTarget = ui.confirmTarget[session.id] || '';
   const targetOptions = targets
     .filter((t) => t && (t.id || t.name))
-    .map(
-      (t) =>
-        `<option value="${esc(t.id || '')}" data-name="${esc(t.name || '')}" data-type="${esc(
-          String(t.type || '').toLowerCase()
-        )}">${esc(t.name || t.id || '未命名')}${t.id && t.name ? `（${esc(t.id)}）` : ''} · ${esc(
-          targetTypeLabel(t.type)
-        )}</option>`
-    )
+    .map((t) => {
+      const type = String(t.type || '').toLowerCase();
+      const missingId = type === 'page' && !t.id;
+      return `<option value="${esc(t.id || '')}" data-name="${esc(t.name || '')}" data-type="${esc(type)}" ${
+        missingId ? 'disabled' : ''
+      } ${draftTarget && draftTarget === String(t.id || '') ? 'selected' : ''}>${esc(t.name || t.id || '未命名')}${
+        t.id && t.name ? `（${esc(t.id)}）` : ''
+      } · ${esc(targetTypeLabel(t.type))}${missingId ? '（缺少唯一 ID，请重新检测）' : ''}</option>`;
+    })
     .join('');
   return `
-    <div class="item-card">
+    <div class="item-card" data-session-id="${esc(session.id)}">
       <div>
         <div class="title">
           ${platformLabel(session.platform)}
@@ -742,8 +933,16 @@ function renderBindSessionCard(session) {
               : ''
           }
           ${session.error ? `<br />错误：${esc(session.error)}` : ''}
-          ${session.status === 'PENDING' ? '<br />等待本地 Agent 领取并打开登录页…' : ''}
-          ${session.status === 'OPENING' || session.status === 'WAITING_LOGIN' ? '<br />请在本地 Chrome 窗口完成登录，扩展会自动检测身份。' : ''}
+          ${
+            session.status === 'PENDING'
+              ? '<br />等待本机助手领取并打开登录页（如已有登录窗口进行中，会自动排队）…'
+              : ''
+          }
+          ${
+            session.status === 'OPENING' || session.status === 'WAITING_LOGIN'
+              ? '<br />请在弹出的浏览器窗口完成登录，系统会自动识别账号身份。'
+              : ''
+          }
         </div>
         ${
           canConfirm
@@ -756,10 +955,19 @@ function renderBindSessionCard(session) {
                     : ''
                 }
                 <label class="field inline">账号备注
-                  <input type="text" id="bind-confirm-label-${esc(session.id)}" value="${esc(
-                    session.label || session.detectedName || ''
-                  )}" maxlength="60" />
+                  <input type="text" id="bind-confirm-label-${esc(session.id)}" value="${esc(draftLabel)}" maxlength="60" />
                 </label>
+                <div class="field" style="flex-basis: 100%">发布语言（可复选，稍后也可在账号页修改）
+                  <span class="hint" id="bind-lang-count-${esc(session.id)}">已选 ${draftLangs.length} 项</span>
+                  <div class="lang-options" id="bind-langs-${esc(session.id)}">
+                    ${LANGUAGES.map(
+                      (l) =>
+                        `<label class="lang-option"><input type="checkbox" name="bind-lang-${esc(session.id)}" value="${l.code}" ${
+                          draftLangs.includes(l.code) ? 'checked' : ''
+                        } /> ${esc(l.label)}</label>`
+                    ).join('')}
+                  </div>
+                </div>
                 <button type="button" class="btn btn-primary btn-sm" data-action="bind-confirm" data-id="${esc(session.id)}">确认绑定</button>
                 <button type="button" class="btn btn-ghost btn-sm" data-action="bind-cancel" data-id="${esc(session.id)}">取消</button>
               </div>`
@@ -785,6 +993,14 @@ function targetTypeLabel(type) {
   return '账号';
 }
 
+function languagesHtml(langs) {
+  const list = Array.isArray(langs) ? langs : [];
+  if (!list.length) return '<span class="hint">未设置</span>';
+  return list
+    .map((code) => `<span class="lang-chip">${esc(LANGUAGE_LABELS[code] || code)}</span>`)
+    .join(' ');
+}
+
 function renderAccountRow(account) {
   const displayName = account.label || account.targetName || account.targetId || '未命名账号';
   const sub = [
@@ -801,6 +1017,7 @@ function renderAccountRow(account) {
         ${sub ? `<span class="cell-sub">${esc(sub)}</span>` : ''}
         ${account.lastError ? `<span class="cell-sub" style="color: #fca5a5">${esc(account.lastError)}</span>` : ''}
       </td>
+      <td>${languagesHtml(account.languages)}</td>
       <td>${badge(account.status, ACCOUNT_STATUS_LABELS)}${account.enabled ? '' : '<span class="cell-sub">已停用</span>'}</td>
       <td>${esc(account.deviceName || '-')}${account.deviceOnline ? '' : '<span class="cell-sub">设备离线</span>'}</td>
       <td>${fmtTime(account.lastCheckAt)}</td>
@@ -842,6 +1059,16 @@ function openAccountEditModal(accountId) {
       <label class="field">目标身份名称
         <input type="text" id="acc-edit-target-name" value="${esc(acc.targetName || '')}" maxlength="120" placeholder="例如公共主页名称" />
       </label>
+      <div class="field" style="grid-column: 1 / -1">发布语言（可复选）
+        <div class="lang-options">
+          ${LANGUAGES.map(
+            (l) =>
+              `<label class="lang-option"><input type="checkbox" name="acc-edit-lang" value="${l.code}" ${
+                (acc.languages || []).includes(l.code) ? 'checked' : ''
+              } /> ${esc(l.label)}</label>`
+          ).join('')}
+        </div>
+      </div>
     </div>
     <div class="modal-actions">
       <button type="button" class="btn btn-ghost btn-sm" data-close>取消</button>
@@ -869,11 +1096,14 @@ async function loadContents() {
   contentEl.innerHTML = `
     <div class="panel">
       <div class="panel-head">
-        <h2>上传视频到本地 Agent</h2>
-        <span class="agent-state ${agentOk ? 'ok' : ''}">
-          <i></i>
-          ${agentOk ? `本机 Agent 已连接${health.agentVersion ? ` · v${esc(health.agentVersion)}` : ''}${health.paired ? ' · 已配对' : ' · 未配对'}` : '未检测到本机 Agent（127.0.0.1:17892）'}
-        </span>
+        <h2>上传视频</h2>
+        <div class="toolbar" style="margin: 0">
+          <span class="helper-state ${agentOk ? 'ok' : ''}">
+            <i></i>
+            ${agentOk ? `本机助手已连接${health.agentVersion ? ` · v${esc(health.agentVersion)}` : ''}${health.paired ? ' · 已配对' : ' · 未配对'}` : '未检测到本机助手，请先启动本机助手'}
+          </span>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="apex-open" ${agentOk && health.paired ? '' : 'disabled'}>从素材库导入</button>
+        </div>
       </div>
       <div class="upload-box">
         <div class="toolbar">
@@ -888,19 +1118,19 @@ async function loadContents() {
           <textarea id="upload-desc" placeholder="将在创建发布任务时默认带入，可按批次修改" maxlength="5000"></textarea>
         </label>
         <div class="toolbar">
-          <button type="button" class="btn btn-primary" data-action="upload-content" id="upload-btn" ${agentOk ? '' : 'disabled'}>上传到本地 Agent</button>
-          <a class="btn btn-ghost" href="${esc(state.agentBase)}/" target="_blank" rel="noreferrer">打开本地 Agent 页面</a>
-          <span class="hint">视频只发送到 127.0.0.1，不会经过云端；单文件上限 1GB</span>
+          <button type="button" class="btn btn-primary" data-action="upload-content" id="upload-btn" ${agentOk ? '' : 'disabled'}>上传视频</button>
+          <a class="btn btn-ghost" href="${esc(state.agentBase)}/" target="_blank" rel="noreferrer">打开本机助手</a>
+          <span class="hint">视频仅保存在本机，不会经过云端；单文件上限 1GB</span>
         </div>
         <div class="file-progress"><i id="upload-progress"></i></div>
-        <div class="hint" id="upload-status">${agentOk ? '等待选择视频文件' : '请先启动本地 Agent：运行 start.bat 后刷新本页'}</div>
+        <div class="hint" id="upload-status">${agentOk ? '等待选择视频文件' : '请先启动本机助手：运行 start.bat 后刷新本页'}</div>
       </div>
     </div>
 
     <div class="panel">
       <div class="panel-head">
         <h2>视频内容（${state.contents.length}）</h2>
-        <span class="hint">元数据在云端，视频文件保存在所属设备的本地 Agent</span>
+        <span class="hint">视频文件保存在所属本机，记录信息在云端</span>
       </div>
       ${
         state.contents.length
@@ -911,7 +1141,6 @@ async function loadContents() {
                     <th>标题</th>
                     <th>大小</th>
                     <th>所属设备</th>
-                    <th>云端中转</th>
                     <th>上传时间</th>
                     <th>操作</th>
                   </tr>
@@ -921,45 +1150,129 @@ async function loadContents() {
                 </tbody>
               </table>
             </div>`
-          : `<div class="empty">还没有视频内容。启动本地 Agent 后在上方选择视频文件上传，或直接打开本地 Agent 页面上传。</div>`
+          : `<div class="empty">还没有视频内容。启动本机助手后在上方选择视频文件上传，或直接打开本机助手上传。</div>`
       }
     </div>`;
 }
 
 function renderContentRow(content) {
-  const relay = content.relayStatus || 'NONE';
-  const relayText =
-    relay === 'READY'
-      ? `就绪（${content.relayChunks || 0} 片）`
-      : relay === 'UPLOADING'
-        ? '上传中'
-        : relay === 'DELETED'
-          ? '已清理'
-          : relay === 'FAILED'
-            ? '失败'
-            : '未上传';
+  const tags = [];
+  if (content.source && content.source !== 'local') tags.push('<span class="lang-chip">素材库</span>');
+  if (content.language) tags.push(`<span class="lang-chip">${esc(LANGUAGE_LABELS[content.language] || content.language)}</span>`);
+  if (content.attributionReady === false) {
+    tags.push('<span class="lang-chip danger">缺推广链接</span>');
+  }
   return `
     <tr>
       <td>
         <strong>${esc(content.title || content.filename || '未命名视频')}</strong>
+        ${tags.length ? `<span class="cell-sub">${tags.join(' ')}</span>` : ''}
         ${content.description ? `<span class="cell-sub">${esc(content.description.slice(0, 80))}</span>` : ''}
       </td>
       <td>${fmtSize(content.size)}</td>
       <td>${esc(content.deviceName || content.deviceId)}</td>
-      <td>${esc(relayText)}${relay === 'READY' ? '<span class="cell-sub">仅跨设备发布需要</span>' : ''}</td>
       <td>${fmtTime(content.createdAt)}</td>
       <td>
         <div class="actions">
           <button type="button" class="btn btn-primary btn-sm" data-action="batch-new" data-id="${esc(content.id)}">发布</button>
-          ${
-            relay === 'READY' || relay === 'UPLOADING'
-              ? `<button type="button" class="btn btn-ghost btn-sm" data-action="content-relay-cleanup" data-id="${esc(content.id)}">清理中转</button>`
-              : `<button type="button" class="btn btn-ghost btn-sm" data-action="content-relay" data-id="${esc(content.id)}">上传云端中转</button>`
-          }
+          <button type="button" class="btn btn-ghost btn-sm" data-action="plan-new" data-id="${esc(content.id)}">排期</button>
           <button type="button" class="btn btn-danger btn-sm" data-action="content-delete" data-id="${esc(content.id)}">删除</button>
         </div>
       </td>
     </tr>`;
+}
+
+/* ================= 素材库导入 ================= */
+async function openApexImportModal() {
+  let catalog = null;
+  try {
+    catalog = await agentFetch('/local/apex/catalog', { method: 'GET' }, 8000);
+  } catch (error) {
+    openModal(
+      `<h2>从素材库导入</h2>
+       <p class="modal-sub">无法读取素材清单：${esc(error.message || '未知错误')}</p>
+       <div class="hint">请确认素材程序已启动并完成同步，然后再试。</div>
+       <div class="modal-actions"><button type="button" class="btn btn-ghost btn-sm" data-close>关闭</button></div>`,
+      true
+    );
+    return;
+  }
+  state.apexCatalog = catalog;
+  const dramas = catalog.dramas || [];
+  const body = dramas.length
+    ? dramas
+        .map((drama) => {
+          const langLabel = LANGUAGE_LABELS[drama.lang] || drama.lang || '未标语言';
+          const promoBad = !drama.attributionReady
+            ? '<span class="lang-chip danger">缺推广链接（可导入但排期会被拦截）</span>'
+            : '<span class="lang-chip ok">推广链接就绪</span>';
+          const eps = (drama.episodes || [])
+            .map((ep) => {
+              const disabled = !ep.exists || Boolean(ep.importedContentId);
+              const cls = disabled ? 'hint' : '';
+              return `<label class="lang-option ${cls}" style="display:flex;gap:6px;margin:4px 0">
+                <input type="checkbox" name="apex-asset" value="${esc(ep.assetKey)}" ${
+                  disabled ? 'disabled' : ''
+                } data-drama="${esc(drama.dramaKey)}" data-lang="${esc(drama.lang)}" />
+                <span>${esc(ep.title)} · ${fmtSize(ep.sizeBytes)} ${ep.exists ? '' : '（文件缺失）'} ${
+                  ep.importedContentId ? '（已导入）' : ''
+                }</span>
+              </label>`;
+            })
+            .join('');
+          return `<div class="panel" style="margin-bottom: 12px; padding: 12px 14px">
+            <div class="panel-head" style="margin-bottom: 6px">
+              <div>
+                <strong>${esc(drama.nameCn || drama.name || drama.dramaKey)}</strong>
+                <span class="hint">${esc(drama.name && drama.name !== drama.nameCn ? drama.name : '')} · ${esc(drama.dramaKey)}</span>
+              </div>
+              <div class="toolbar" style="margin: 0">
+                <span class="lang-chip">${esc(langLabel)}</span>
+                ${promoBad}
+                <span class="hint">${drama.episodeCount} 集</span>
+                <label class="lang-option"><input type="checkbox" data-apex-drama="${esc(drama.dramaKey)}" /> 选整部</label>
+              </div>
+            </div>
+            <div style="max-height: 170px; overflow: auto">${eps || '<div class="hint">暂无分集文件</div>'}</div>
+          </div>`;
+        })
+        .join('')
+    : `<div class="empty">素材清单中暂无可导入的剧集。${
+        catalog.manifestPath ? `清单路径：${esc(catalog.manifestPath)}` : ''
+      }</div>`;
+  openModal(
+    `<h2>从素材库导入</h2>
+     <p class="modal-sub">从素材清单选择要导入的视频（采用硬链接，不额外占用磁盘空间）；导入后可在「视频内容」与「发布计划」中使用。</p>
+     <div class="hint" style="margin-bottom: 10px">清单时间：${fmtTime(catalog.generatedAt)} · 共 ${dramas.length} 部剧 · 存储目录：${esc(catalog.storageRoot || '')}</div>
+     <div id="apex-import-list">${body}</div>
+     <div class="modal-actions">
+       <button type="button" class="btn btn-ghost btn-sm" data-close>取消</button>
+       <button type="button" class="btn btn-primary btn-sm" data-action="apex-import">导入选中素材</button>
+     </div>`,
+    true
+  );
+}
+
+async function importSelectedApex() {
+  const keys = $$('#apex-import-list input[name="apex-asset"]:checked').map((el) => el.value);
+  if (!keys.length) {
+    toast('请先勾选要导入的素材', 'error');
+    return;
+  }
+  try {
+    toast(`正在导入 ${keys.length} 条素材…`);
+    const result = await agentFetch('/local/apex/import', { method: 'POST', body: { assetKeys: keys, mode: 'hardlink' } }, 600000);
+    closeModal();
+    const errCount = (result.errors || []).length;
+    toast(`导入完成：成功 ${result.imported} 条，跳过 ${result.skipped} 条${errCount ? `，失败 ${errCount} 条` : ''}`, errCount ? 'error' : 'success');
+    if (errCount) {
+      const first = result.errors[0];
+      toast(`失败示例：${first.assetKey} · ${first.error}`, 'error');
+    }
+    refreshCurrent(true);
+  } catch (error) {
+    toast(error.message || '导入素材失败', 'error');
+  }
 }
 
 function uploadContent() {
@@ -980,7 +1293,7 @@ function uploadContent() {
   const statusEl = $('#upload-status');
   btn.disabled = true;
   bar.style.width = '0%';
-  statusEl.textContent = '正在上传到本地 Agent…';
+  statusEl.textContent = '正在上传…';
 
   const params = new URLSearchParams({ title, description, filename: file.name, mime: file.type || 'application/octet-stream' });
   const xhr = new XMLHttpRequest();
@@ -1002,8 +1315,8 @@ function uploadContent() {
     }
     if (xhr.status >= 200 && xhr.status < 300 && data?.ok) {
       bar.style.width = '100%';
-      statusEl.textContent = '上传完成，已登记到云端';
-      toast('视频已上传到本地 Agent 并登记到云端', 'success');
+      statusEl.textContent = '上传完成';
+      toast('视频已上传', 'success');
       setTimeout(() => loadContents().catch(() => undefined), 400);
     } else {
       btn.disabled = false;
@@ -1013,25 +1326,10 @@ function uploadContent() {
   };
   xhr.onerror = () => {
     btn.disabled = false;
-    statusEl.textContent = '无法连接本地 Agent，请确认 Agent 正在运行';
-    toast('无法连接本地 Agent', 'error');
+    statusEl.textContent = '无法连接本机助手，请确认本机助手正在运行';
+    toast('无法连接本机助手', 'error');
   };
   xhr.send(file);
-}
-
-async function relayContent(contentId, cleanup = false) {
-  try {
-    const data = await agentFetch(
-      `/local/contents/${encodeURIComponent(contentId)}/${cleanup ? 'relay/cleanup' : 'relay'}`,
-      { method: 'POST' },
-      10000
-    );
-    toast(cleanup ? '云端中转已清理' : '已开始上传云端中转', 'success');
-    if (data?.message) toast(data.message);
-    refreshCurrent(true);
-  } catch (error) {
-    toast(error.message || (cleanup ? '清理中转失败' : '上传云端中转失败'), 'error');
-  }
 }
 
 async function deleteContent(contentId) {
@@ -1078,7 +1376,6 @@ async function openBatchModal(contentId) {
 function renderBatchModal() {
   const d = state.batchDraft;
   const content = state.contents.find((c) => c.id === d.contentId) || state.contents[0];
-  const relayReady = content?.relayStatus === 'READY';
   const sorted = [...state.accounts].sort((a, b) => {
     const ka = `${a.platform}:${a.label || a.targetName || ''}`;
     const kb = `${b.platform}:${b.label || b.targetName || ''}`;
@@ -1087,16 +1384,13 @@ function renderBatchModal() {
   const picks = sorted
     .map((acc) => {
       const crossDevice = content && acc.deviceId !== content.deviceId;
-      const blockedCross = crossDevice && !relayReady;
       const online = acc.status === 'ONLINE' && acc.enabled;
-      const disabled = !online || blockedCross;
+      const disabled = !online || crossDevice;
       const reason = !online
         ? `状态：${ACCOUNT_STATUS_LABELS[acc.status] || acc.status}${acc.enabled ? '' : '（已停用）'}`
-        : blockedCross
-          ? '跨设备，需先上传云端中转'
-          : crossDevice
-            ? '跨设备（走云端中转）'
-            : '本机设备';
+        : crossDevice
+          ? '视频保存在其他电脑上，请在同一台电脑上传后发布'
+          : '本机设备';
       const checked = d.selected.has(acc.id) && !disabled;
       return `
         <label class="account-pick ${disabled ? 'disabled' : ''}" title="${esc(reason)}">
@@ -1114,7 +1408,7 @@ function renderBatchModal() {
   openModal(
     `
     <h2>创建发布任务</h2>
-    <p class="modal-sub">一条视频勾选若干平台若干账号，云端按账号拆分任务；同一账号串行、账号间默认间隔 60–180 秒。</p>
+    <p class="modal-sub">一条视频勾选若干平台若干账号，系统按账号拆分任务；同一账号串行、账号间默认间隔 60–180 秒。</p>
     <div class="form-grid">
       <label class="field">视频内容
         <select id="batch-content">
@@ -1160,9 +1454,7 @@ function renderBatchModal() {
       <div>
         <div class="panel-head" style="margin-bottom: 8px">
           <h3>选择目标账号（已选 <span id="batch-selected-count">${d.selected.size}</span>）</h3>
-          <span class="hint">仅在线账号可选${
-            content && content.relayStatus !== 'READY' ? '；跨设备发布需先将视频上传云端中转' : ''
-          }</span>
+          <span class="hint">仅在线账号可选</span>
         </div>
         <div class="account-pick-list">
           ${picks || '<div class="empty">还没有已绑定的账号，请先在「账号」页完成绑定。</div>'}
@@ -1496,12 +1788,42 @@ function renderJobRow(job) {
     </tr>`;
 }
 
+async function fetchLocalEvidence(jobId) {
+  try {
+    const res = await fetch(`${state.agentBase}/local/evidence?jobId=${encodeURIComponent(jobId)}`, {
+      headers: { 'x-streamx-local': '1' },
+      signal: AbortSignal.timeout ? AbortSignal.timeout(2500) : undefined,
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data?.items) ? data.items : [];
+  } catch {
+    return [];
+  }
+}
+
 async function openJobDetail(jobId) {
   try {
     const data = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
     const job = data.job;
     const events = data.events || [];
     const evidence = data.evidence || [];
+    const localEvidence = await fetchLocalEvidence(jobId);
+    const evidenceTotal = localEvidence.length + evidence.length;
+    const evidenceHtml = [
+      ...localEvidence.map(
+        (ev) =>
+          `<a href="${esc(state.agentBase + ev.url)}" target="_blank" rel="noreferrer"><img src="${esc(
+            state.agentBase + ev.url
+          )}" alt="${esc(ev.type || 'evidence')}" loading="lazy" /></a>`
+      ),
+      ...evidence.map(
+        (ev) =>
+          `<a href="/api/evidence/${encodeURIComponent(ev.id)}" target="_blank" rel="noreferrer"><img src="/api/evidence/${encodeURIComponent(
+            ev.id
+          )}" alt="${esc(ev.type || 'evidence')}" loading="lazy" /></a>`
+      ),
+    ].join('');
     const canRetry = ['FAILED', 'NEEDS_MANUAL', 'NEEDS_LOGIN', 'UNVERIFIED'].includes(job.status);
     const canCancel = job.status === 'PENDING';
     openModal(
@@ -1543,21 +1865,15 @@ async function openJobDetail(jobId) {
         </div>
       </div>
       ${
-        evidence.length
+        evidenceTotal
           ? `<div style="margin-top: 18px">
-              <div class="panel-head"><h3>截图证据（${evidence.length}）</h3></div>
-              <div class="evidence-grid">
-                ${evidence
-                  .map(
-                    (ev) =>
-                      `<a href="/api/evidence/${encodeURIComponent(ev.id)}" target="_blank" rel="noreferrer"><img src="/api/evidence/${encodeURIComponent(
-                        ev.id
-                      )}" alt="${esc(ev.type || 'evidence')}" loading="lazy" /></a>`
-                  )
-                  .join('')}
-              </div>
+              <div class="panel-head"><h3>截图证据（${evidenceTotal}）</h3><span class="hint">截图保存在执行任务的电脑上</span></div>
+              <div class="evidence-grid">${evidenceHtml}</div>
             </div>`
-          : ''
+          : `<div style="margin-top: 18px">
+              <div class="panel-head"><h3>截图证据</h3></div>
+              <div class="hint">截图保存在执行任务的电脑上；当前未连接到该电脑或暂无截图。</div>
+            </div>`
       }
       <div class="modal-actions">
         ${
@@ -1610,21 +1926,530 @@ async function cancelJob(jobId) {
   }
 }
 
-/* ================= Bind / Account / Device / Content actions ================= */
-async function createBind() {
-  const deviceId = $('#bind-device')?.value || '';
-  const platform = $('#bind-platform')?.value || '';
-  const label = ($('#bind-label')?.value || '').trim();
-  if (!deviceId) {
-    toast('请先在「设备」页配对本地 Agent', 'error');
+/* ================= 发布计划 ================= */
+function defaultPlanForm() {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const today = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  return {
+    name: '',
+    language: 'ja',
+    mode: 'full_matrix',
+    startDate: today,
+    days: '',
+    minPerDay: 3,
+    maxPerDay: 5,
+    minGapMinutes: 90,
+    startTime: '09:00',
+    endTime: '22:30',
+    leadMinutes: 90,
+    dailyDramas: 2,
+    assetsPerDrama: 5,
+    copiesPerContent: 2,
+    autoContent: true,
+    accountIds: [],
+    contentIds: [],
+  };
+}
+
+function accountCompatible(account, language) {
+  const langs = Array.isArray(account.languages) ? account.languages : [];
+  return langs.includes(language);
+}
+
+async function loadPlans() {
+  const [plansRes, capRes] = await Promise.all([api('/api/plans'), api('/api/plans/capabilities')]);
+  state.plans = plansRes.plans || [];
+  state.planCapabilities = capRes;
+  const nativePlatforms = (capRes.nativePlatforms || []).map((p) => platformLabel(p)).join('、') || '无';
+  contentEl.innerHTML = `
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>发布计划（${state.plans.length}）</h2>
+          <span class="hint">按语言归类账号，自动生成跨平台、交叉分散的发布时间表；同账号最小间隔 90 分钟、每日 3–5 条、标题与封面微调。</span>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" data-action="plan-wizard-open">新建发布计划</button>
+      </div>
+      <div class="hint" style="margin-bottom: 12px">
+        原生定时支持：${esc(nativePlatforms)}（可提前上传并设置平台排期，之后可关机）；其余平台按计划发布时间执行（需要电脑在线）。
+        语言优先级：日语 &gt; 泰语 &gt; 阿拉伯语 &gt; 西班牙语；泰语保持现有筛选，不做配音实测要求。
+      </div>
+      ${
+        state.plans.length
+          ? `<div class="stack">${state.plans.map(renderPlanCard).join('')}</div>`
+          : `<div class="empty">还没有发布计划。点击右上角「新建发布计划」按语言与账号生成排期。</div>`
+      }
+    </div>`;
+}
+
+function planCountChips(counts) {
+  const entries = Object.entries(counts || {}).filter(([, n]) => Number(n) > 0);
+  if (!entries.length) return '<span class="hint">暂无任务</span>';
+  return entries
+    .map(([status, n]) => `<span class="badge ${esc(status)}"><i></i>${esc(PLAN_ITEM_STATUS_LABELS[status] || status)} ${Number(n)}</span>`)
+    .join(' ');
+}
+
+function renderPlanCard(plan) {
+  const st = plan.stats || {};
+  const modeLabel = plan.mode === 'cross' ? '交叉分发' : '全矩阵';
+  return `
+    <div class="item-card">
+      <div>
+        <div class="title">
+          ${esc(plan.name)}
+          <span class="lang-chip">${esc(plan.languageLabel || plan.language)}</span>
+          <span class="lang-chip">${esc(modeLabel)}</span>
+          ${badge(plan.status, PLAN_STATUS_LABELS)}
+        </div>
+        <div class="meta">
+          ${esc(plan.startDate)} 起 · ${plan.days} 天 ·
+          素材 ${st.contentCount ?? '-'} 条 × 账号 ${st.accountCount ?? '-'} 个 = 任务 ${st.taskCount ?? '-'} 条
+          ${st.nativeTasks ? ` · 原生定时 ${st.nativeTasks} 条` : ''}
+          ${st.atTimeTasks ? ` · 按点执行 ${st.atTimeTasks} 条` : ''}
+          <br />${planCountChips(plan.counts)}
+        </div>
+      </div>
+      <div class="actions">
+        <button type="button" class="btn btn-primary btn-sm" data-action="plan-open" data-id="${esc(plan.id)}">查看计划</button>
+        ${
+          plan.status === 'ACTIVE'
+            ? `<button type="button" class="btn btn-ghost btn-sm" data-action="plan-materialize" data-id="${esc(plan.id)}">立即生成任务</button>
+               <button type="button" class="btn btn-danger btn-sm" data-action="plan-cancel" data-id="${esc(plan.id)}">取消计划</button>`
+            : ''
+        }
+      </div>
+    </div>`;
+}
+
+async function openPlanDetail(planId) {
+  try {
+    const data = await api(`/api/plans/${encodeURIComponent(planId)}`);
+    const plan = data.plan;
+    const items = data.items || [];
+    const st = plan.stats || {};
+    const perDay = (st.perDay || [])
+      .map((d) => `<span class="lang-chip">${esc(d.date)} · ${d.count} 条</span>`)
+      .join(' ');
+    const itemRows = items
+      .slice(0, 300)
+      .map(
+        (it) => `
+        <tr>
+          <td>${fmtTime(it.publishAt)}${it.nativeSchedule ? '<span class="cell-sub">原生定时</span>' : '<span class="cell-sub">按点执行</span>'}</td>
+          <td>${esc(platformLabel(it.platform))} · ${esc(it.accountLabel || it.accountId)}</td>
+          <td>${esc(it.contentTitle || it.contentId)}${it.title ? `<span class="cell-sub">${esc(it.title)}</span>` : ''}</td>
+          <td>${badge(it.status, PLAN_ITEM_STATUS_LABELS)}${it.errorMessage ? `<span class="cell-sub" style="color:#fca5a5">${esc(it.errorMessage)}</span>` : ''}</td>
+          <td>${it.jobId ? `<button type="button" class="btn btn-ghost btn-sm" data-action="job-detail" data-id="${esc(it.jobId)}">任务详情</button>` : '-'}</td>
+        </tr>`
+      )
+      .join('');
+    openModal(
+      `<h2>${esc(plan.name)}</h2>
+       <p class="modal-sub">
+         ${esc(plan.languageLabel || plan.language)} · ${plan.mode === 'cross' ? '交叉分发' : '全矩阵'} ·
+         ${esc(plan.startDate)} 起 ${plan.days} 天 · ${badge(plan.status, PLAN_STATUS_LABELS)}
+       </p>
+       <div class="kv" style="margin-bottom: 10px">
+         <span><strong>任务总数：</strong>${st.taskCount ?? items.length}</span>
+         <span><strong>素材：</strong>${st.contentCount ?? '-'}</span>
+         <span><strong>账号：</strong>${st.accountCount ?? '-'}</span>
+         <span><strong>最小间隔：</strong>${st.minGapMinutes ?? '-'} 分钟</span>
+         <span><strong>每账号每日：</strong>${st.minPerDay ?? '-'}–${st.maxPerDay ?? '-'} 条</span>
+         <span><strong>时区：</strong>${esc(st.timezone || '')}</span>
+       </div>
+       <div style="margin-bottom: 10px"><strong style="font-size:12px;color:var(--muted)">每日任务量：</strong> ${perDay || '-'}</div>
+       <div style="margin-bottom: 10px">${planCountChips(plan.counts)}</div>
+       <div class="table-wrap" style="max-height: 360px; overflow: auto">
+         <table>
+           <thead><tr><th>计划发布时间</th><th>账号</th><th>素材 / 标题</th><th>状态</th><th>任务</th></tr></thead>
+           <tbody>${itemRows || '<tr><td colspan="5" class="hint">暂无排期项</td></tr>'}</tbody>
+         </table>
+       </div>
+       <div class="modal-actions">
+         ${plan.status === 'ACTIVE' ? `<button type="button" class="btn btn-ghost btn-sm" data-action="plan-materialize" data-id="${esc(plan.id)}">立即生成任务</button>
+         <button type="button" class="btn btn-danger btn-sm" data-action="plan-cancel" data-id="${esc(plan.id)}">取消计划</button>` : ''}
+         <button type="button" class="btn btn-primary btn-sm" data-close>关闭</button>
+       </div>`,
+      true
+    );
+  } catch (error) {
+    toast(error.message || '加载计划详情失败', 'error');
+  }
+}
+
+async function openPlanWizard() {
+  try {
+    const [accRes, contentRes] = await Promise.all([api('/api/accounts'), api('/api/contents')]);
+    state.accounts = accRes.accounts || [];
+    state.contents = contentRes.contents || [];
+    if (!state.planCapabilities) state.planCapabilities = await api('/api/plans/capabilities');
+  } catch (error) {
+    toast(error.message || '加载账号与素材失败', 'error');
     return;
   }
+  state.planForm = state.planForm || defaultPlanForm();
+  state.planPreview = null;
+  state.planIdem = `plan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  // 若从素材库跳转带 ?drama=source:base_id，优先勾选该剧相关素材
+  if (state.planPrefillDrama) {
+    const matched = state.contents.filter((c) => c.dramaKey === state.planPrefillDrama).map((c) => c.id);
+    if (matched.length) {
+      state.planForm.autoContent = false;
+      state.planForm.contentIds = matched;
+    }
+    state.planPrefillDrama = '';
+  }
+  renderPlanWizard();
+}
+
+function capturePlanForm() {
+  const f = state.planForm || defaultPlanForm();
+  const val = (id, fallback = '') => ($(id) ? $(id).value : fallback);
+  f.name = val('#plan-name', f.name).trim();
+  f.language = val('#plan-language', f.language);
+  f.mode = val('#plan-mode', f.mode);
+  f.startDate = val('#plan-start-date', f.startDate);
+  f.days = val('#plan-days', f.days);
+  f.minPerDay = Number(val('#plan-min-per-day', f.minPerDay)) || f.minPerDay;
+  f.maxPerDay = Number(val('#plan-max-per-day', f.maxPerDay)) || f.maxPerDay;
+  f.minGapMinutes = Number(val('#plan-min-gap', f.minGapMinutes)) || f.minGapMinutes;
+  f.startTime = val('#plan-start-time', f.startTime);
+  f.endTime = val('#plan-end-time', f.endTime);
+  f.leadMinutes = Number(val('#plan-lead', f.leadMinutes));
+  f.dailyDramas = Number(val('#plan-daily-dramas', f.dailyDramas)) || f.dailyDramas;
+  f.assetsPerDrama = Number(val('#plan-assets-per-drama', f.assetsPerDrama)) || f.assetsPerDrama;
+  f.copiesPerContent = Number(val('#plan-copies', f.copiesPerContent)) || f.copiesPerContent;
+  f.autoContent = Boolean($('#plan-auto-content')?.checked);
+  f.accountIds = $$('input[name="plan-account"]:checked').map((el) => el.value);
+  f.contentIds = $$('input[name="plan-content"]:checked').map((el) => el.value);
+  state.planForm = f;
+  return f;
+}
+
+function renderPlanWizard() {
+  const f = state.planForm;
+  const langOptions = LANGUAGES.map(
+    (l) => `<option value="${l.code}" ${f.language === l.code ? 'selected' : ''}>${esc(l.label)}</option>`
+  ).join('');
+  const sortedAccounts = [...state.accounts].sort((a, b) => {
+    const ka = `${PLATFORMS.indexOf(a.platform)}:${a.label || a.targetName || ''}`;
+    const kb = `${PLATFORMS.indexOf(b.platform)}:${b.label || b.targetName || ''}`;
+    return ka.localeCompare(kb);
+  });
+  const accountRows = sortedAccounts
+    .map((acc) => {
+      const online = acc.status === 'ONLINE' && acc.enabled;
+      const compat = accountCompatible(acc, f.language);
+      const disabled = !online || !compat;
+      const checked = f.accountIds.includes(acc.id) && !disabled;
+      const reason = !online
+        ? `状态：${ACCOUNT_STATUS_LABELS[acc.status] || acc.status}${acc.enabled ? '' : '（停用）'}`
+        : !compat
+          ? `未标记「${LANGUAGE_LABELS[f.language] || f.language}」`
+          : '可选';
+      return `<label class="lang-option" style="display:flex; gap:8px; padding:4px 0; ${disabled ? 'opacity:.55' : ''}">
+        <input type="checkbox" name="plan-account" value="${esc(acc.id)}" ${checked ? 'checked' : ''} ${disabled ? 'disabled' : ''} />
+        <span><strong>${esc(platformLabel(acc.platform))}</strong> · ${esc(acc.label || acc.targetName || acc.id)}
+          ${languagesHtml(acc.languages)} <span class="hint">${esc(reason)}</span></span>
+      </label>`;
+    })
+    .join('');
+  const contentList = state.contents
+    .map((c) => {
+      const checked = f.contentIds.includes(c.id);
+      const lang = c.language || '';
+      const promoBad = c.attributionReady === false;
+      return `<label class="lang-option ${promoBad ? 'text-danger' : ''}" style="display:flex; gap:8px; padding:4px 0">
+        <input type="checkbox" name="plan-content" value="${esc(c.id)}" ${checked ? 'checked' : ''} />
+        <span>${esc(c.title || c.filename || c.id)}
+          ${lang ? `<span class="lang-chip">${esc(LANGUAGE_LABELS[lang] || lang)}</span>` : ''}
+          ${c.dramaKey ? `<span class="hint">${esc(c.dramaKey)}</span>` : ''}
+          ${promoBad ? '<span class="lang-chip danger">缺推广链接</span>' : ''}
+        </span>
+      </label>`;
+    })
+    .join('');
+  openModal(
+    `<h2>新建发布计划</h2>
+     <p class="modal-sub">选择语言与账号，系统按规则自动生成跨平台、交叉分散的排期；生成前可先预览确认任务数量与时间分布。</p>
+     <div class="form-grid">
+       <label class="field">计划名称
+         <input type="text" id="plan-name" value="${esc(f.name)}" placeholder="例如：日语 2 部 × 5 素材 × (TK3+IG2+FB2)" maxlength="120" />
+       </label>
+       <label class="field">内容语言（优先级 日语 &gt; 泰语 &gt; 阿拉伯语 &gt; 西班牙语）
+         <select id="plan-language">${langOptions}</select>
+       </label>
+       <label class="field">分发模式
+         <select id="plan-mode">
+           <option value="full_matrix" ${f.mode === 'full_matrix' ? 'selected' : ''}>全矩阵（每个账号都发每条素材，超过每日上限自动跨天）</option>
+           <option value="cross" ${f.mode === 'cross' ? 'selected' : ''}>交叉分发（同一素材由多平台多账号错开分散发布）</option>
+         </select>
+       </label>
+       <label class="field">开始日期
+         <input type="date" id="plan-start-date" value="${esc(f.startDate)}" />
+       </label>
+       <label class="field">天数（留空自动计算）
+         <input type="number" id="plan-days" min="1" max="31" value="${esc(f.days)}" placeholder="自动" />
+       </label>
+       <label class="field">每账号每日最少条数
+         <input type="number" id="plan-min-per-day" min="1" max="9" value="${esc(f.minPerDay)}" />
+       </label>
+       <label class="field">每账号每日最多条数
+         <input type="number" id="plan-max-per-day" min="1" max="12" value="${esc(f.maxPerDay)}" />
+       </label>
+       <label class="field">同账号最小间隔（分钟）
+         <input type="number" id="plan-min-gap" min="30" max="720" value="${esc(f.minGapMinutes)}" />
+       </label>
+       <label class="field">每日发布时间窗口（开始）
+         <input type="time" id="plan-start-time" value="${esc(f.startTime)}" />
+       </label>
+       <label class="field">每日发布时间窗口（结束）
+         <input type="time" id="plan-end-time" value="${esc(f.endTime)}" />
+       </label>
+       <label class="field">原生定时提前上传（分钟）
+         <input type="number" id="plan-lead" min="0" max="720" value="${esc(f.leadMinutes)}" />
+       </label>
+       <label class="field">每日剧数（自动选素材用）
+         <input type="number" id="plan-daily-dramas" min="1" max="6" value="${esc(f.dailyDramas)}" />
+       </label>
+       <label class="field">每剧素材数（自动选素材用）
+         <input type="number" id="plan-assets-per-drama" min="1" max="12" value="${esc(f.assetsPerDrama)}" />
+       </label>
+       <label class="field">每条素材发布账号数（交叉模式）
+         <input type="number" id="plan-copies" min="1" max="12" value="${esc(f.copiesPerContent)}" />
+       </label>
+     </div>
+     <div class="field" style="margin-top: 10px">
+       <div class="toolbar" style="margin: 0 0 6px">
+         <strong style="font-size:13px">发布账号（可复选；仅在线且已标记当前语言的账号可选）</strong>
+         <button type="button" class="btn btn-ghost btn-sm" data-action="plan-pick-accounts">选中本语言在线账号</button>
+       </div>
+       <div style="max-height: 170px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px">
+         ${accountRows || '<div class="hint">还没有绑定账号，请先到「账号」页绑定。</div>'}
+       </div>
+     </div>
+     <div class="field" style="margin-top: 10px">
+       <div class="toolbar" style="margin: 0 0 6px">
+         <label class="lang-option"><input type="checkbox" id="plan-auto-content" ${f.autoContent ? 'checked' : ''} /> 自动按语言挑选素材（每日剧数 × 每剧素材数）</label>
+         <span class="hint">共 ${state.contents.length} 条素材</span>
+       </div>
+       <div style="max-height: 150px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; ${f.autoContent ? 'display:none' : ''}" id="plan-content-list">
+         ${contentList || '<div class="hint">还没有素材，请先上传或从素材库导入。</div>'}
+       </div>
+     </div>
+     <div id="plan-preview" style="margin-top: 12px"></div>
+     <div class="modal-actions">
+       <button type="button" class="btn btn-ghost btn-sm" data-action="plan-example">示例：日语 2 部 × 5 素材 × (TK3+IG2+FB2)</button>
+       <button type="button" class="btn btn-ghost btn-sm" data-close>取消</button>
+       <button type="button" class="btn btn-ghost btn-sm" data-action="plan-preview">预览排期</button>
+       <button type="button" class="btn btn-primary btn-sm" data-action="plan-create">生成计划</button>
+     </div>`,
+    true
+  );
+}
+
+function planPayloadFromForm(f) {
+  return {
+    name: String(f.name || '').trim() || `${LANGUAGE_LABELS[f.language] || f.language}发布计划 ${f.startDate}`,
+    language: f.language,
+    mode: f.mode,
+    startDate: f.startDate,
+    days: f.days ? Number(f.days) : undefined,
+    minPerDay: Number(f.minPerDay),
+    maxPerDay: Number(f.maxPerDay),
+    minGapMinutes: Number(f.minGapMinutes),
+    startTime: f.startTime,
+    endTime: f.endTime,
+    leadMinutes: Number.isFinite(Number(f.leadMinutes)) ? Number(f.leadMinutes) : 90,
+    dailyDramas: Number(f.dailyDramas),
+    assetsPerDrama: Number(f.assetsPerDrama),
+    copiesPerContent: Number(f.copiesPerContent),
+    timezone: 'Asia/Shanghai',
+    accountIds: f.accountIds || [],
+    contentIds: f.autoContent ? [] : f.contentIds || [],
+    autoSelect: Boolean(f.autoContent),
+    allowMissingPromo: false,
+  };
+}
+
+function renderPlanPreviewHtml(preview) {
+  const s = preview.summary || {};
+  const items = preview.items || [];
+  const perAcc = s.perAccountDay || {};
+  const accSummary = Object.entries(perAcc)
+    .map(([accId, days]) => {
+      const acc = state.accounts.find((a) => a.id === accId);
+      const counts = Object.values(days || {});
+      const min = Math.min(...counts);
+      const max = Math.max(...counts);
+      return `${esc(acc ? acc.label || acc.targetName : accId)}：每日 ${min === max ? min : `${min}–${max}`} 条`;
+    })
+    .join('；');
+  const sampleRows = items
+    .slice(0, 60)
+    .map(
+      (it) => `<tr>
+        <td>${fmtTime(it.publishAt)}</td>
+        <td>${esc(platformLabel(it.platform))} · ${esc(it.accountLabel)}</td>
+        <td>${esc(it.contentTitle)}${it.title && it.title !== it.contentTitle ? `<span class="cell-sub">${esc(it.title)}</span>` : ''}</td>
+        <td>${it.nativeSchedule ? '<span class="lang-chip">原生定时</span>' : '<span class="lang-chip">按点执行</span>'}</td>
+      </tr>`
+    )
+    .join('');
+  return `
+    <div class="panel" style="padding: 12px 14px; margin-bottom: 8px">
+      <div class="kv" style="margin-bottom: 8px">
+        <span><strong>任务总数：</strong>${s.taskCount ?? items.length}</span>
+        <span><strong>素材：</strong>${s.contentCount ?? '-'}</span>
+        <span><strong>账号：</strong>${s.accountCount ?? '-'}</span>
+        <span><strong>天数：</strong>${s.days ?? '-'}（${esc(s.startDate || '')} → ${esc(s.endDate || '')}）</span>
+        <span><strong>原生定时：</strong>${s.nativeTasks ?? 0}</span>
+        <span><strong>按点执行：</strong>${s.atTimeTasks ?? 0}</span>
+      </div>
+      <div class="hint" style="margin-bottom: 6px">每日分布：${(s.perDay || []).map((d) => `${esc(d.date)} · ${d.count} 条`).join('；')}</div>
+      <div class="hint" style="margin-bottom: 6px">各账号每日：${esc(accSummary || '-')}</div>
+      ${(preview.warnings || []).length ? `<div class="hint" style="color: var(--warning, #f59e0b)">提示：${esc(preview.warnings.join('；'))}</div>` : ''}
+    </div>
+    <div class="table-wrap" style="max-height: 220px; overflow: auto">
+      <table>
+        <thead><tr><th>计划发布时间</th><th>账号</th><th>素材 / 标题</th><th>发布模式</th></tr></thead>
+        <tbody>${sampleRows}</tbody>
+      </table>
+    </div>
+    <div class="hint" style="margin-top: 4px">仅展示前 ${Math.min(60, items.length)} 条，共 ${s.taskCount ?? items.length} 条任务。</div>`;
+}
+
+async function previewPlan() {
+  const f = capturePlanForm();
+  const payload = planPayloadFromForm(f);
+  const host = $('#plan-preview');
+  if (host) host.innerHTML = '<div class="hint">正在计算排期…</div>';
   try {
-    await api('/api/accounts/bind', { method: 'POST', body: { deviceId, platform, kind: 'BIND', label } });
-    toast('已创建绑定会话，请在本地 Chrome 窗口完成登录', 'success');
-    refreshCurrent(true);
+    const data = await api('/api/plans/preview', { method: 'POST', body: payload });
+    state.planPreview = { payload, preview: data.preview };
+    if (host) host.innerHTML = renderPlanPreviewHtml(data.preview);
+  } catch (error) {
+    state.planPreview = null;
+    if (host) host.innerHTML = `<div class="hint" style="color: #fca5a5">预检未通过：${esc(error.message || '未知错误')}</div>`;
+    toast(error.message || '预览失败', 'error');
+  }
+}
+
+async function createPlanFromWizard() {
+  const f = capturePlanForm();
+  const payload = planPayloadFromForm(f);
+  const host = $('#plan-preview');
+  try {
+    if (!state.planPreview || JSON.stringify(state.planPreview.payload) !== JSON.stringify(payload)) {
+      if (host) host.innerHTML = '<div class="hint">正在生成计划…</div>';
+    } else if (host) {
+      host.insertAdjacentHTML('afterbegin', '<div class="hint">正在生成计划…</div>');
+    }
+    const data = await api('/api/plans', {
+      method: 'POST',
+      body: { ...payload, idempotencyKey: state.planIdem || `plan-${Date.now()}` },
+    });
+    closeModal();
+    state.planPreview = null;
+    state.planForm = null;
+    if (state.tab !== 'plans') switchTab('plans');
+    else refreshCurrent();
+    toast(data.duplicate ? '计划已存在（幂等返回）' : `计划已生成：共 ${data.plan?.stats?.taskCount ?? data.items?.length ?? 0} 条任务`, 'success');
+  } catch (error) {
+    if (host) host.innerHTML = `<div class="hint" style="color: #fca5a5">生成失败：${esc(error.message || '未知错误')}</div>`;
+    toast(error.message || '生成计划失败', 'error');
+  }
+}
+
+function fillPlanExample() {
+  const f = capturePlanForm();
+  f.language = 'ja';
+  f.mode = 'full_matrix';
+  f.name = '日语 2 部 × 5 素材 × (TK3+IG2+FB2)';
+  f.days = '';
+  f.minPerDay = 3;
+  f.maxPerDay = 5;
+  f.minGapMinutes = 90;
+  f.startTime = '09:00';
+  f.endTime = '22:30';
+  f.leadMinutes = 90;
+  f.dailyDramas = 2;
+  f.assetsPerDrama = 5;
+  f.copiesPerContent = 2;
+  f.autoContent = true;
+  const targetPlatforms = ['tiktok', 'instagram', 'facebook'];
+  f.accountIds = state.accounts
+    .filter(
+      (a) =>
+        a.status === 'ONLINE' &&
+        a.enabled &&
+        accountCompatible(a, 'ja') &&
+        targetPlatforms.includes(a.platform)
+    )
+    .map((a) => a.id);
+  state.planForm = f;
+  state.planPreview = null;
+  renderPlanWizard();
+  if (!f.accountIds.length) {
+    toast('已填入示例参数；当前没有在线且标记「日语」的账号，请先在账号页登录并勾选语言', 'error');
+  } else {
+    toast('已填入示例参数，请点击「预览排期」查看任务数量');
+  }
+}
+
+async function materializePlan(planId) {
+  try {
+    const data = await api(`/api/plans/${encodeURIComponent(planId)}/materialize`, { method: 'POST' });
+    toast(`已生成 ${data.materialized || 0} 条任务（需账号在线）`, 'success');
+    closeModal();
+    if (state.tab === 'plans') refreshCurrent();
+  } catch (error) {
+    toast(error.message || '生成任务失败', 'error');
+  }
+}
+
+async function cancelPlan(planId) {
+  if (!window.confirm('确定取消该发布计划吗？计划中尚未执行的排期项与等待任务会一并取消。')) return;
+  try {
+    await api(`/api/plans/${encodeURIComponent(planId)}/cancel`, { method: 'POST' });
+    closeModal();
+    toast('计划已取消', 'success');
+    if (state.tab === 'plans') refreshCurrent();
+  } catch (error) {
+    toast(error.message || '取消计划失败', 'error');
+  }
+}
+
+/* ================= Bind / Account / Device / Content actions ================= */
+async function createBind() {
+  if (state.bindCreating) return;
+  const deviceId = $('#bind-device')?.value || state.accountsUi.deviceId || '';
+  const platform = $('#bind-platform')?.value || state.accountsUi.platform || '';
+  const label = ($('#bind-label')?.value || '').trim();
+  if (!deviceId) {
+    toast('请先在「设备」页配对设备', 'error');
+    return;
+  }
+  if (!platform) {
+    toast('请选择要绑定的平台', 'error');
+    return;
+  }
+  state.bindCreating = true;
+  state.accountsUi.platform = platform;
+  state.accountsFingerprint = '';
+  refreshCurrent();
+  try {
+    const res = await api('/api/accounts/bind', { method: 'POST', body: { deviceId, platform, kind: 'BIND', label } });
+    state.accountsUi.label = '';
+    toast(`已创建 ${platformLabel(res?.bindSession?.platform || platform)} 绑定会话，请在弹出的浏览器窗口完成登录`, 'success');
   } catch (error) {
     toast(error.message || '创建绑定会话失败', 'error');
+  } finally {
+    state.bindCreating = false;
+    state.accountsFingerprint = '';
+    refreshCurrent();
   }
 }
 
@@ -1648,12 +2473,26 @@ async function confirmBind(sessionId) {
     targetName = session?.detectedName || sessionTargets[0]?.name || '';
   }
   if (!targetType) targetType = matchedTarget?.type || sessionTargets[0]?.type || '';
+  // 公共主页必须有唯一 ID；任何身份 ID 都不允许是显示名/带空格文本
+  if (String(targetType).toLowerCase() === 'page' && !targetId) {
+    toast('公共主页缺少唯一 ID，请重新检测账号后选择带唯一 ID 的公共主页', 'error');
+    return;
+  }
+  if (targetId && !/^(profile\.php\?id=\d+|\d+|[A-Za-z0-9._-]{2,80})$/.test(targetId)) {
+    toast('目标身份 ID 不合法，请重新检测账号后再选择', 'error');
+    return;
+  }
   const label = ($(`#bind-confirm-label-${sessionId}`)?.value || '').trim();
+  const languages = $$(`input[name="bind-lang-${sessionId}"]:checked`).map((el) => el.value);
   try {
     await api(`/api/bind-sessions/${encodeURIComponent(sessionId)}/confirm`, {
       method: 'POST',
-      body: { targetId, targetName, targetType, label },
+      body: { targetId, targetName, targetType, label, languages },
     });
+    delete state.accountsUi.confirmLabel[sessionId];
+    delete state.accountsUi.confirmLangs[sessionId];
+    delete state.accountsUi.confirmTarget[sessionId];
+    state.accountsFingerprint = '';
     toast('账号已确认绑定并上线', 'success');
     refreshCurrent(true);
   } catch (error) {
@@ -1665,6 +2504,10 @@ async function cancelBind(sessionId) {
   if (!window.confirm('确定取消该绑定 / 重登会话吗？')) return;
   try {
     await api(`/api/bind-sessions/${encodeURIComponent(sessionId)}/cancel`, { method: 'POST' });
+    delete state.accountsUi.confirmLabel[sessionId];
+    delete state.accountsUi.confirmLangs[sessionId];
+    delete state.accountsUi.confirmTarget[sessionId];
+    state.accountsFingerprint = '';
     toast('会话已取消', 'success');
     refreshCurrent(true);
   } catch (error) {
@@ -1715,7 +2558,7 @@ async function checkAccount(accountId) {
 async function reloginAccount(accountId) {
   try {
     await api(`/api/accounts/${encodeURIComponent(accountId)}/relogin`, { method: 'POST' });
-    toast('已创建重新登录会话，请在本地 Chrome 窗口重新登录', 'success');
+    toast('已创建重新登录会话，请在弹出的浏览器窗口重新登录', 'success');
     refreshCurrent(true);
   } catch (error) {
     toast(error.message || '创建重新登录会话失败', 'error');
@@ -1727,10 +2570,11 @@ async function saveAccountEdit(accountId) {
   const targetType = $('#acc-edit-target-type')?.value || '';
   const targetId = ($('#acc-edit-target-id')?.value || '').trim();
   const targetName = ($('#acc-edit-target-name')?.value || '').trim();
+  const languages = $$('input[name="acc-edit-lang"]:checked').map((el) => el.value);
   try {
     await api(`/api/accounts/${encodeURIComponent(accountId)}`, {
       method: 'PATCH',
-      body: { label, targetType, targetId, targetName },
+      body: { label, targetType, targetId, targetName, languages },
     });
     closeModal();
     toast('账号已更新', 'success');
@@ -1809,7 +2653,7 @@ async function handleAction(action, el) {
       const code = state.pairCode || '';
       const ok = await copyText(code);
       if (ok) {
-        toast('已复制到剪贴板，可直接粘贴到本地 Agent 页面', 'success');
+        toast('已复制到剪贴板，可直接粘贴到本机助手页面', 'success');
         el.textContent = '已复制 ✓';
         el.disabled = true;
         setTimeout(() => {
@@ -1861,14 +2705,55 @@ async function handleAction(action, el) {
     case 'upload-content':
       uploadContent();
       break;
-    case 'content-relay':
-      await relayContent(id, false);
-      break;
-    case 'content-relay-cleanup':
-      await relayContent(id, true);
-      break;
     case 'content-delete':
       await deleteContent(id);
+      break;
+    case 'apex-open':
+      await openApexImportModal();
+      break;
+    case 'apex-import':
+      await importSelectedApex();
+      break;
+    case 'plan-wizard-open':
+      await openPlanWizard();
+      break;
+    case 'plan-new': {
+      const content = state.contents.find((c) => c.id === id);
+      state.planForm = {
+        ...defaultPlanForm(),
+        language: content?.language && LANGUAGE_LABELS[content.language] ? content.language : 'ja',
+        autoContent: false,
+        contentIds: content ? [content.id] : [],
+      };
+      await openPlanWizard();
+      break;
+    }
+    case 'plan-example':
+      fillPlanExample();
+      break;
+    case 'plan-pick-accounts': {
+      const f = capturePlanForm();
+      f.accountIds = state.accounts
+        .filter((a) => a.status === 'ONLINE' && a.enabled && accountCompatible(a, f.language))
+        .map((a) => a.id);
+      state.planForm = f;
+      renderPlanWizard();
+      break;
+    }
+    case 'plan-preview':
+      await previewPlan();
+      break;
+    case 'plan-create':
+      await createPlanFromWizard();
+      break;
+    case 'plan-open':
+      await openPlanDetail(id);
+      break;
+    case 'plan-materialize':
+      await materializePlan(id);
+      break;
+    case 'plan-cancel':
+      await cancelPlan(id);
       break;
     case 'job-detail':
       await openJobDetail(id);

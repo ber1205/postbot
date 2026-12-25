@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>下载 StreamX · 本地 Agent 与 Chrome 运行时</title>
+    <title>下载 StreamX · 本机助手</title>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
@@ -32,10 +32,10 @@
     <header class="page-head">
       <div class="container">
         <span class="eyebrow">Downloads</span>
-        <h1>下载本地 Agent</h1>
+        <h1>下载本机助手</h1>
         <p>
-          StreamX 的发布动作完全在本机执行。下载并解压 Agent 后运行 <code>start.bat</code>，首次启动会下载固定版本的
-          Chrome for Testing 与扩展；也提供可选离线完整包，适合网络受限环境。
+          StreamX 的发布动作完全在本机执行。下载并解压后运行 <code>start.bat</code>，首次启动会自动准备运行环境；
+          也提供可选完整包，适合网络受限环境。
         </p>
       </div>
     </header>
@@ -43,16 +43,16 @@
     <section class="container download-grid">
       <div class="download-card">
         <div><span class="tag green">推荐</span> <span class="tag">精简包</span></div>
-        <h2>StreamX Agent（精简包）</h2>
-        <p>包含 Agent 运行程序、扩展源码包与启动脚本。首次启动时自动下载固定版本 Chrome for Testing。</p>
+        <h2>StreamX 本机助手（精简包）</h2>
+        <p>包含运行程序与启动脚本，首次启动时自动准备所需运行环境。</p>
         <ul>
           <li>Windows 10/11 x64</li>
-          <li>需要本机已安装 Node.js 20+</li>
-          <li>运行后本地监听 <code>127.0.0.1:17892</code></li>
-          <li>仅出站连接云端，无端口暴露到公网</li>
+          <li>首次启动需联网准备运行环境（约 1–2 分钟）</li>
+          <li>仅本机可访问，不对外开放网络服务</li>
+          <li>只主动连接控制台，不接收外部入站连接</li>
         </ul>
         <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 6px">
-          <a class="btn btn-primary" href="/downloads/streamx-agent.zip" download>下载精简包</a>
+          <a class="btn btn-primary" href="/downloads/streamx-local.zip" download>下载精简包</a>
           <a class="btn btn-ghost" href="/console/">生成设备配对码</a>
         </div>
         <p style="font-size: 12px">
@@ -64,49 +64,39 @@
       <div class="download-card">
         <div><span class="tag">可选</span> <span class="tag warn">离线</span></div>
         <h2>离线完整包</h2>
-        <p>内置固定版本 Chrome for Testing 与扩展，无需首次启动时联网下载浏览器运行时，适合内网或网络受限环境。</p>
+        <p>内置完整运行环境，无需首次启动时联网下载，适合内网或网络受限环境。</p>
         <ul>
-          <li>Chrome for Testing 131.0.6778.85（Win64）</li>
-          <li>包含 Agent 与扩展安装包</li>
-          <li>解压后直接运行，不额外下载浏览器</li>
-          <li>体积约 150MB，通过 GitHub Releases 分发（Pages/Worker 静态资源单文件上限 25MiB）</li>
+          <li>内置固定版本运行环境（Win64）</li>
+          <li>包含本机助手与必要组件</li>
+          <li>解压后直接运行，不额外下载</li>
+          <li>体积约 150MB，通过 GitHub Releases 分发</li>
         </ul>
         <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 6px">
           <a class="btn btn-ghost" href="https://github.com/ber1205/streamx/releases" target="_blank" rel="noreferrer">前往 GitHub Releases</a>
-          <a class="btn btn-ghost" href="/downloads/streamx-extension.zip" download>仅下载扩展</a>
         </div>
       </div>
 
       <div class="download-card">
         <div><span class="tag">运行时</span></div>
-        <h2>Chrome for Testing 固定版本</h2>
-        <p>Agent 默认使用固定版本 Chrome for Testing，避免浏览器自动升级导致扩展或页面选择器行为变化。</p>
+        <h2>固定版本运行环境</h2>
+        <p>本机助手默认使用固定版本运行环境，避免自动升级导致页面操作行为变化。</p>
         <ul>
           <li>版本：131.0.6778.85（Win64）</li>
-          <li>来源：Google Chrome for Testing 官方存储</li>
-          <li>由 Agent 自动下载并解压到其数据目录</li>
-          <li>与系统已安装的 Chrome 完全隔离</li>
+          <li>由本机助手自动下载并解压</li>
+          <li>与系统已安装的浏览器完全隔离</li>
+          <li>每个账号使用独立的登录环境</li>
         </ul>
-        <p style="font-size: 12px; word-break: break-all">
-          <a
-            href="https://storage.googleapis.com/chrome-for-testing-public/131.0.6778.85/win64/chrome-win64.zip"
-            target="_blank"
-            rel="noreferrer"
-            style="color: var(--primary)"
-            >直接下载 chrome-win64.zip</a
-          >
-        </p>
       </div>
 
       <div class="download-card">
         <div><span class="tag">说明</span></div>
         <h2>安装与配对</h2>
         <ol style="margin: 0; padding-left: 18px; color: #c3d0e6; font-size: 14px; line-height: 1.9">
-          <li>解压 Agent 并运行 <code>start.bat</code>。</li>
-          <li>浏览器打开本地页面 <code>http://127.0.0.1:17892/</code>。</li>
-          <li>在云控制台 <a href="/console/" style="color: var(--primary)">streamx.cc.cd/console</a> 的「设备」页生成一次性配对码。</li>
-          <li>把配对码填入本地页面，完成设备配对。</li>
-          <li>在控制台「账号」页新增绑定，按提示在本地 Chrome 中登录并确认绑定。</li>
+          <li>解压并运行 <code>start.bat</code>。</li>
+          <li>浏览器打开本机助手页面（启动窗口会显示访问地址）。</li>
+          <li>在控制台 <a href="/console/" style="color: var(--primary)">streamx.cc.cd/console</a> 的「设备」页生成一次性配对码。</li>
+          <li>把配对码填入本机助手页面，完成设备配对。</li>
+          <li>在控制台「账号」页新增绑定，按提示在弹出的浏览器窗口登录并确认绑定。</li>
         </ol>
       </div>
     </section>

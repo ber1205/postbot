@@ -226,14 +226,27 @@ export async function xPublish(ctx: any): Promise<any> {
     fileInput.dispatchEvent(new Event('change', { bubbles: true }));
     log('已提交视频到 X 上传队列');
 
-    // 等待视频上传完成：进度条消失 且 发帖按钮可用
+    // 等待视频上传/处理完成：以附件区域出现 Ready/就绪 且 无 Processing/上传中 为准；
+    // 不能用“页面无 progressbar”判断——X 页面常驻倒计时/装饰进度环，会误判为一直上传中
     const uploadStart = Date.now();
     const uploadTimeout = Math.min(Number(ctx.timeoutMs) || 15 * 60 * 1000, 15 * 60 * 1000);
     let uploaded = false;
+    let lastUploadState = '';
     while (Date.now() - uploadStart < uploadTimeout) {
-      const progress = query('progressBar');
       const tweetBtn = (query('tweetButton') || query('tweetButtonInline')) as HTMLButtonElement | null;
-      if (!progress && tweetBtn && !tweetBtn.disabled) {
+      const attachText =
+        (document.querySelector("[data-testid='attachments']") as HTMLElement | null)?.innerText || '';
+      const bodyText = document.body?.innerText || '';
+      const ready = /Ready|Uploaded|就绪|上传完成|已完成/i.test(attachText || bodyText);
+      const processing = /Processing|Uploading|正在处理|正在上传|上传中/i.test(attachText || bodyText);
+      const state = `${ready ? 'ready' : 'wait'}|${processing ? 'processing' : 'idle'}|${
+        tweetBtn ? (tweetBtn.disabled ? 'disabled' : 'enabled') : 'none'
+      }`;
+      if (state !== lastUploadState) {
+        lastUploadState = state;
+        log(`上传状态：${state}`);
+      }
+      if (ready && !processing && tweetBtn && !tweetBtn.disabled) {
         uploaded = true;
         break;
       }

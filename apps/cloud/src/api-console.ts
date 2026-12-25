@@ -1,7 +1,8 @@
 import { PLATFORMS, TARGET_TYPE, isPlatform } from '../../../packages/shared/index.js';
 import type { Env } from './env';
-import { getDeviceSettings, getSessionUser, notifyOwner, parseJsonSafe, type SessionUser } from './context';
+import { getDeviceSettings, getSessionUser, notifyOwner, parseJsonSafe, realtimeEnabled, type SessionUser } from './context';
 import { ensureSchema, hashToken, newIdSafe } from './schema';
+import { handlePlans, normalizeLanguages, parseAccountLanguages } from './planner';
 import {
   addMs,
   clampInt,
@@ -105,7 +106,14 @@ export async function handleConsoleApi(
   const ownerId = user.id;
   const resource = parts[1] || '';
 
+  if (resource === 'plans') {
+    return handlePlans(req, env, url, parts, user);
+  }
+
   if (resource === 'ws') {
+    if (!realtimeEnabled(env)) {
+      return fail(409, 'E_REALTIME_OFF', '实时推送未开启，请使用定时刷新');
+    }
     if ((req.headers.get('upgrade') || '').toLowerCase() !== 'websocket') {
       return fail(400, 'E_VALIDATION', '需要 WebSocket 升级');
     }
@@ -241,6 +249,7 @@ export async function handleConsoleApi(
         targetType: r.target_type,
         targetId: r.target_id || '',
         targetName: r.target_name || '',
+        languages: parseAccountLanguages(r),
         status: r.status,
         enabled: Number(r.enabled) === 1,
         envId: r.env_id || null,
@@ -319,6 +328,7 @@ export async function handleConsoleApi(
         : existing.target_type;
       const targetId = body.targetId !== undefined ? (String(body.targetId || '').trim().slice(0, 120) || null) : existing.target_id;
       const targetName = body.targetName !== undefined ? (String(body.targetName || '').trim().slice(0, 120) || null) : existing.target_name;
+      const languages = body.languages !== undefined ? normalizeLanguages(body.languages) : parseAccountLanguages(existing);
       if (targetId && (targetId !== existing.target_id || targetType !== existing.target_type)) {
         const dup = await env.DB.prepare(
           `SELECT id FROM accounts WHERE owner_id = ? AND device_id = ? AND platform = ? AND target_id = ? AND id != ? LIMIT 1`
@@ -328,9 +338,9 @@ export async function handleConsoleApi(
         if (dup) return fail(409, 'E_CONFLICT', '该目标身份已绑定到当前设备的其他账号');
       }
       await env.DB.prepare(
-        `UPDATE accounts SET label = ?, enabled = ?, target_type = ?, target_id = ?, target_name = ?, updated_at = ? WHERE id = ? AND owner_id = ?`
+        `UPDATE accounts SET label = ?, enabled = ?, target_type = ?, target_id = ?, target_name = ?, languages_json = ?, updated_at = ? WHERE id = ? AND owner_id = ?`
       )
-        .bind(label, enabled, targetType, targetId, targetName, nowIso(), accountId, ownerId)
+        .bind(label, enabled, targetType, targetId, targetName, JSON.stringify(languages), nowIso(), accountId, ownerId)
         .run();
       await notifyOwner(env, ownerId, 'accounts', existing.device_id);
       return json({ ok: true });
@@ -485,24 +495,74 @@ export async function handleConsoleApi(
         ) ||
         targets[0] ||
         {};
-      const targetId = String(bodyTargetId || matched.id || session.detected_id || '').trim().slice(0, 120);
+      let targetId = String(bodyTargetId || matched.id || session.detected_id || '').trim().slice(0, 120);
       const detectedName = String(bodyTargetName || matched.name || session.detected_name || '').trim().slice(0, 120);
       const label = String(body.label || session.label || detectedName || targetId || '未命名账号').trim().slice(0, 60);
+      const confirmLanguages = normalizeLanguages(body.languages);
       const allowedTargetTypes = ['account', 'page', 'channel', 'profile'];
       const candidateType = String(bodyTargetType || matched.type || '').trim().toLowerCase();
       const targetType = allowedTargetTypes.includes(candidateType)
         ? candidateType
         : TARGET_TYPE[session.platform] || 'account';
 
+      // R2 身份 ID 契约：禁止把显示名当作 target_id（例如 "Facebook 账号" 会拼出非法主页 URL）
+      const FB_RESERVED_TARGETS = new Set([
+        'l.php', 'l', 'm', 'wap', 'messenger', 'messenger_ads', 'inbox', 'home', 'create',
+        'profile', 'account', 'accounts', 'jobs', 'careers', 'weather', 'recent', 'feeds',
+        'filters', 'nearby', 'campus', 'games', 'page', 'pages', 'r', 'ajax', 'connect',
+        'login', 'login.php', 'logout', 'logout.php', 'settings', 'friends', 'messages',
+        'notifications', 'watch', 'marketplace', 'groups', 'gaming', 'video', 'reels',
+        'bookmarks', 'memories', 'events', 'stories', 'feed', 'home.php', 'photo.php',
+        'photos', 'about', 'help', 'privacy', 'policies', 'ads', 'business', 'share',
+        'sharer', 'share.php', 'dialog', 'plugins', 'search', 'hashtag', 'people',
+        'places', 'saved', 'offers', 'fundraisers', 'live', 'p', 'permalink.php',
+        'story.php', 'checkpoint', 'recover', 'r.php', 'reg', 'signup', 'mobile', 'lite',
+      ]);
+      const validTargetId = (value: string): boolean => {
+        const v = String(value || '').trim();
+        if (!/^(profile\.php\?id=\d+|\d+|[A-Za-z0-9._-]{2,80})$/.test(v)) return false;
+        if (/\.php$/i.test(v) && !/^profile\.php\?id=\d+$/i.test(v)) return false;
+        if (String(session.platform || '').toLowerCase() === 'facebook' && FB_RESERVED_TARGETS.has(v.toLowerCase())) {
+          return false;
+        }
+        return true;
+      };
+      if (targetId && !validTargetId(targetId)) {
+        if (session.kind === 'RELOGIN') {
+          targetId = '';
+        } else {
+          return fail(
+            400,
+            'E_VALIDATION',
+            `目标身份 ID 不合法（${targetId.slice(0, 40)}），请重新检测账号后选择具体身份，不要使用显示名`
+          );
+        }
+      }
+      if (targetType === 'page' && !targetId && session.kind !== 'RELOGIN') {
+        return fail(400, 'E_VALIDATION', '公共主页缺少唯一 ID，请重新检测账号并选择带唯一 ID 的公共主页');
+      }
+
       let account: any;
       if (session.kind === 'RELOGIN' && session.account_id) {
         account = await env.DB.prepare(`SELECT * FROM accounts WHERE id = ? AND owner_id = ?`).bind(session.account_id, ownerId).first<any>();
         if (!account) return fail(404, 'E_NOT_FOUND', '原账号不存在');
         await env.DB.prepare(
-          `UPDATE accounts SET label = ?, target_type = ?, target_id = ?, target_name = ?, status = 'ONLINE', env_id = COALESCE(?, env_id),
+          `UPDATE accounts SET label = ?, target_type = ?, target_id = ?, target_name = ?, languages_json = ?,
+           status = 'ONLINE', env_id = COALESCE(?, env_id),
            last_check_at = ?, last_online_at = ?, last_error = NULL, updated_at = ? WHERE id = ?`
         )
-          .bind(label, targetType || account.target_type, targetId || account.target_id, detectedName || account.target_name, session.env_id, now, now, now, account.id)
+          .bind(
+            label,
+            targetType || account.target_type,
+            targetId || (validTargetId(String(account.target_id || '')) ? account.target_id : '') || null,
+            detectedName || account.target_name,
+            JSON.stringify(confirmLanguages.length ? confirmLanguages : parseAccountLanguages(account)),
+            session.env_id,
+            now,
+            now,
+            now,
+            account.id
+          )
           .run();
       } else {
         if (targetId) {
@@ -517,11 +577,11 @@ export async function handleConsoleApi(
         }
         const accountId = newIdSafe('acc');
         await env.DB.prepare(
-          `INSERT INTO accounts (id, owner_id, device_id, platform, label, target_type, target_id, target_name, status, enabled, env_id,
+          `INSERT INTO accounts (id, owner_id, device_id, platform, label, target_type, target_id, target_name, languages_json, status, enabled, env_id,
            last_check_at, last_online_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ONLINE', 1, ?, ?, ?, ?, ?)`
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ONLINE', 1, ?, ?, ?, ?, ?)`
         )
-          .bind(accountId, ownerId, session.device_id, session.platform, label, targetType, targetId || null, detectedName || null, session.env_id, now, now, now, now)
+          .bind(accountId, ownerId, session.device_id, session.platform, label, targetType, targetId || null, detectedName || null, JSON.stringify(confirmLanguages), session.env_id, now, now, now, now)
           .run();
         account = await env.DB.prepare(`SELECT * FROM accounts WHERE id = ?`).bind(accountId).first<any>();
       }
@@ -537,7 +597,7 @@ export async function handleConsoleApi(
       await resumeNeedsLoginJobs(env, ownerId, account.id);
 
       await notifyOwner(env, ownerId, 'accounts', session.device_id, { sessionId, accountId: account.id });
-      return json({ ok: true, account: { id: account.id, platform: account.platform, label, targetType, targetId, targetName: detectedName, status: 'ONLINE', deviceId: session.device_id } });
+      return json({ ok: true, account: { id: account.id, platform: account.platform, label, targetType, targetId, targetName: detectedName, languages: parseAccountLanguages(account), status: 'ONLINE', deviceId: session.device_id } });
     }
     if (parts.length === 4 && parts[3] === 'cancel' && method === 'POST') {
       const sessionId = parts[2];
@@ -570,8 +630,12 @@ export async function handleConsoleApi(
         size: Number(c.size) || 0,
         hash: c.hash,
         durationMs: c.duration_ms || null,
-        relayStatus: c.relay_status || 'NONE',
-        relayChunks: Number(c.relay_chunks) || 0,
+        source: c.source || 'local',
+        sourceRef: c.source_ref || '',
+        language: c.language || '',
+        dramaKey: c.drama_key || '',
+        attributionReady: c.attribution_ready === undefined || c.attribution_ready === null ? true : Number(c.attribution_ready) !== 0,
+        promoGoUrl: c.promo_go_url || '',
         createdAt: c.created_at,
         updatedAt: c.updated_at,
       }));
@@ -597,7 +661,7 @@ export async function handleConsoleApi(
     if (parts.length === 2 && method === 'GET') {
       const limit = clampInt(url.searchParams.get('limit'), 1, 100, 30);
       const rows = (await env.DB.prepare(
-        `SELECT b.*, c.title AS content_title, c.size AS content_size, c.platform AS content_platform
+        `SELECT b.*, c.title AS content_title, c.size AS content_size
          FROM batches b LEFT JOIN contents c ON c.id = b.content_id
          WHERE b.owner_id = ? ORDER BY b.created_at DESC LIMIT ?`
       )
@@ -609,7 +673,7 @@ export async function handleConsoleApi(
       const body = await readJson<any>(req);
       const contentId = String(body.contentId || '');
       const content = await env.DB.prepare(`SELECT * FROM contents WHERE id = ? AND owner_id = ?`).bind(contentId, ownerId).first<any>();
-      if (!content) return fail(404, 'E_NOT_FOUND', '视频内容不存在，请先通过本地 Agent 上传');
+      if (!content) return fail(404, 'E_NOT_FOUND', '视频内容不存在，请先上传视频');
       const rawTargets: any[] = Array.isArray(body.targets) ? body.targets : [];
       const accountIds = [...new Set(rawTargets.map((t) => (typeof t === 'string' ? t : t?.accountId)).filter(Boolean))] as string[];
       if (accountIds.length === 0) return fail(400, 'E_VALIDATION', '请至少选择一个发布账号');
@@ -627,9 +691,9 @@ export async function handleConsoleApi(
       const offsets = new Set(accounts.map((a) => a.device_id).filter((d) => d !== content.device_id));
       if (offsets.size > 0) {
         if (content.relay_status !== 'READY') {
-          return fail(409, 'E_CROSS_DEVICE', '跨设备发布需要先将视频临时上传到云端 R2 中转（默认关闭，可在上传时选择开启）');
+          return fail(409, 'E_CROSS_DEVICE', '所选账号不在上传该视频的电脑上，请在同一台电脑上上传并发布，或在本机重新上传');
         }
-        if (!env.RELAY) return fail(409, 'E_CROSS_DEVICE', '云端未配置 R2 临时中转');
+        if (!env.RELAY) return fail(409, 'E_CROSS_DEVICE', '所选账号不在上传该视频的电脑上，请在同一台电脑上上传并发布');
       }
       const options = normalizeBatchOptions(body);
       const now = nowIso();
@@ -902,6 +966,8 @@ function jobView(j: any) {
     resultUrl: j.result_url || '',
     errorCode: j.error_code || '',
     errorMessage: j.error_message || '',
+    publishAt: j.publish_at || null,
+    planId: j.plan_id || null,
     createdAt: j.created_at,
     startedAt: j.started_at,
     finishedAt: j.finished_at,

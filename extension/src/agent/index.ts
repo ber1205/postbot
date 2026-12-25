@@ -97,6 +97,43 @@ export function startAgent() {
       }
       return false;
     });
+    // 页面 CSP 严格（如 TikTok/YouTube）时，发布器通过长连接由后台拉取视频再分片回传
+    chrome.runtime.onConnect.addListener((port) => {
+      if (port.name !== 'streamx-media') return;
+      let aborted = false;
+      port.onDisconnect.addListener(() => {
+        aborted = true;
+      });
+      port.onMessage.addListener((msg) => {
+        if (msg?.type !== 'FETCH') return;
+        const url = String(msg.url || '');
+        if (!/^https?:\/\//i.test(url)) {
+          port.postMessage({ type: 'ERROR', message: 'E_VIDEO_FETCH:invalid-url' });
+          return;
+        }
+        void (async () => {
+          try {
+            const res = await fetch(url, { cache: 'no-store' });
+            if (!res.ok) throw new Error(`E_VIDEO_FETCH:${res.status}`);
+            const buf = new Uint8Array(await res.arrayBuffer());
+            const chunk = 1024 * 1024;
+            for (let off = 0; off < buf.length; off += chunk) {
+              if (aborted) return;
+              const part = buf.subarray(off, Math.min(buf.length, off + chunk));
+              let binary = '';
+              for (let i = 0; i < part.length; i += 0x8000) {
+                binary += String.fromCharCode(...part.subarray(i, i + 0x8000));
+              }
+              port.postMessage({ type: 'CHUNK', data: btoa(binary) });
+              await new Promise((resolve) => setTimeout(resolve, 0));
+            }
+            if (!aborted) port.postMessage({ type: 'DONE', size: buf.length });
+          } catch (error: any) {
+            if (!aborted) port.postMessage({ type: 'ERROR', message: String(error?.message || error) });
+          }
+        })();
+      });
+    });
   } catch {
     /* ignore */
   }
