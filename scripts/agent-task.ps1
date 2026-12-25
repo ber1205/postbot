@@ -3,7 +3,8 @@ $ErrorActionPreference = 'Continue'
 
 $repo = Split-Path -Parent $PSScriptRoot
 $agentDir = Join-Path $repo 'apps\agent'
-$logDir = Join-Path $env:LOCALAPPDATA 'StreamX\logs'
+if (-not $env:STREAMX_DATA_DIR) { $env:STREAMX_DATA_DIR = Join-Path $env:LOCALAPPDATA 'StreamX' }
+$logDir = Join-Path $env:STREAMX_DATA_DIR 'logs'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $logFile = Join-Path $logDir 'agent-task.log'
 
