@@ -30,21 +30,22 @@ export async function instagramPublish(ctx: any): Promise<any> {
       return null;
     }
   };
-  /** 只接受“新建帖子”弹窗内的文件输入框，避免误用首页其它隐藏上传控件导致选了文件却无反应 */
+  /** 只选择支持视频的输入框（优先弹窗内），避免误用图片专用控件导致选了视频却无反应 */
   const anyFileInput = (): HTMLInputElement | null => {
     const selector = sel.fileInput || 'input[type=file]';
     try {
       const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter((d) =>
         visible(d)
       ) as HTMLElement[];
-      if (!dialogs.length) return null;
+      const all = Array.from(document.querySelectorAll(selector)) as HTMLInputElement[];
+      const isVideo = (el: HTMLInputElement) => /video|mp4/i.test(el.accept || '');
       for (const dialog of dialogs) {
-        const list = Array.from(dialog.querySelectorAll(selector)) as HTMLInputElement[];
-        const video = list.find((el) => /video|mp4/i.test(el.accept || ''));
-        if (video) return video;
-        if (list.length) return list[0];
+        const inDialog = Array.from(dialog.querySelectorAll('input[type=file]')) as HTMLInputElement[];
+        const v = inDialog.find(isVideo);
+        if (v) return v;
       }
-      return null;
+      // IG 新建弹窗打开后上传控件有时挂载在 portal/页面根部，按视频 accept 全局查找
+      return all.find(isVideo) || null;
     } catch {
       return null;
     }
