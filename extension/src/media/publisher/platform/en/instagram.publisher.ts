@@ -112,7 +112,67 @@ export async function instagramPublish(ctx: any): Promise<any> {
     await sleep(400);
     log(`已填写文案，长度 ${value.length}`);
   };
-  const toFile = async (url: string, name: string, type: string) => {
+  /** 页面内直接拉取本机/云端大文件容易受页面 CSP 与网络波动影响，优先由扩展后台代取 */
+  const toFile = async (url: string, name: string, type: string): Promise<File> => {
+    const ext = (globalThis as any).chrome;
+    if (ext?.runtime?.connect) {
+      return new Promise<File>((resolve, reject) => {
+        const port = ext.runtime.connect({ name: 'streamx-media' });
+        const parts: Uint8Array[] = [];
+        let total = 0;
+        let settled = false;
+        const finish = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          try {
+            port.disconnect();
+          } catch {
+            /* ignore */
+          }
+          fn();
+        };
+        const timer = setTimeout(
+          () =>
+            finish(() =>
+              reject(Object.assign(new Error('E_VIDEO_FETCH:TIMEOUT'), { code: 'E_VIDEO_FETCH' }))
+            ),
+          180000
+        );
+        port.onMessage.addListener((msg: any) => {
+          if (settled || !msg) return;
+          if (msg.type === 'CHUNK') {
+            const bin = atob(msg.data);
+            const arr = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i += 1) arr[i] = bin.charCodeAt(i);
+            parts.push(arr);
+            total += arr.length;
+          } else if (msg.type === 'DONE') {
+            finish(() => {
+              const out = new Uint8Array(total);
+              let off = 0;
+              for (const p of parts) {
+                out.set(p, off);
+                off += p.length;
+              }
+              resolve(new File([out], name, { type }));
+            });
+          } else if (msg.type === 'ERROR') {
+            finish(() =>
+              reject(
+                Object.assign(new Error(msg.message || 'E_VIDEO_FETCH'), { code: 'E_VIDEO_FETCH' })
+              )
+            );
+          }
+        });
+        port.onDisconnect.addListener(() =>
+          finish(() =>
+            reject(Object.assign(new Error('E_VIDEO_FETCH:PORT_CLOSED'), { code: 'E_VIDEO_FETCH' }))
+          )
+        );
+        port.postMessage({ type: 'FETCH', url });
+      });
+    }
     const res = await fetch(url);
     if (!res.ok) throw Object.assign(new Error(`E_VIDEO_FETCH:${res.status}`), { code: 'E_VIDEO_FETCH' });
     const blob = await res.blob();
@@ -164,7 +224,16 @@ export async function instagramPublish(ctx: any): Promise<any> {
 
     const video = await toFile(ctx.videoUrl, `${ctx.title || 'video'}.mp4`, 'video/mp4');
     log(`视频已获取 ${(video.size / 1024 / 1024).toFixed(1)} MB`);
+    // 拉取视频耗时较长，弹窗可能已重渲染导致旧 input 脱离文档，注入前必须重新获取
+    const liveInput = anyFileInput();
+    if (liveInput) {
+      input = liveInput;
+      log(`已确认弹窗内文件输入框（accept=${(liveInput.accept || '*').slice(0, 30)}）`);
+    } else {
+      log('警告：未找到弹窗内文件输入框，沿用先前定位到的控件');
+    }
     assign(input as HTMLInputElement, video);
+    log('已注入视频文件，等待进入裁剪/编辑步骤');
 
     // 上传后流程：可能先弹出 Reels 说明（点确定），再经过 裁剪 -> 编辑 -> 配文（持续点 继续/下一步）
     for (let step = 0; step < 6; step += 1) {
