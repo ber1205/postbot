@@ -200,11 +200,73 @@ export async function xPublish(ctx: any): Promise<any> {
     const fileInput = await waitFor(() => query('fileInput', true), 20000, 'fileInput') as HTMLInputElement;
 
     log('开始拉取本地视频');
-    const response = await fetch(ctx.videoUrl);
-    if (!response.ok) {
-      throw Object.assign(new Error(`E_VIDEO_FETCH:${response.status}`), { code: 'E_VIDEO_FETCH' });
+    const ext = (globalThis as any).chrome;
+    let blob: Blob;
+    if (ext?.runtime?.connect) {
+      // 通过扩展后台代取视频（不受页面 CSP/混合内容影响，统一走云端 https 中转地址）
+      blob = await new Promise<Blob>((resolve, reject) => {
+        const port = ext.runtime.connect({ name: 'streamx-media' });
+        const parts: Uint8Array[] = [];
+        let total = 0;
+        let settled = false;
+        const finish = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          try {
+            port.disconnect();
+          } catch {
+            /* ignore */
+          }
+          fn();
+        };
+        const timer = setTimeout(
+          () =>
+            finish(() =>
+              reject(Object.assign(new Error('E_VIDEO_FETCH:TIMEOUT'), { code: 'E_VIDEO_FETCH' }))
+            ),
+          180000
+        );
+        port.onMessage.addListener((msg: any) => {
+          if (settled || !msg) return;
+          if (msg.type === 'CHUNK') {
+            const bin = atob(msg.data);
+            const arr = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i += 1) arr[i] = bin.charCodeAt(i);
+            parts.push(arr);
+            total += arr.length;
+          } else if (msg.type === 'DONE') {
+            finish(() => {
+              const out = new Uint8Array(total);
+              let off = 0;
+              for (const p of parts) {
+                out.set(p, off);
+                off += p.length;
+              }
+              resolve(new Blob([out], { type: 'video/mp4' }));
+            });
+          } else if (msg.type === 'ERROR') {
+            finish(() =>
+              reject(
+                Object.assign(new Error(msg.message || 'E_VIDEO_FETCH'), { code: 'E_VIDEO_FETCH' })
+              )
+            );
+          }
+        });
+        port.onDisconnect.addListener(() =>
+          finish(() =>
+            reject(Object.assign(new Error('E_VIDEO_FETCH:PORT_CLOSED'), { code: 'E_VIDEO_FETCH' }))
+          )
+        );
+        port.postMessage({ type: 'FETCH', url: ctx.videoUrl });
+      });
+    } else {
+      const response = await fetch(ctx.videoUrl);
+      if (!response.ok) {
+        throw Object.assign(new Error(`E_VIDEO_FETCH:${response.status}`), { code: 'E_VIDEO_FETCH' });
+      }
+      blob = await response.blob();
     }
-    const blob = await response.blob();
     if (blob.size > maxVideoBytes) {
       return result('FAILED', {
         errorCode: 'E_FILE_TOO_LARGE',
