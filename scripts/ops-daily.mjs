@@ -185,58 +185,62 @@ async function morningRun() {
   await login();
 
   if (config.generatePlans !== false) {
-    const [accRes, contentRes, planRes] = await Promise.all([api('/api/accounts'), api('/api/contents'), api('/api/plans')]);
+    const [accRes, contentRes, sessionRes] = await Promise.all([api('/api/accounts'), api('/api/contents'), api('/api/sessions')]);
     const accounts = accRes.accounts || [];
     const contents = contentRes.contents || [];
-    const existing = planRes.plans || [];
+    const existingSessions = sessionRes.sessions || [];
     const rules = [...(config.languages || [])].sort(
       (a, b) => PRIORITY.indexOf(a.code) - PRIORITY.indexOf(b.code)
     );
+    const activeSessionStatuses = ['PREVIEWED', 'APPROVED', 'RUNNING', 'PAUSED'];
     for (const rule of rules) {
       if (rule.enabled === false) continue;
       const lang = rule.code;
       const eligible = pickAccounts(accounts, rule);
-      const idempotencyKey = `daily-${date}-${lang}`;
-      const already = existing.find((p) => p.status === 'ACTIVE' && p.config && p.config.idempotencyKey === idempotencyKey);
-      const record = { language: lang, label: LANG_LABELS[lang] || lang, accounts: eligible.map((a) => a.label || a.id), status: '', planId: '', tasks: 0, message: '' };
+      const record = { language: lang, label: LANG_LABELS[lang] || lang, accounts: eligible.map((a) => a.label || a.id), status: '', sessionId: '', tasks: 0, materialized: 0, message: '' };
       try {
-        if (!eligible.length) {
-          record.status = 'SKIPPED';
-          record.message = `没有在线且标记「${LANG_LABELS[lang] || lang}」的账号`;
+        const dup = existingSessions.find(
+          (s) =>
+            activeSessionStatuses.includes(String(s.status || '')) &&
+            s.request &&
+            s.request.startDate === date &&
+            Array.isArray(s.request.languages) &&
+            s.request.languages.some((l) => (typeof l === 'string' ? l : l?.code) === lang)
+        );
+        if (dup) {
+          record.status = 'EXISTS';
+          record.sessionId = dup.id || '';
+          record.message = `当日该语种已有进行中的发布会话（${dup.status}）`;
           outcome.plans.push(record);
-          log(`  ${lang}：跳过（${record.message}）`);
+          log(`  ${lang}：已存在会话 ${record.sessionId}（${dup.status}），跳过`);
           continue;
         }
-        const payload = {
-          name: `每日${LANG_LABELS[lang] || lang} ${date}`,
-          language: lang,
-          mode: rule.mode === 'cross' ? 'cross' : 'full_matrix',
+        // v1.4：统一走发布会话流程（preview 只读预演 → create → approve → launch 物化）
+        const body = {
           startDate: date,
-          minPerDay: Number(rule.minPerDay || config.minPerDay || 3),
-          maxPerDay: Number(rule.maxPerDay || config.maxPerDay || 5),
-          minGapMinutes: Number(rule.minGapMinutes || config.minGapMinutes || 90),
-          dailyDramas: Number(rule.dailyDramas || 2),
-          assetsPerDrama: Number(rule.assetsPerDrama || 5),
-          copiesPerContent: Number(rule.copiesPerContent || 2),
-          timezone: config.timezone,
-          accountIds: eligible.map((a) => a.id),
-          contentIds: Array.isArray(rule.contentIds) && rule.contentIds.length ? rule.contentIds : [],
-          autoSelect: true,
-          allowMissingPromo: false,
+          planDays: 1,
+          dramasPerDay: Number(rule.dailyDramas || config.dailyDramas || 2),
+          languages: [lang],
+          makeupDramas: 0,
         };
-        const preview = await api('/api/plans/preview', { method: 'POST', body: payload });
-        const created = await api('/api/plans', { method: 'POST', body: { ...payload, idempotencyKey } });
-        record.planId = created.plan?.id || '';
-        record.tasks = created.plan?.stats?.taskCount ?? created.items?.length ?? preview.preview?.summary?.taskCount ?? 0;
-        record.status = created.duplicate ? 'EXISTS' : 'CREATED';
-        if (config.materialize !== false && record.planId && created.plan?.status === 'ACTIVE') {
-          try {
-            const mat = await api(`/api/plans/${encodeURIComponent(record.planId)}/materialize`, { method: 'POST' });
-            outcome.materialized += mat.materialized || 0;
-            record.materialized = mat.materialized || 0;
-          } catch (error) {
-            record.message = `物化失败：${error.message}`;
-          }
+        const preview = await api('/api/sessions/preview', { method: 'POST', body });
+        const blockers = preview.blockers || [];
+        record.tasks = preview.plan?.items?.length || 0;
+        if (blockers.length) {
+          record.status = 'BLOCKED';
+          record.message = blockers.map((b) => `${b.code || ''} ${b.message || ''}`.trim()).join('；');
+          outcome.errors.push({ language: lang, message: record.message });
+        } else if (config.materialize === false) {
+          record.status = 'PREVIEWED';
+        } else {
+          const created = await api('/api/sessions', { method: 'POST', body: { ...body, previewHash: preview.previewHash } });
+          record.sessionId = created.session?.id || '';
+          record.tasks = created.session?.preview?.plan?.items?.length || preview.plan?.items?.length || 0;
+          await api(`/api/sessions/${encodeURIComponent(record.sessionId)}/approve`, { method: 'POST', body: { makeupDramas: 0 } });
+          const launched = await api(`/api/sessions/${encodeURIComponent(record.sessionId)}/launch`, { method: 'POST', body: {} });
+          record.materialized = Number(launched.materializedJobs || 0);
+          outcome.materialized += record.materialized;
+          record.status = 'CREATED';
         }
       } catch (error) {
         record.status = 'BLOCKED';
@@ -244,7 +248,7 @@ async function morningRun() {
         outcome.errors.push({ language: lang, message: record.message });
       }
       outcome.plans.push(record);
-      log(`  ${lang}：${record.status} ${record.planId || ''} 任务 ${record.tasks} ${record.message ? '· ' + record.message : ''}`);
+      log(`  ${lang}：${record.status} ${record.sessionId || ''} 任务 ${record.tasks} ${record.materialized ? `已物化 ${record.materialized} ` : ''}${record.message ? '· ' + record.message : ''}`);
     }
     if (!contents.length) log('提示：控制台暂无素材，请先导入或上传视频');
   }

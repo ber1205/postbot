@@ -11,6 +11,8 @@ import { handleAuth } from './api-auth';
 import { handleConsoleApi } from './api-console';
 import { handleAgentApi, recoverStale, serveRelayMedia } from './api-agent';
 import { materializePlans } from './planner';
+import { finalizeDoneSessions } from './sessions-engine';
+import { sweepMissedAtTimeJobs, sweepMissedNativeJobs } from './schedule';
 import { json } from './util';
 
 export { Room } from './room';
@@ -78,6 +80,13 @@ export default {
     await ensureSchema(env);
     const now = new Date().toISOString();
     const nowMs = Date.now();
+    const runId = `cron_${nowMs}_${Math.random().toString(36).slice(2, 8)}`;
+    let materializedCount = 0;
+    const tickErrors: string[] = [];
+    await env.DB.prepare(`INSERT INTO cron_runs (id, started_at, status) VALUES (?, ?, 'RUNNING')`)
+      .bind(runId, now)
+      .run()
+      .catch(() => undefined);
 
     // 过期会话、配对码、绑定会话
     await env.DB.prepare(`DELETE FROM sessions WHERE expires_at <= ?`).bind(now).run().catch(() => undefined);
@@ -112,7 +121,7 @@ export default {
       .catch(() => undefined);
 
     // 处理租约过期的任务/绑定/检测
-    const owners = (await env.DB.prepare(`SELECT DISTINCT owner_id FROM users`).all<{ owner_id: string }>()).results || [];
+    const owners = (await env.DB.prepare(`SELECT DISTINCT id AS owner_id FROM users`).all<{ owner_id: string }>()).results || [];
     for (const row of owners) {
       if (row.owner_id) await recoverStale(env, row.owner_id);
     }
@@ -120,32 +129,79 @@ export default {
     // 发布计划滚动物化：把未来 24 小时内到上传时间的计划项生成批次与任务（幂等）
     try {
       const result = await materializePlans(env);
-      if (result.materialized > 0) console.log(`[scheduled] materialized plan items: ${result.materialized}`);
-    } catch (error) {
+      materializedCount = Number(result.materialized) || 0;
+      console.log(`[scheduled] materializePlans tick: materialized=${result.materialized} skipped=${result.skipped} missed=${result.missed}`);
+    } catch (error: any) {
+      tickErrors.push(`materialize: ${error?.message || error}`);
       console.warn('[scheduled] materializePlans failed', error);
+    }
+
+    // Phase 2：已过计划发布时间的 PENDING 原生排期任务不再领取，统一标记失败
+    try {
+      const swept = await sweepMissedNativeJobs(env);
+      if (swept.failed > 0) console.log(`[scheduled] missed native jobs marked failed: ${swept.failed}`);
+    } catch (error) {
+      console.warn('[scheduled] sweepMissedNativeJobs failed', error);
+    }
+
+    // FIX-08：at_time 任务超过 15 分钟宽限仍未领取 → NEEDS_MANUAL / E_AT_TIME_LATE，不自动补发
+    try {
+      const sweptAt = await sweepMissedAtTimeJobs(env);
+      if (sweptAt.missed > 0) console.log(`[scheduled] missed at_time jobs marked NEEDS_MANUAL/E_AT_TIME_LATE: ${sweptAt.missed}`);
+    } catch (error) {
+      tickErrors.push(`sweepAtTime: ${(error as any)?.message || error}`);
+      console.warn('[scheduled] sweepMissedAtTimeJobs failed', error);
+    }
+
+    // v1.6：RUNNING 会话收尾（全部计划项终态后转 COMPLETED / PARTIAL / FAILED）
+    try {
+      await finalizeDoneSessions(env);
+    } catch (error) {
+      console.warn('[scheduled] finalizeDoneSessions failed', error);
     }
 
     // 过期的 R2 中转文件清理（如启用）
     if (env.RELAY) {
       try {
         const stale = (await env.DB.prepare(
-          `SELECT content_id FROM contents WHERE relay_status IN ('UPLOADING','READY','FAILED') AND updated_at <= ? LIMIT 20`
+          `SELECT id FROM contents WHERE relay_status IN ('UPLOADING','READY','FAILED') AND updated_at <= ? LIMIT 20`
         )
           .bind(new Date(nowMs - 24 * 60 * 60 * 1000).toISOString())
-          .all<{ content_id: string }>()).results || [];
+          .all<{ id: string }>()).results || [];
         for (const row of stale) {
-          const listed = await env.RELAY.list({ prefix: `relay/${row.content_id}/` });
+          const listed = await env.RELAY.list({ prefix: `relay/${row.id}/` });
           for (const obj of listed.objects) await env.RELAY.delete(obj.key).catch(() => undefined);
           await env.DB.prepare(
             `UPDATE contents SET relay_status = 'DELETED', relay_chunks = 0, updated_at = ? WHERE id = ?`
           )
-            .bind(now, row.content_id)
+            .bind(now, row.id)
             .run()
             .catch(() => undefined);
         }
-      } catch (error) {
+      } catch (error: any) {
+        tickErrors.push(`relay: ${error?.message || error}`);
         console.warn('[scheduled] relay cleanup failed', error);
       }
     }
+
+    // cron 心跳：记录每次 tick 终态（保留 7 天），供 overview/系统页健康展示与告警
+    await env.DB.prepare(
+      `UPDATE cron_runs SET finished_at = ?, status = ?, materialized = ?, failed = ?, error = ?, duration_ms = ? WHERE id = ?`
+    )
+      .bind(
+        new Date().toISOString(),
+        tickErrors.length ? 'ERROR' : 'OK',
+        materializedCount,
+        tickErrors.length,
+        tickErrors.length ? tickErrors.join(' | ').slice(0, 500) : null,
+        Date.now() - nowMs,
+        runId
+      )
+      .run()
+      .catch(() => undefined);
+    await env.DB.prepare(`DELETE FROM cron_runs WHERE started_at <= ?`)
+      .bind(new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString())
+      .run()
+      .catch(() => undefined);
   },
 };

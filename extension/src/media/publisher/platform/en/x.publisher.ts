@@ -224,9 +224,9 @@ export async function xPublish(ctx: any): Promise<any> {
         const timer = setTimeout(
           () =>
             finish(() =>
-              reject(Object.assign(new Error('E_VIDEO_FETCH:TIMEOUT'), { code: 'E_VIDEO_FETCH' }))
+              reject(Object.assign(new Error('E_MEDIA_TIMEOUT'), { code: 'E_MEDIA_TIMEOUT' }))
             ),
-          180000
+          300000
         );
         port.onMessage.addListener((msg: any) => {
           if (settled || !msg) return;
@@ -259,7 +259,7 @@ export async function xPublish(ctx: any): Promise<any> {
             reject(Object.assign(new Error('E_VIDEO_FETCH:PORT_CLOSED'), { code: 'E_VIDEO_FETCH' }))
           )
         );
-        port.postMessage({ type: 'FETCH', url: ctx.videoUrl });
+        port.postMessage({ type: 'FETCH', url: ctx.videoUrl, timeoutMs: 300000, retries: 1 });
       });
     } else {
       const response = await fetch(ctx.videoUrl);
@@ -392,6 +392,56 @@ export async function xPublish(ctx: any): Promise<any> {
     return result(code === 'E_SELECTOR' ? 'NEEDS_MANUAL' : 'FAILED', {
       errorCode: code,
       errorMessage: String(error?.message || error),
+    });
+  }
+}
+
+/** 发布后回读：在 X 主页/时间线确认刚发布的帖子真实存在（正文匹配），回读一致才算成功 */
+export async function xVerify(ctx: any): Promise<any> {
+  const logs: string[] = [];
+  const log = (m: string) => logs.push(`${new Date().toISOString()} ${m}`);
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const out = (status: string, extra: Record<string, any> = {}) => ({ status, logs, ...extra });
+  const norm = (s: any) => String(s || '').replace(/\s+/g, '');
+  const rawText = String(ctx?.options?.xText || ctx?.title || ctx?.description || '');
+  const needles = [norm(rawText).slice(0, 12), norm(ctx?.title).slice(0, 12)].filter((s) => s.length >= 4);
+  try {
+    log(`开始回读 X 时间线：${location.href}`);
+    const start = Date.now();
+    let sawTimeline = false;
+    while (Date.now() < start + 45000) {
+      if (/\/i\/flow\/login|\/login/i.test(location.pathname) || document.querySelector('input[name="text"][autocomplete="username"]')) {
+        log('回读时发现登录页/会话失效');
+        return out('NEEDS_LOGIN', { errorCode: 'E_ACCOUNT_OFFLINE', errorMessage: 'X 未登录或会话已失效，无法回读确认' });
+      }
+      const articles = Array.from(document.querySelectorAll('article[data-testid="tweet"], article')) as HTMLElement[];
+      if (articles.length) sawTimeline = true;
+      for (const el of articles) {
+        const text = norm(el.innerText);
+        if (!text || !needles.some((n) => text.includes(n))) continue;
+        const link = el.querySelector('a[href*="/status/"]') as HTMLAnchorElement | null;
+        const url = link ? new URL(link.getAttribute('href') || '', location.origin).href.split('?')[0] : location.href.split('?')[0];
+        log(`回读匹配到已发布帖子：${url}`);
+        return out('SUCCESS', { resultUrl: url, message: '发布成功，回读确认 X 时间线已出现该帖子' });
+      }
+      await sleep(1200);
+    }
+    if (sawTimeline) {
+      return out('NEEDS_MANUAL', {
+        errorCode: 'E_READBACK_MISMATCH',
+        errorMessage: 'X 回读未在时间线找到匹配帖子，未确认发布成功，请人工核对（素材未清理）',
+        message: '回读未匹配',
+      });
+    }
+    return out('UNVERIFIED', {
+      errorCode: 'E_READBACK_UNCONFIRMED',
+      errorMessage: 'X 回读页面未加载出时间线，请人工核对',
+      message: '回读页面未就绪',
+    });
+  } catch (error: any) {
+    return out('UNVERIFIED', {
+      errorCode: 'E_READBACK_ERROR',
+      errorMessage: `X 回读异常：${String(error?.message || error).slice(0, 160)}`,
     });
   }
 }

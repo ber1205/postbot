@@ -107,6 +107,133 @@ CREATE INDEX IF NOT EXISTS idx_accounts_owner ON accounts(owner_id, platform);
 CREATE INDEX IF NOT EXISTS idx_accounts_device ON accounts(device_id, status);
 CREATE INDEX IF NOT EXISTS idx_accounts_device_platform_target ON accounts(device_id, platform, target_id);
 
+CREATE TABLE IF NOT EXISTS account_matrix_slots (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  language TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  matrix_label TEXT NOT NULL,
+  account_id TEXT,
+  account_key TEXT NOT NULL,
+  clips_per_drama INTEGER NOT NULL DEFAULT 2,
+  state TEXT NOT NULL DEFAULT 'UNBOUND',
+  screenshot_red INTEGER NOT NULL DEFAULT 0,
+  account_label TEXT,
+  account_status TEXT,
+  review_note TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(owner_id, language, platform, matrix_label)
+);
+CREATE INDEX IF NOT EXISTS idx_account_matrix_owner ON account_matrix_slots(owner_id, language, platform);
+
+CREATE TABLE IF NOT EXISTS publish_sessions (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'PREVIEWED',
+  timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+  request_json TEXT NOT NULL DEFAULT '{}',
+  preview_json TEXT NOT NULL DEFAULT '{}',
+  report_json TEXT NOT NULL DEFAULT '{}',
+  makeup_choice INTEGER,
+  plan_ids_json TEXT NOT NULL DEFAULT '[]',
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  approved_at TEXT,
+  started_at TEXT,
+  finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_publish_sessions_owner ON publish_sessions(owner_id, created_at);
+
+CREATE TABLE IF NOT EXISTS session_events (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  event TEXT NOT NULL,
+  detail_json TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_events_session ON session_events(session_id, created_at);
+
+CREATE TABLE IF NOT EXISTS account_quota_ledger (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  local_date TEXT NOT NULL,
+  base_dramas INTEGER NOT NULL DEFAULT 2,
+  granted_dramas INTEGER NOT NULL DEFAULT 0,
+  max_dramas INTEGER NOT NULL DEFAULT 4,
+  used_dramas INTEGER NOT NULL DEFAULT 0,
+  used_clips INTEGER NOT NULL DEFAULT 0,
+  backlog_dramas INTEGER NOT NULL DEFAULT 0,
+  backlog_clips INTEGER NOT NULL DEFAULT 0,
+  reserved_dramas INTEGER NOT NULL DEFAULT 0,
+  reserved_clips INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  UNIQUE(owner_id, account_id, local_date)
+);
+CREATE INDEX IF NOT EXISTS idx_quota_ledger_owner ON account_quota_ledger(owner_id, local_date);
+
+CREATE TABLE IF NOT EXISTS quota_makeup_requests (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  requested_dramas INTEGER NOT NULL DEFAULT 0,
+  granted_dramas INTEGER NOT NULL DEFAULT 0,
+  decision TEXT NOT NULL DEFAULT 'PENDING',
+  decided_at TEXT,
+  expires_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_makeup_requests_session ON quota_makeup_requests(session_id);
+
+CREATE TABLE IF NOT EXISTS platform_schedule_policy (
+  owner_id TEXT NOT NULL DEFAULT '',
+  platform TEXT NOT NULL,
+  supports_native_schedule INTEGER NOT NULL DEFAULT 0,
+  max_horizon_days INTEGER,
+  min_lead_minutes INTEGER,
+  safety_margin_days INTEGER NOT NULL DEFAULT 1,
+  verified_at TEXT,
+  notes TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (owner_id, platform)
+);
+
+CREATE TABLE IF NOT EXISTS schedule_slots (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  plan_id TEXT,
+  plan_item_id TEXT,
+  job_id TEXT,
+  account_id TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  language TEXT,
+  matrix_label TEXT,
+  slot_date TEXT NOT NULL,
+  slot_index INTEGER NOT NULL,
+  slot_time TEXT,
+  publish_at TEXT NOT NULL,
+  native_schedule INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'PLANNED',
+  drama_key TEXT,
+  content_id TEXT,
+  content_title TEXT,
+  title TEXT,
+  error TEXT,
+  verified_at TEXT,
+  scheduled_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(owner_id, account_id, slot_date, slot_index)
+);
+CREATE INDEX IF NOT EXISTS idx_schedule_slots_session ON schedule_slots(session_id, slot_date);
+CREATE INDEX IF NOT EXISTS idx_schedule_slots_owner_date ON schedule_slots(owner_id, slot_date);
+
 CREATE TABLE IF NOT EXISTS bind_sessions (
   id TEXT PRIMARY KEY,
   owner_id TEXT NOT NULL,
@@ -336,18 +463,42 @@ CREATE TABLE IF NOT EXISTS publish_records (
 );
 CREATE INDEX IF NOT EXISTS idx_publish_records_owner ON publish_records(owner_id, finished_at);
 CREATE INDEX IF NOT EXISTS idx_publish_records_content ON publish_records(content_id);
+
+CREATE TABLE IF NOT EXISTS quota_topups (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  date TEXT NOT NULL,
+  language TEXT NOT NULL,
+  extra_dramas INTEGER NOT NULL DEFAULT 1,
+  plan_id TEXT,
+  response_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  UNIQUE(owner_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_quota_topups_owner_date ON quota_topups(owner_id, date);
+
+CREATE TABLE IF NOT EXISTS cron_runs (
+  id TEXT PRIMARY KEY,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  status TEXT NOT NULL DEFAULT 'RUNNING',
+  materialized INTEGER NOT NULL DEFAULT 0,
+  failed INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  duration_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_cron_runs_started ON cron_runs(started_at);
 `;
 
-let readyPromise: Promise<void> | null = null;
+// 注意：不能缓存跨请求的 Promise（Workers 会报“promise created by a request that has since ended”），
+// 只缓存“已完成”布尔标记；冷启动并发请求各自执行幂等 DDL。
+let schemaReady = false;
 
-export function ensureSchema(env: Env): Promise<void> {
-  if (!readyPromise) {
-    readyPromise = initSchema(env).catch((error) => {
-      readyPromise = null;
-      throw error;
-    });
-  }
-  return readyPromise;
+export async function ensureSchema(env: Env): Promise<void> {
+  if (schemaReady) return;
+  await initSchema(env);
+  schemaReady = true;
 }
 
 async function initSchema(env: Env): Promise<void> {
@@ -386,6 +537,20 @@ async function initSchema(env: Env): Promise<void> {
   await ensureColumn(env, 'contents', 'attribution_ready', 'INTEGER NOT NULL DEFAULT 1');
   await ensureColumn(env, 'jobs', 'publish_at', 'TEXT');
   await ensureColumn(env, 'jobs', 'plan_id', 'TEXT');
+  await ensureColumn(env, 'plans', 'session_id', 'TEXT');
+  await ensureColumn(env, 'jobs', 'session_id', 'TEXT');
+  await ensureColumn(env, 'plan_items', 'quota_kind', "TEXT NOT NULL DEFAULT 'base'");
+  await ensureColumn(env, 'plan_items', 'schedule_slot_id', 'TEXT');
+  await ensureColumn(env, 'account_quota_ledger', 'reserved_dramas', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn(env, 'account_quota_ledger', 'reserved_clips', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn(env, 'schedule_slots', 'visibility', 'TEXT');
+  await ensureColumn(env, 'jobs', 'cancel_requested', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn(env, 'jobs', 'cancel_requested_at', 'TEXT');
+  await ensureColumn(env, 'jobs', 'archived_at', 'TEXT');
+  await ensureColumn(env, 'publish_sessions', 'archived_at', 'TEXT');
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_plans_session ON plans(session_id)`).run().catch(() => undefined);
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_schedule_slots_item ON schedule_slots(plan_item_id)`).run().catch(() => undefined);
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_jobs_session ON jobs(session_id)`).run().catch(() => undefined);
   await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_jobs_plan ON jobs(plan_id, publish_at)`).run().catch(() => undefined);
   await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_plan_items_owner ON plan_items(owner_id, publish_at)`).run().catch(() => undefined);
 

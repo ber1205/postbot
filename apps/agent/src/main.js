@@ -29,6 +29,7 @@ import {
 import { contentPublicView, ensureContentAvailable, uploadRelay } from './media.js';
 import { buildCopySnapshot } from './copy.js';
 import { runCleanupSweep, assertSystemHealthy, runSelfCheck } from './cleanup.js';
+import { startKeepAwake, stopKeepAwake, keepAwakeStatus } from './keepAwake.js';
 import { verifyPromoLink } from './linkHealth.js';
 import { createServer } from './server.js';
 
@@ -119,6 +120,17 @@ export class Agent {
 
   /* ---------- 状态载荷 ---------- */
 
+  autoPauseStatus() {
+    const cached = this._storageCache?.value?.autoPause;
+    const stored = this.store.state.autoPause;
+    const base = cached || stored || { paused: false, reasons: [], at: null };
+    return {
+      paused: Boolean(base.paused),
+      reasons: Array.isArray(base.reasons) ? base.reasons : [],
+      at: base.at || null,
+    };
+  }
+
   healthPayload() {
     return {
       ok: true,
@@ -132,6 +144,9 @@ export class Agent {
       chrome: chromeHealth(this.store),
       extension: extensionHealth(this.store),
       installing: { ...this.installState },
+      keepAwake: keepAwakeStatus(),
+      autoPause: this.autoPauseStatus(),
+      offline: Boolean(this._cloudOffline),
       dataDir: this.store.dataDir,
     };
   }
@@ -201,6 +216,8 @@ export class Agent {
   startLoops() {
     if (this.loopsStarted) return;
     this.loopsStarted = true;
+    // 夜间韧性：后台循环启动即开启防休眠，避免无人值守时系统睡眠中断任务
+    startKeepAwake((message) => this.log(message));
     this.syncLoop().catch((error) => this.log(`syncLoop 异常退出：${error?.stack || error}`));
     this.heartbeatLoop().catch((error) => this.log(`heartbeatLoop 异常退出：${error?.stack || error}`));
     this.bindWatcher().catch((error) => this.log(`bindWatcher 异常退出：${error?.stack || error}`));
@@ -223,6 +240,7 @@ export class Agent {
         environments: envs.length,
         runningEnvironments: envs.filter((e) => e.running).length,
         contents: Object.keys(this.store.state.contents).length,
+        autoPause: this.autoPauseStatus(),
       },
     };
   }
@@ -235,6 +253,11 @@ export class Agent {
       }
       try {
         const res = await this.cloud.sync(this.syncInfo(), 40000);
+        if (this._cloudOffline) {
+          this._cloudOffline = false;
+          this._offlineStreak = 0;
+          this.log('云端连接已恢复，继续领取任务');
+        }
         if (res?.task) {
           this.dispatch(res.task);
         } else {
@@ -247,8 +270,18 @@ export class Agent {
           await sleep(3000);
           continue;
         }
-        if (error?.code !== 'E_TIMEOUT') this.log(`同步任务失败：${error?.message || error}`);
-        await sleep(5000);
+        this._offlineStreak = Number(this._offlineStreak || 0) + 1;
+        if (error?.code !== 'E_TIMEOUT') {
+          // 代理/网络抖动时降低日志噪音，退避重试；进行中任务的租约到期后由云端自动回收为 PENDING
+          if (this._offlineStreak === 1 || this._offlineStreak % 12 === 0) {
+            this.log(`同步任务失败（连续 ${this._offlineStreak} 次）：${error?.message || error}`);
+          }
+          if (this._offlineStreak >= 3 && !this._cloudOffline) {
+            this._cloudOffline = true;
+            this.log('云端连续不可达（疑似代理断线），进入离线退避重试，本机任务状态保持不丢');
+          }
+        }
+        await sleep(Math.min(30000, 5000 + this._offlineStreak * 1000));
       }
     }
   }
@@ -484,12 +517,29 @@ export class Agent {
     }
   }
 
+  async reportCancelledBeforeUpload(job) {
+    this.log(`任务 ${job.id} 在开始上传前收到停止请求，已按停止语义取消`);
+    await this.cloud
+      .jobStatus(job.id, {
+        status: 'CANCELLED',
+        step: '已按停止请求取消',
+        errorCode: 'E_STOP_REQUESTED',
+        errorMessage: '会话已请求停止，任务尚未开始上传，已取消',
+        leaseId: job.leaseId,
+      })
+      .catch(() => undefined);
+  }
+
   async dispatchJob(job) {
     if (!job || !job.id) return;
     if (this.jobTrackers.has(job.id)) return;
     this.log(
       `dispatchJob 进入：${job.id}（platform=${job.platform || '-'} env=${job.account?.envId || '-'} content=${job.content?.id || '-'}）`
     );
+    if (Number(job.cancelRequested || 0) === 1) {
+      await this.reportCancelledBeforeUpload(job);
+      return;
+    }
     try {
       await assertSystemHealthy(this, '发布任务');
     } catch (error) {
@@ -590,6 +640,17 @@ export class Agent {
       }
     }
 
+    // FIX-08：进入上传前做最后一次停止检查，避免已请求停止的会话启动新的上传
+    try {
+      const state = await this.cloud.jobState(job.id);
+      if (state?.cancelRequested || state?.status === 'CANCELLED') {
+        await this.reportCancelledBeforeUpload(job);
+        return;
+      }
+    } catch (error) {
+      this.log(`任务 ${job.id} 停止状态查询失败（继续执行）：${error?.message || error}`);
+    }
+
     const tracker = {
       jobId: job.id,
       batchId: job.batchId,
@@ -604,9 +665,38 @@ export class Agent {
     this.envs.markJobActive(env.envId, job.id);
     this.envs.touch(env);
 
-    let mediaUrl = `http://127.0.0.1:${this.port}/local/media/${encodeURIComponent(content.id)}`;
+    // 本机直取（默认）：扩展与 Agent 同机，直接走 127.0.0.1 的 Range+CORS 媒体服务，不再上传云端中转；
+    // 仅在跨设备远程内容或显式配置 mediaDelivery=relay 时才使用云端临时中转。
+    const localMediaUrl = `http://127.0.0.1:${this.port}/local/media/${encodeURIComponent(content.id)}`;
+    let mediaUrl = localMediaUrl;
+    const deliveryMode = String(process.env.STREAMX_MEDIA_DELIVERY || this.store.state.settings?.mediaDelivery || 'local').toLowerCase();
     try {
-      if (!content.remote) {
+      if (content.remote) {
+        mediaUrl = `${this.cloud.base}/api/media/relay/${encodeURIComponent(content.id)}`;
+      } else if (deliveryMode !== 'relay') {
+        const existing = this.store.state.contents?.[content.id];
+        const localPath = existing?.localPath || content.localPath || '';
+        const localReady = Boolean(localPath && fs.existsSync(localPath) && fs.statSync(localPath).size > 0);
+        if (localReady) {
+          this.log(`使用本机媒体直取：${content.id}`);
+        } else {
+          // 本地文件缺失时才回退云端中转（若中转准备失败则保持本机地址并让任务明确报错）
+          const existing2 = this.store.state.contents?.[content.id];
+          let relayReady = existing2?.relayStatus === 'READY';
+          if (relayReady) {
+            try {
+              await this.cloud.relayMeta(content.id);
+            } catch {
+              relayReady = false;
+            }
+          }
+          if (!relayReady) {
+            const uploaded = await uploadRelay(this, content.id);
+            this.log(`本机媒体文件缺失，已上传云端临时中转：${content.id}（${uploaded.chunks} 个分片）`);
+          }
+          mediaUrl = `${this.cloud.base}/api/media/relay/${encodeURIComponent(content.id)}`;
+        }
+      } else {
         const existing = this.store.state.contents?.[content.id];
         let relayReady = existing?.relayStatus === 'READY';
         if (relayReady) {
@@ -624,8 +714,26 @@ export class Agent {
       }
     } catch (error) {
       this.log(`云端中转准备失败，回退本机媒体地址：${error?.message || error}`);
+      mediaUrl = localMediaUrl;
     }
     const loginUrl = PLATFORM_LOGIN_URLS[job.platform] || '';
+    // FIX-08：先上报 OPENING 并确认未被停止（尚未进入上传，可安全取消），再下发扩展命令
+    const openingRes = await this.cloud
+      .jobStatus(job.id, {
+        status: 'OPENING',
+        progress: 2,
+        step: '打开浏览器环境',
+        message: '正在准备独立 Chrome 环境',
+        leaseId: job.leaseId,
+      })
+      .catch(() => null);
+    if (openingRes?.cancelled || openingRes?.status === 'CANCELLED') {
+      this.log(`任务 ${job.id} 在打开环境前收到停止请求，已取消且不再下发扩展命令`);
+      this.jobTrackers.delete(job.id);
+      this.envs.markJobDone(env.envId, job.id);
+      return;
+    }
+
     this.envs.enqueueCommand(env.envId, {
       type: 'JOB',
       envId: env.envId,
@@ -650,6 +758,7 @@ export class Agent {
           language: mergedContent.language || '',
           promoGoUrl: copySnapshot.promoGoUrl || '',
           promoLandingUrl: copySnapshot.promoLandingUrl || '',
+          coverUrl: `http://127.0.0.1:${this.port}/local/covers/${encodeURIComponent(content.id)}`,
         },
         account: {
           id: account.id,
@@ -676,15 +785,6 @@ export class Agent {
     });
 
     this.log(`开始发布任务 ${job.id}：${job.platform} → ${account.label || account.id}（环境 ${env.envId}）`);
-    await this.cloud
-      .jobStatus(job.id, {
-        status: 'OPENING',
-        progress: 2,
-        step: '打开浏览器环境',
-        message: '正在准备独立 Chrome 环境',
-        leaseId: job.leaseId,
-      })
-      .catch(() => undefined);
 
     try {
       await this.envs.ensureEnv({
@@ -768,6 +868,9 @@ export class Agent {
       resultUrl: body.resultUrl,
       errorCode: body.errorCode,
       errorMessage: body.errorMessage,
+      visibility: body.visibility,
+      scheduledAt: body.scheduledAt,
+      scheduleVerified: body.scheduleVerified,
       leaseId,
       copySnapshot: tracker?.copySnapshot || body.copySnapshot || undefined,
     };
@@ -802,8 +905,9 @@ export class Agent {
       }
       this.store.save();
       this.log(`任务 ${jobId} 结束：${status}${body.message ? `（${body.message}）` : ''}`);
-      if (status === 'SUCCESS' || status === 'FAILED' || status === 'UNVERIFIED') {
-        runCleanupSweep(this, { trigger: `terminal:${status}` }).catch((error) =>
+      // 发布后回读一致（SUCCESS）才触发清理；FAILED / UNVERIFIED / NEEDS_MANUAL 等其他终态一律不清理，保留素材待核对
+      if (status === 'SUCCESS') {
+        runCleanupSweep(this, { trigger: 'terminal:SUCCESS' }).catch((error) =>
           this.log(`终态后清理检查失败：${error?.message || error}`)
         );
       }
@@ -986,6 +1090,11 @@ export class Agent {
   shutdown() {
     this.stopping = true;
     try {
+      stopKeepAwake();
+    } catch {
+      /* ignore */
+    }
+    try {
       this.envs.closeAll();
     } catch {
       /* ignore */
@@ -993,7 +1102,11 @@ export class Agent {
   }
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+// STREAMX_NO_AUTOSTART 供夹具/单测引入 Agent 类时避免启动本地服务
+const isMain =
+  process.env.STREAMX_NO_AUTOSTART !== '1' &&
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 async function main() {
   const agent = new Agent();

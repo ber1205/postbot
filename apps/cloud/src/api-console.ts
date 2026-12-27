@@ -2,7 +2,13 @@ import { PLATFORMS, TARGET_TYPE, isPlatform } from '../../../packages/shared/ind
 import type { Env } from './env';
 import { getDeviceSettings, getSessionUser, notifyOwner, parseJsonSafe, realtimeEnabled, type SessionUser } from './context';
 import { ensureSchema, hashToken, newIdSafe } from './schema';
+import { isValidFacebookPageRow, isValidFacebookPageTarget, isValidFacebookTargetId } from './fb-target';
+
+const MIN_EXTENSION_VERSION = '2.2.10';
 import { handlePlans, normalizeLanguages, parseAccountLanguages } from './planner';
+import { computeReconcile, getMatrixView, seedMatrix } from './account-matrix';
+import { handleMaterials, handleQuota, handleSessions } from './sessions';
+import { handlePlatformPolicy } from './schedule';
 import {
   addMs,
   clampInt,
@@ -93,6 +99,111 @@ export async function refreshBatch(env: Env, batchId: string): Promise<any | nul
   return { ...batch, status, total_jobs: total, success_jobs: success, failed_jobs: failed, needs_manual_jobs: needsManual, started_at: startedAt, finished_at: finishedAt, updated_at: now };
 }
 
+export async function runMaintenanceCleanup(env: any, ownerId: string, body: any): Promise<any> {
+  const dryRun = body?.dryRun !== false;
+  const archiveDays = clampInt(body?.archiveDays, 1, 365, 14);
+  const cancelledDeleteDays = Number(body?.cancelledDeleteDays) === 0 ? 0 : clampInt(body?.cancelledDeleteDays, 1, 3650, 30);
+  const cronRetentionDays = clampInt(body?.cronRetentionDays, 1, 90, 7);
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  const archiveCutoff = new Date(nowMs - archiveDays * 86400000).toISOString();
+  const cancelledCutoff =
+    cancelledDeleteDays > 0 ? new Date(nowMs - cancelledDeleteDays * 86400000).toISOString() : null;
+  const cronCutoff = new Date(nowMs - cronRetentionDays * 86400000).toISOString();
+  const archiveStatuses = ['CANCELLED', 'FAILED', 'NEEDS_MANUAL', 'NEEDS_LOGIN', 'UNVERIFIED'];
+  const archivePlaceholders = archiveStatuses.map(() => '?').join(',');
+  const sessionTerminalStatuses = ['STOPPED', 'COMPLETED', 'PARTIAL', 'FAILED', 'CANCELLED'];
+  const sessionPlaceholders = sessionTerminalStatuses.map(() => '?').join(',');
+  const jobsArchiveWhere = `owner_id = ? AND status IN (${archivePlaceholders}) AND archived_at IS NULL AND COALESCE(finished_at, updated_at) <= ?`;
+  const sessionsArchiveWhere = `owner_id = ? AND status IN (${sessionPlaceholders}) AND archived_at IS NULL AND updated_at <= ?`;
+  const countOf = async (sql: string, binds: any[]) =>
+    Number((await env.DB.prepare(sql).bind(...binds).first<any>())?.c || 0);
+
+  const jobsToArchive = await countOf(`SELECT COUNT(*) AS c FROM jobs WHERE ${jobsArchiveWhere}`, [
+    ownerId,
+    ...archiveStatuses,
+    archiveCutoff,
+  ]);
+  const sessionsToArchive = await countOf(`SELECT COUNT(*) AS c FROM publish_sessions WHERE ${sessionsArchiveWhere}`, [
+    ownerId,
+    ...sessionTerminalStatuses,
+    archiveCutoff,
+  ]);
+  const cancelledJobsToDelete = cancelledCutoff
+    ? await countOf(
+        `SELECT COUNT(*) AS c FROM jobs WHERE owner_id = ? AND status = 'CANCELLED' AND COALESCE(finished_at, updated_at) <= ?`,
+        [ownerId, cancelledCutoff]
+      )
+    : 0;
+  const cronRunsToDelete = Number(
+    (await env.DB.prepare(`SELECT COUNT(*) AS c FROM cron_runs WHERE started_at <= ?`).bind(cronCutoff).first<any>())?.c || 0
+  );
+  const ledgerDuplicates = ((await env.DB.prepare(
+    `SELECT account_id, local_date, COUNT(*) AS c FROM account_quota_ledger
+     WHERE owner_id = ? GROUP BY account_id, local_date HAVING COUNT(*) > 1 LIMIT 50`
+  )
+    .bind(ownerId)
+    .all<any>()).results || []).map((r: any) => ({
+    accountId: r.account_id,
+    date: r.local_date,
+    count: Number(r.c) || 0,
+  }));
+  const successJobsTotal = await countOf(`SELECT COUNT(*) AS c FROM jobs WHERE owner_id = ? AND status = 'SUCCESS'`, [
+    ownerId,
+  ]);
+
+  let executed: any = null;
+  if (!dryRun) {
+    const archivedJobsRes = await env.DB.prepare(`UPDATE jobs SET archived_at = ? WHERE ${jobsArchiveWhere}`)
+      .bind(now, ownerId, ...archiveStatuses, archiveCutoff)
+      .run();
+    const archivedSessionsRes = await env.DB.prepare(`UPDATE publish_sessions SET archived_at = ? WHERE ${sessionsArchiveWhere}`)
+      .bind(now, ownerId, ...sessionTerminalStatuses, archiveCutoff)
+      .run();
+    let deletedCancelledJobs = 0;
+    if (cancelledCutoff) {
+      const rows = (await env.DB.prepare(
+        `SELECT id FROM jobs WHERE owner_id = ? AND status = 'CANCELLED' AND COALESCE(finished_at, updated_at) <= ? LIMIT 500`
+      )
+        .bind(ownerId, cancelledCutoff)
+        .all<any>()).results || [];
+      for (const row of rows) {
+        await env.DB.batch([
+          env.DB.prepare(`UPDATE plan_items SET job_id = NULL WHERE job_id = ?`).bind(row.id),
+          env.DB.prepare(`UPDATE schedule_slots SET job_id = NULL WHERE job_id = ?`).bind(row.id),
+          env.DB.prepare(`DELETE FROM evidence WHERE job_id = ?`).bind(row.id),
+          env.DB.prepare(`DELETE FROM job_events WHERE job_id = ?`).bind(row.id),
+          env.DB.prepare(`DELETE FROM jobs WHERE id = ? AND owner_id = ? AND status = 'CANCELLED'`).bind(row.id, ownerId),
+        ]);
+        deletedCancelledJobs += 1;
+      }
+    }
+    const deletedCronRunsRes = await env.DB.prepare(`DELETE FROM cron_runs WHERE started_at <= ?`).bind(cronCutoff).run();
+    executed = {
+      archivedJobs: Number(archivedJobsRes?.meta?.changes || 0),
+      archivedSessions: Number(archivedSessionsRes?.meta?.changes || 0),
+      deletedCancelledJobs,
+      deletedCronRuns: Number(deletedCronRunsRes?.meta?.changes || 0),
+    };
+  }
+  return {
+    dryRun,
+    at: now,
+    policy: { archiveDays, cancelledDeleteDays, cronRetentionDays, protectedStatuses: ['SUCCESS'] },
+    counts: {
+      jobsToArchive,
+      sessionsToArchive,
+      cancelledJobsToDelete,
+      cronRunsToDelete,
+      ledgerDuplicateGroups: ledgerDuplicates.length,
+      ledgerDuplicateRows: ledgerDuplicates.reduce((sum, d) => sum + Math.max(0, d.count - 1), 0),
+      successJobsTotal,
+    },
+    ledgerDuplicates,
+    executed,
+  };
+}
+
 export async function handleConsoleApi(
   req: Request,
   env: Env,
@@ -105,6 +216,12 @@ export async function handleConsoleApi(
   const method = req.method || 'GET';
   const ownerId = user.id;
   const resource = parts[1] || '';
+
+  // v1.4 FIX-14：历史归档清理（默认 dry-run；永不改动 SUCCESS 任务行）
+  if (resource === 'maintenance' && parts.length === 3 && parts[2] === 'cleanup' && method === 'POST') {
+    const body = await readJson<any>(req).catch(() => ({} as any));
+    return json({ ok: true, ...(await runMaintenanceCleanup(env, ownerId, body || {})) });
+  }
 
   if (resource === 'plans') {
     return handlePlans(req, env, url, parts, user);
@@ -144,6 +261,53 @@ export async function handleConsoleApi(
     )
       .bind(ownerId)
       .first<any>();
+    // v1.4 FIX-14（overview 健康字段）：真实数据汇总，缺数据时返回 null/0 不造数
+    const cronRow = await env.DB.prepare(`SELECT * FROM cron_runs ORDER BY started_at DESC LIMIT 1`).first<any>().catch(() => null);
+    const runningRow = await env.DB.prepare(`SELECT COUNT(*) AS c FROM publish_sessions WHERE owner_id = ? AND status = 'RUNNING'`)
+      .bind(ownerId)
+      .first<any>()
+      .catch(() => null);
+    const matrixRows = (await env.DB.prepare(`SELECT state, COUNT(*) AS c FROM account_matrix_slots WHERE owner_id = ? GROUP BY state`)
+      .bind(ownerId)
+      .all<any>()
+      .catch(() => ({ results: [] }))).results || [];
+    const matrixStates: Record<string, number> = {};
+    let matrixSeats = 0;
+    for (const r of matrixRows) {
+      matrixStates[r.state] = Number(r.c) || 0;
+      matrixSeats += Number(r.c) || 0;
+    }
+    const fbRows = (await env.DB.prepare(
+      `SELECT a.target_type, a.target_id FROM account_matrix_slots s JOIN accounts a ON a.id = s.account_id
+       WHERE s.owner_id = ? AND s.platform = 'facebook' AND s.state = 'ACTIVE'`
+    )
+      .bind(ownerId)
+      .all<any>()
+      .catch(() => ({ results: [] }))).results || [];
+    const fbInvalidTargets = fbRows.filter((r) => !isValidFacebookPageRow(r)).length;
+    const extRow = await env.DB.prepare(
+      `SELECT extension_version FROM devices WHERE owner_id = ? AND extension_version IS NOT NULL AND extension_version != '' ORDER BY last_seen_at DESC LIMIT 1`
+    )
+      .bind(ownerId)
+      .first<any>()
+      .catch(() => null);
+    // FIX-14：上报本机 Agent 自动暂停状态（取最近心跳设备中最新的 autoPause 记录）
+    let autoPause = { paused: false, reasons: [] as any[], at: null as string | null, deviceName: '' };
+    let autoPauseSeen = 0;
+    for (const d of devices) {
+      const info = parseJsonSafe<any>(d.info_json, {});
+      const ap = info?.autoPause;
+      if (!ap || typeof ap !== 'object') continue;
+      const seen = d.last_seen_at ? Date.parse(d.last_seen_at) || 0 : 0;
+      if (seen < autoPauseSeen) continue;
+      autoPauseSeen = seen;
+      autoPause = {
+        paused: Boolean(ap.paused),
+        reasons: Array.isArray(ap.reasons) ? ap.reasons : [],
+        at: ap.at || null,
+        deviceName: d.name || '',
+      };
+    }
     return json({
       ok: true,
       overview: {
@@ -152,6 +316,27 @@ export async function handleConsoleApi(
         jobs: { statuses: jobCounts },
         batches: { active: Number(activeBatches?.c || 0) },
         platforms: PLATFORMS,
+        health: {
+          cronLastRun: cronRow?.started_at || null,
+          cronFinishedAt: cronRow?.finished_at || null,
+          cronStatus: cronRow?.status || 'UNKNOWN',
+          cronError: cronRow?.error || null,
+          lastMaterialized: Number(cronRow?.materialized || 0),
+          activeSessions: Number(runningRow?.c || 0),
+          unboundSeats: Number(matrixStates.UNBOUND || 0),
+          pendingReviewSeats: Number(matrixStates.PENDING_REVIEW || 0),
+          checkFailedSeats: Number(matrixStates.CHECK_FAILED || 0),
+          matrixActiveSeats: Number(matrixStates.ACTIVE || 0),
+          matrixSeats,
+          fbInvalidTargets,
+          latestExtensionVersion: extRow?.extension_version || '',
+          minExtensionVersion: MIN_EXTENSION_VERSION,
+          deviceOnline: onlineDevices,
+          autoPausePaused: autoPause.paused,
+          autoPauseReasons: autoPause.reasons,
+          autoPauseAt: autoPause.at,
+          autoPauseDevice: autoPause.deviceName,
+        },
       },
     });
   }
@@ -218,6 +403,35 @@ export async function handleConsoleApi(
       await env.DB.prepare(`DELETE FROM devices WHERE id = ? AND owner_id = ?`).bind(deviceId, ownerId).run();
       await notifyOwner(env, ownerId, 'devices');
       return json({ ok: true });
+    }
+    return fail(404, 'E_NOT_FOUND', '接口不存在');
+  }
+
+  if (resource === 'sessions') {
+    return handleSessions(req, env, url, parts, user);
+  }
+
+  if (resource === 'materials') {
+    return handleMaterials(req, env, url, parts, user);
+  }
+
+  if (resource === 'quota') {
+    return handleQuota(req, env, url, parts, user);
+  }
+
+  if (resource === 'platform-schedule-policy') {
+    return handlePlatformPolicy(req, env, ownerId);
+  }
+
+  if (resource === 'account-matrix') {
+    if (parts.length === 2 && method === 'GET') {
+      return json({ ok: true, ...(await getMatrixView(env, ownerId)) });
+    }
+    if (parts.length === 3 && parts[2] === 'seed' && method === 'POST') {
+      return json({ ok: true, ...(await seedMatrix(env, ownerId)) });
+    }
+    if (parts.length === 3 && parts[2] === 'reconcile' && method === 'POST') {
+      return json({ ok: true, ...(await computeReconcile(env, ownerId)) });
     }
     return fail(404, 'E_NOT_FOUND', '接口不存在');
   }
@@ -361,6 +575,9 @@ export async function handleConsoleApi(
       const targetId = body.targetId !== undefined ? (String(body.targetId || '').trim().slice(0, 120) || null) : existing.target_id;
       const targetName = body.targetName !== undefined ? (String(body.targetName || '').trim().slice(0, 120) || null) : existing.target_name;
       const languages = body.languages !== undefined ? normalizeLanguages(body.languages) : parseAccountLanguages(existing);
+      if (String(existing.platform || '').toLowerCase() === 'facebook' && !isValidFacebookPageTarget(targetType, targetId)) {
+        return fail(400, 'E_VALIDATION', 'Facebook 账号必须绑定到合法公共主页（page + 唯一主页 ID），请通过重新绑定选择公共主页');
+      }
       if (targetId && (targetId !== existing.target_id || targetType !== existing.target_type)) {
         const dup = await env.DB.prepare(
           `SELECT id FROM accounts WHERE owner_id = ? AND device_id = ? AND platform = ? AND target_id = ? AND id != ? LIMIT 1`
@@ -516,7 +733,7 @@ export async function handleConsoleApi(
       const bodyTargetId = String(body.targetId || '').trim();
       const bodyTargetName = String(body.targetName || '').trim();
       const bodyTargetType = String(body.targetType || '').trim().toLowerCase();
-      // 按控制台选择的身份在 targets 中定位（优先 id，其次 type+name）
+      // 按控制台选择的身份在 targets 中定位（优先 id，其次 type+name）；v1.4 FIX-04：禁止回退到 targets[0]/个人主页
       const matched =
         targets.find((t) => bodyTargetId && String(t?.id || '') === bodyTargetId) ||
         targets.find(
@@ -525,7 +742,6 @@ export async function handleConsoleApi(
             bodyTargetName &&
             String(t?.name || '') === bodyTargetName
         ) ||
-        targets[0] ||
         {};
       let targetId = String(bodyTargetId || matched.id || session.detected_id || '').trim().slice(0, 120);
       const detectedName = String(bodyTargetName || matched.name || session.detected_name || '').trim().slice(0, 120);
@@ -537,29 +753,24 @@ export async function handleConsoleApi(
         ? candidateType
         : TARGET_TYPE[session.platform] || 'account';
 
-      // R2 身份 ID 契约：禁止把显示名当作 target_id（例如 "Facebook 账号" 会拼出非法主页 URL）
-      const FB_RESERVED_TARGETS = new Set([
-        'l.php', 'l', 'm', 'wap', 'messenger', 'messenger_ads', 'inbox', 'home', 'create',
-        'profile', 'account', 'accounts', 'jobs', 'careers', 'weather', 'recent', 'feeds',
-        'filters', 'nearby', 'campus', 'games', 'page', 'pages', 'r', 'ajax', 'connect',
-        'login', 'login.php', 'logout', 'logout.php', 'settings', 'friends', 'messages',
-        'notifications', 'watch', 'marketplace', 'groups', 'gaming', 'video', 'reels',
-        'bookmarks', 'memories', 'events', 'stories', 'feed', 'home.php', 'photo.php',
-        'photos', 'about', 'help', 'privacy', 'policies', 'ads', 'business', 'share',
-        'sharer', 'share.php', 'dialog', 'plugins', 'search', 'hashtag', 'people',
-        'places', 'saved', 'offers', 'fundraisers', 'live', 'p', 'permalink.php',
-        'story.php', 'checkpoint', 'recover', 'r.php', 'reg', 'signup', 'mobile', 'lite',
-      ]);
+      const platform = String(session.platform || '').toLowerCase();
       const validTargetId = (value: string): boolean => {
         const v = String(value || '').trim();
         if (!/^(profile\.php\?id=\d+|\d+|[A-Za-z0-9._-]{2,80})$/.test(v)) return false;
         if (/\.php$/i.test(v) && !/^profile\.php\?id=\d+$/i.test(v)) return false;
-        if (String(session.platform || '').toLowerCase() === 'facebook' && FB_RESERVED_TARGETS.has(v.toLowerCase())) {
-          return false;
-        }
+        if (platform === 'facebook') return isValidFacebookTargetId(v);
         return true;
       };
-      if (targetId && !validTargetId(targetId)) {
+      if (platform === 'facebook') {
+        // v1.4 FIX-04：Facebook 必须落到合法公共主页；个人主页(account)/photo/me/显示名一律拒绝
+        if (!isValidFacebookPageTarget(targetType, targetId)) {
+          return fail(
+            400,
+            'E_VALIDATION',
+            `Facebook 账号必须绑定到公共主页（page）且具有唯一主页 ID（当前 type=${targetType || '空'} id=${targetId || '空'}），请重新检测并选择具体公共主页`
+          );
+        }
+      } else if (targetId && !validTargetId(targetId)) {
         if (session.kind === 'RELOGIN') {
           targetId = '';
         } else {
@@ -710,14 +921,21 @@ export async function handleConsoleApi(
     const date = String(url.searchParams.get('date') || '').trim();
     const where = ['r.owner_id = ?'];
     const binds: any[] = [ownerId];
+    const accountId = String(url.searchParams.get('accountId') || url.searchParams.get('account_id') || '').trim();
+    const sessionId = String(url.searchParams.get('session_id') || url.searchParams.get('sessionId') || '').trim();
     if (language) { where.push('LOWER(r.language) = ?'); binds.push(language); }
     if (platform) { where.push('LOWER(r.platform) = ?'); binds.push(platform); }
     if (status) { where.push('r.status = ?'); binds.push(status); }
+    if (accountId) { where.push('r.account_id = ?'); binds.push(accountId); }
+    if (sessionId) { where.push('r.plan_id IN (SELECT id FROM plans WHERE owner_id = ? AND session_id = ?)'); binds.push(ownerId, sessionId); }
     if (/^\d{4}-\d{2}-\d{2}$/.test(date)) { where.push("substr(r.finished_at, 1, 10) = ?"); binds.push(date); }
     binds.push(limit);
     const rows = (await env.DB.prepare(
-      `SELECT r.*, a.label AS account_label, a.target_name AS account_name
+      `SELECT r.*, a.label AS account_label, a.target_name AS account_name,
+              s.visibility AS slot_visibility, s.status AS slot_status, s.scheduled_at AS slot_scheduled_at,
+              s.verified_at AS slot_verified_at, s.error AS slot_error
        FROM publish_records r LEFT JOIN accounts a ON a.id = r.account_id
+       LEFT JOIN schedule_slots s ON s.job_id = r.job_id AND s.owner_id = r.owner_id
        WHERE ${where.join(' AND ')} ORDER BY r.finished_at DESC, r.created_at DESC LIMIT ?`
     )
       .bind(...binds)
@@ -747,11 +965,21 @@ export async function handleConsoleApi(
         publishAt: r.publish_at || null,
         finishedAt: r.finished_at || null,
         createdAt: r.created_at || null,
+        visibility: r.slot_visibility || '',
+        scheduleVerified: Boolean(r.slot_verified_at) && ['SCHEDULED', 'PUBLISHED'].includes(String(r.slot_status || '')),
+        scheduleStatus: r.slot_status || '',
+        scheduledAt: r.slot_scheduled_at || null,
+        verifiedAt: r.slot_verified_at || null,
+        scheduleError: r.slot_error || '',
       })),
     });
   }
 
   if (resource === 'batches') {
+    // v1.4：旧批次入口归档，写接口不再创建/取消任务
+    if (method === 'POST' && (parts.length === 2 || (parts.length === 4 && parts[3] === 'cancel'))) {
+      return fail(410, 'E_DEPRECATED', '旧批次写接口已归档（v1.4），请使用发布会话 /api/sessions 流程');
+    }
     if (parts.length === 2 && method === 'GET') {
       const limit = clampInt(url.searchParams.get('limit'), 1, 100, 30);
       const rows = (await env.DB.prepare(
@@ -906,8 +1134,11 @@ export async function handleConsoleApi(
     if (parts.length === 2 && method === 'GET') {
       const status = url.searchParams.get('status') || '';
       const batchId = url.searchParams.get('batchId') || '';
+      const sessionId = url.searchParams.get('session_id') || url.searchParams.get('sessionId') || '';
       const limit = clampInt(url.searchParams.get('limit'), 1, 200, 50);
-      let sql = `SELECT j.*, a.label AS account_label, a.target_name AS account_target_name FROM jobs j LEFT JOIN accounts a ON a.id = j.account_id WHERE j.owner_id = ?`;
+      let sql = `SELECT j.*, a.label AS account_label, a.target_name AS account_target_name,
+                        c.language AS content_language, c.drama_key AS content_drama_key, c.title AS content_title
+                 FROM jobs j LEFT JOIN accounts a ON a.id = j.account_id LEFT JOIN contents c ON c.id = j.content_id WHERE j.owner_id = ?`;
       const binds: any[] = [ownerId];
       if (status) {
         sql += ` AND j.status = ?`;
@@ -917,6 +1148,10 @@ export async function handleConsoleApi(
         sql += ` AND j.batch_id = ?`;
         binds.push(batchId);
       }
+      if (sessionId) {
+        sql += ` AND j.session_id = ?`;
+        binds.push(sessionId);
+      }
       sql += ` ORDER BY j.created_at DESC LIMIT ?`;
       binds.push(limit);
       const rows = (await env.DB.prepare(sql).bind(...binds).all<any>()).results || [];
@@ -924,7 +1159,8 @@ export async function handleConsoleApi(
     }
     if (parts.length === 3 && method === 'GET') {
       const job = await env.DB.prepare(
-        `SELECT j.*, a.label AS account_label, a.target_name AS account_target_name, c.title AS content_title
+        `SELECT j.*, a.label AS account_label, a.target_name AS account_target_name, a.target_id AS account_target_id,
+                c.title AS content_title, c.language AS content_language, c.drama_key AS content_drama_key
          FROM jobs j LEFT JOIN accounts a ON a.id = j.account_id LEFT JOIN contents c ON c.id = j.content_id
          WHERE j.id = ? AND j.owner_id = ?`
       )
@@ -1042,16 +1278,25 @@ function batchView(b: any) {
 }
 
 function jobView(j: any) {
+  let opts: any = {};
+  try {
+    opts = JSON.parse(String(j.options_json || '{}')) || {};
+  } catch {
+    opts = {};
+  }
   return {
     id: j.id,
     batchId: j.batch_id,
     contentId: j.content_id,
     contentTitle: j.content_title || '',
+    contentEpisode: null,
     accountId: j.account_id,
     accountLabel: j.account_label || j.account_target_name || '',
     accountTargetId: j.account_target_id || '',
     deviceId: j.device_id,
     platform: j.platform,
+    language: j.content_language || '',
+    dramaKey: j.content_drama_key || '',
     status: j.status,
     progress: Number(j.progress || 0),
     step: j.step || '',
@@ -1062,6 +1307,10 @@ function jobView(j: any) {
     errorMessage: j.error_message || '',
     publishAt: j.publish_at || null,
     planId: j.plan_id || null,
+    sessionId: j.session_id || null,
+    visibility: opts.visibility || '',
+    nativeSchedule: Boolean(opts.nativeSchedule),
+    slotTime: opts.slotTime || opts.publishTime || '',
     createdAt: j.created_at,
     startedAt: j.started_at,
     finishedAt: j.finished_at,

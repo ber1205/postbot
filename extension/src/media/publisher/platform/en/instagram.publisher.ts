@@ -126,9 +126,9 @@ export async function instagramPublish(ctx: any): Promise<any> {
         const timer = setTimeout(
           () =>
             finish(() =>
-              reject(Object.assign(new Error('E_VIDEO_FETCH:TIMEOUT'), { code: 'E_VIDEO_FETCH' }))
+              reject(Object.assign(new Error('E_MEDIA_TIMEOUT'), { code: 'E_MEDIA_TIMEOUT' }))
             ),
-          180000
+          300000
         );
         port.onMessage.addListener((msg: any) => {
           if (settled || !msg) return;
@@ -161,7 +161,7 @@ export async function instagramPublish(ctx: any): Promise<any> {
             reject(Object.assign(new Error('E_VIDEO_FETCH:PORT_CLOSED'), { code: 'E_VIDEO_FETCH' }))
           )
         );
-        port.postMessage({ type: 'FETCH', url });
+        port.postMessage({ type: 'FETCH', url, timeoutMs: 300000, retries: 1 });
       });
     }
     const res = await fetch(url);
@@ -294,6 +294,58 @@ export async function instagramPublish(ctx: any): Promise<any> {
     return out(code === 'E_SELECTOR' ? 'NEEDS_MANUAL' : 'FAILED', {
       errorCode: code,
       errorMessage: String(error?.message || error),
+    });
+  }
+}
+
+/** 发布后回读：在 Instagram 主页网格确认刚发布的 Reels/帖子真实存在（文案匹配），回读一致才算成功 */
+export async function instagramVerify(ctx: any): Promise<any> {
+  const logs: string[] = [];
+  const log = (m: string) => logs.push(`${new Date().toISOString()} ${m}`);
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const out = (status: string, extra: Record<string, any> = {}) => ({ status, logs, ...extra });
+  const norm = (s: any) => String(s || '').replace(/\s+/g, '');
+  const needles = [norm(ctx?.title).slice(0, 12), norm(ctx?.description).slice(0, 12)].filter((s) => s.length >= 4);
+  try {
+    log(`开始回读 Instagram 主页：${location.href}`);
+    const start = Date.now();
+    let sawGrid = false;
+    while (Date.now() < start + 45000) {
+      if (/\/accounts\/login|\/challenge/i.test(location.pathname) || document.querySelector('input[name="username"]')) {
+        log('回读时发现登录页/会话失效');
+        return out('NEEDS_LOGIN', { errorCode: 'E_ACCOUNT_OFFLINE', errorMessage: 'Instagram 未登录或会话已失效，无法回读确认' });
+      }
+      const links = Array.from(document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/reels/"]')) as HTMLAnchorElement[];
+      if (links.length) sawGrid = true;
+      for (const a of links) {
+        const img = a.querySelector('img') as HTMLImageElement | null;
+        const text = norm(`${a.innerText || ''} ${img?.alt || ''} ${a.getAttribute('aria-label') || ''}`);
+        const parent = a.parentElement;
+        const extra = parent ? norm(parent.innerText || '') : '';
+        const hay = text + extra;
+        if (!hay || !needles.some((n) => hay.includes(n))) continue;
+        const url = a.href.split('?')[0];
+        log(`回读匹配到已发布内容：${url}`);
+        return out('SUCCESS', { resultUrl: url, message: '发布成功，回读确认 Instagram 主页已出现该内容' });
+      }
+      await sleep(1500);
+    }
+    if (sawGrid) {
+      return out('NEEDS_MANUAL', {
+        errorCode: 'E_READBACK_MISMATCH',
+        errorMessage: 'Instagram 回读未在主页找到匹配内容，未确认发布成功，请人工核对（素材未清理）',
+        message: '回读未匹配',
+      });
+    }
+    return out('UNVERIFIED', {
+      errorCode: 'E_READBACK_UNCONFIRMED',
+      errorMessage: 'Instagram 回读页面未加载出内容网格，请人工核对',
+      message: '回读页面未就绪',
+    });
+  } catch (error: any) {
+    return out('UNVERIFIED', {
+      errorCode: 'E_READBACK_ERROR',
+      errorMessage: `Instagram 回读异常：${String(error?.message || error).slice(0, 160)}`,
     });
   }
 }

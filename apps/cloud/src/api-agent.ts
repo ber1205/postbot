@@ -10,6 +10,8 @@ import {
 } from './context';
 import { ensureSchema, hashToken, issueDeviceToken, newIdSafe } from './schema';
 import { refreshBatch, resumeNeedsLoginJobs } from './api-console';
+import { AT_TIME_GRACE_MS, applyJobSlotOutcome, isScheduledVerified, markSlotsReserved } from './schedule';
+import { syncLedger } from './quota-ledger';
 import {
   addMs,
   base64ToBytes,
@@ -24,7 +26,7 @@ import {
 } from './util';
 
 const ACTIVE_STATUSES = ['ASSIGNED', 'OPENING', 'UPLOADING', 'FILLING', 'SUBMITTING', 'VERIFYING'];
-const INCOMING_JOB_STATUSES = ['OPENING', 'UPLOADING', 'FILLING', 'SUBMITTING', 'VERIFYING', 'SUCCESS', 'FAILED', 'NEEDS_MANUAL', 'NEEDS_LOGIN', 'UNVERIFIED'];
+const INCOMING_JOB_STATUSES = ['OPENING', 'UPLOADING', 'FILLING', 'SUBMITTING', 'VERIFYING', 'SUCCESS', 'FAILED', 'NEEDS_MANUAL', 'NEEDS_LOGIN', 'UNVERIFIED', 'CANCELLED'];
 const TERMINAL = ['SUCCESS', 'FAILED', 'NEEDS_MANUAL', 'NEEDS_LOGIN', 'UNVERIFIED', 'CANCELLED'];
 
 function deviceViewPublic(row: any) {
@@ -99,6 +101,7 @@ export async function handleAgentApi(req: Request, env: Env, url: URL, parts: st
   if (action === 'jobs' && parts.length >= 5) {
     const jobId = parts[3];
     const sub = parts[4];
+    if (sub === 'state' && method === 'GET') return agentJobState(env, device, jobId);
     if (sub === 'status' && method === 'POST') return agentJobStatus(req, env, device, jobId);
     if (sub === 'log' && method === 'POST') return agentJobLog(req, env, device, jobId);
     if (sub === 'evidence' && method === 'POST') return agentJobEvidence(req, env, device, jobId);
@@ -375,19 +378,27 @@ async function claimTask(env: Env, device: DeviceRow): Promise<any | null> {
     }
   }
 
-  // 3) 发布任务
+  // 3) 发布任务（FIX-08：at_time 仅在 publish_at >= now-15min 且未超过计划日截止时可领取；native 仅未来可领取）
+  const atTimeCutoff = new Date(Date.parse(now) - AT_TIME_GRACE_MS).toISOString();
   const job = await env.DB.prepare(
     `SELECT j.* FROM jobs j JOIN accounts a ON a.id = j.account_id
      WHERE j.owner_id = ? AND j.device_id = ? AND j.status = 'PENDING'
+       AND COALESCE(j.cancel_requested, 0) = 0
        AND (j.not_before IS NULL OR j.not_before <= ?)
+       AND (j.session_id IS NULL OR EXISTS (SELECT 1 FROM publish_sessions ps WHERE ps.id = j.session_id AND ps.status = 'RUNNING'))
        AND a.enabled = 1 AND a.status = 'ONLINE' AND a.owner_id = j.owner_id
        AND (a.next_allowed_at IS NULL OR a.next_allowed_at <= ?)
        AND NOT EXISTS (SELECT 1 FROM jobs j2 WHERE j2.account_id = j.account_id AND j2.status IN ('ASSIGNED','OPENING','UPLOADING','FILLING','SUBMITTING','VERIFYING'))
        AND NOT EXISTS (SELECT 1 FROM bind_sessions b WHERE b.account_id = j.account_id AND b.status IN ('PENDING','OPENING','WAITING_LOGIN','DETECTED'))
        AND NOT EXISTS (SELECT 1 FROM account_checks c WHERE c.account_id = j.account_id AND c.status IN ('PENDING','RUNNING'))
-     ORDER BY j.priority DESC, j.created_at ASC LIMIT 1`
+       AND (
+         j.publish_at IS NULL OR j.publish_at = ''
+         OR (j.options_json NOT LIKE '%"nativeSchedule":true%' AND j.publish_at >= ? AND ? <= COALESCE(json_extract(j.options_json, '$.planDayEndAt'), '9999-12-31T23:59:59.999Z'))
+         OR (j.options_json LIKE '%"nativeSchedule":true%' AND j.publish_at > ?)
+       )
+     ORDER BY j.priority DESC, j.created_at ASC, j.id ASC LIMIT 1`
   )
-    .bind(ownerId, device.id, now, now)
+    .bind(ownerId, device.id, now, now, atTimeCutoff, now, now)
     .first<any>();
   if (job) {
     const leaseId = newIdSafe('lease');
@@ -402,6 +413,7 @@ async function claimTask(env: Env, device: DeviceRow): Promise<any | null> {
       const updated = await env.DB.prepare(`SELECT * FROM jobs WHERE id = ?`).bind(job.id).first<any>();
       const content = await env.DB.prepare(`SELECT * FROM contents WHERE id = ?`).bind(updated.content_id).first<any>();
       const account = await env.DB.prepare(`SELECT * FROM accounts WHERE id = ?`).bind(updated.account_id).first<any>();
+      await markSlotsReserved(env, ownerId, updated.id);
       await refreshBatch(env, updated.batch_id);
       await notifyOwner(env, ownerId, 'job', device.id, { jobId: updated.id });
       return {
@@ -415,6 +427,7 @@ async function claimTask(env: Env, device: DeviceRow): Promise<any | null> {
           leaseId,
           leaseExpiresAt: leaseExpires,
           timeoutMs: 25 * 60 * 1000,
+          cancelRequested: Number(updated.cancel_requested || 0) === 1,
           content: content
             ? {
                 id: content.id,
@@ -499,6 +512,21 @@ async function agentSync(req: Request, env: Env, url: URL, device: DeviceRow): P
   }
 }
 
+async function agentJobState(env: Env, device: DeviceRow, jobId: string): Promise<Response> {
+  const job = await env.DB.prepare(`SELECT id, status, cancel_requested, cancel_requested_at, step FROM jobs WHERE id = ? AND device_id = ? AND owner_id = ?`)
+    .bind(jobId, device.id, device.owner_id)
+    .first<any>();
+  if (!job) return fail(404, 'E_NOT_FOUND', '任务不存在');
+  return json({
+    ok: true,
+    jobId: job.id,
+    status: job.status,
+    cancelRequested: Number(job.cancel_requested || 0) === 1,
+    cancelRequestedAt: job.cancel_requested_at || null,
+    step: job.step || null,
+  });
+}
+
 async function agentJobStatus(req: Request, env: Env, device: DeviceRow, jobId: string): Promise<Response> {
   const body = await readJson<any>(req);
   const status = String(body.status || '');
@@ -513,20 +541,57 @@ async function agentJobStatus(req: Request, env: Env, device: DeviceRow, jobId: 
   }
   if (job.lease_id && body.leaseId && body.leaseId !== job.lease_id) return fail(409, 'E_CONFLICT', '租约不匹配');
   const now = nowIso();
-  const progress = status === 'SUCCESS' ? 100 : clampInt(body.progress, 0, 99, Number(job.progress) || 0);
-  const step = String(body.step || body.message || status).slice(0, 120);
-  const message = body.message !== undefined ? String(body.message || '').slice(0, 500) : job.message;
-  const isTerminal = TERMINAL.includes(status);
+  const jobOptions = parseJsonSafe(job.options_json, {}) as any;
+  const nativeRequested = Boolean(jobOptions?.nativeSchedule);
+  const visibility = body.visibility !== undefined ? String(body.visibility || '').slice(0, 60) : '';
+  const scheduledAt = body.scheduledAt !== undefined ? String(body.scheduledAt || '').slice(0, 40) : '';
+  const scheduleVerifiedFlag = body.scheduleVerified === true || body.scheduleVerified === 1 || body.scheduleVerified === 'true';
+  // 服务端兜底：原生排期任务必须回读确认“已排期”才算成功；否则转 NEEDS_MANUAL，不占额度、不伪造成功
+  let effectiveStatus = status;
+  let overrideErrorCode: string | null = null;
+  let overrideErrorMessage: string | null = null;
+  if (nativeRequested && status === 'SUCCESS' && !isScheduledVerified({ visibility, scheduleVerified: scheduleVerifiedFlag })) {
+    effectiveStatus = 'NEEDS_MANUAL';
+    overrideErrorCode = 'E_SCHEDULE_NOT_VERIFIED';
+    overrideErrorMessage = `原生排期未回读确认（平台状态：${visibility || '未知'}），未计入已排期与额度，请人工核对`;
+  }
+  // FIX-08：停止请求在开始上传前生效；已进入上传（UPLOADING/FILLING/SUBMITTING/VERIFYING）不打断，按真实结果回写
+  const uploadStarted = ['UPLOADING', 'FILLING', 'SUBMITTING', 'VERIFYING'].includes(status);
+  if (
+    Number(job.cancel_requested || 0) === 1 &&
+    !uploadStarted &&
+    !TERMINAL.includes(effectiveStatus) &&
+    !(overrideErrorCode === 'E_SCHEDULE_NOT_VERIFIED')
+  ) {
+    effectiveStatus = 'CANCELLED';
+    overrideErrorCode = 'E_STOP_REQUESTED';
+    overrideErrorMessage = '会话已请求停止，任务尚未开始上传，已取消';
+  }
+  const statusForWrite = effectiveStatus;
+  const progress = statusForWrite === 'SUCCESS' ? 100 : clampInt(body.progress, 0, 99, Number(job.progress) || 0);
+  const stepRaw =
+    overrideErrorCode === 'E_SCHEDULE_NOT_VERIFIED'
+      ? '原生排期未确认'
+      : overrideErrorCode === 'E_STOP_REQUESTED'
+        ? '已按停止请求取消'
+        : String(body.step || body.message || statusForWrite).slice(0, 120);
+  const message =
+    overrideErrorMessage !== null
+      ? overrideErrorMessage
+      : body.message !== undefined
+        ? String(body.message || '').slice(0, 500)
+        : job.message;
+  const isTerminal = TERMINAL.includes(statusForWrite);
 
   if (isTerminal) {
     const resultUrl = body.resultUrl !== undefined ? String(body.resultUrl || '').slice(0, 500) : job.result_url;
-    const errorCode = body.errorCode !== undefined ? String(body.errorCode || '').slice(0, 80) : null;
-    const errorMessage = body.errorMessage !== undefined ? String(body.errorMessage || '').slice(0, 1000) : null;
+    const errorCode = overrideErrorCode !== null ? overrideErrorCode : body.errorCode !== undefined ? String(body.errorCode || '').slice(0, 80) : null;
+    const errorMessage = overrideErrorMessage !== null ? overrideErrorMessage : body.errorMessage !== undefined ? String(body.errorMessage || '').slice(0, 1000) : null;
     await env.DB.prepare(
       `UPDATE jobs SET status = ?, progress = ?, step = ?, message = ?, result_url = ?, error_code = ?, error_message = ?,
        lease_id = NULL, lease_expires_at = NULL, finished_at = ?, updated_at = ? WHERE id = ?`
     )
-      .bind(status, progress, step, message || null, resultUrl || null, errorCode, errorMessage, now, now, jobId)
+      .bind(statusForWrite, progress, stepRaw, message || null, resultUrl || null, errorCode, errorMessage, now, now, jobId)
       .run();
 
     const settings = getDeviceSettings(device);
@@ -534,11 +599,11 @@ async function agentJobStatus(req: Request, env: Env, device: DeviceRow, jobId: 
     const nextAllowed = addMs(waitMs);
     const accountFields = ['last_job_at = ?', 'next_allowed_at = ?', 'updated_at = ?'];
     const accountBinds: any[] = [now, nextAllowed, now];
-    if (status === 'SUCCESS') {
+    if (statusForWrite === 'SUCCESS') {
       accountFields.push('last_online_at = ?');
       accountBinds.push(now);
     }
-    if (status === 'NEEDS_LOGIN') {
+    if (statusForWrite === 'NEEDS_LOGIN') {
       accountFields.push(`status = 'NEEDS_LOGIN'`, 'last_error = ?');
       accountBinds.push(errorMessage || '发布时需要重新登录');
     }
@@ -548,27 +613,67 @@ async function agentJobStatus(req: Request, env: Env, device: DeviceRow, jobId: 
       .run();
     await refreshBatch(env, job.batch_id);
     await env.DB.prepare(`UPDATE plan_items SET status = ?, updated_at = ? WHERE job_id = ? AND owner_id = ?`)
-      .bind(status, now, jobId, device.owner_id)
+      .bind(statusForWrite, now, jobId, device.owner_id)
       .run()
       .catch(() => undefined);
     await upsertPublishRecord(env, device, job, {
-      status,
+      status: statusForWrite,
       resultUrl: resultUrl || '',
       errorCode: errorCode || '',
       errorMessage: errorMessage || '',
       finishedAt: now,
       copySnapshot: body.copySnapshot,
     }).catch((error) => console.warn('[publish_records] upsert failed', error));
-    await notifyOwner(env, device.owner_id, 'job', device.id, { jobId, status });
+    // Phase 3：YouTube 当日上传限额已用尽 → 暂停会话，不反复重试，等待次日手动恢复
+    if (errorCode === 'E_UPLOAD_LIMIT' && job.session_id) {
+      try {
+        const quotaMsg = `YouTube 上传限额已用尽：${String(errorMessage || '').slice(0, 180)}（会话已暂停，等待次日恢复）`;
+        const paused = await env.DB.prepare(
+          `UPDATE publish_sessions SET status = 'PAUSED', error = ?, updated_at = ? WHERE id = ? AND owner_id = ? AND status = 'RUNNING'`
+        )
+          .bind(quotaMsg, now, job.session_id, device.owner_id)
+          .run();
+        if (Number(paused.meta?.changes || 0) === 1) {
+          await env.DB.prepare(
+            `INSERT INTO session_events (id, owner_id, session_id, event, detail_json, created_at) VALUES (?, ?, ?, 'session.quota_paused', ?, ?)`
+          )
+            .bind(
+              newIdSafe('sev'),
+              device.owner_id,
+              job.session_id,
+              JSON.stringify({ platform: job.platform, accountId: job.account_id, jobId, errorCode, errorMessage: errorMessage || '' }).slice(0, 1500),
+              now
+            )
+            .run();
+        }
+      } catch (error) {
+        console.warn('[quota] pause session failed', error);
+      }
+    }
+    // Phase 2：回写排期时段状态（原生排期确认后进入 SCHEDULED 并占用未来日期额度）
+    try {
+      const planItem = await env.DB.prepare(`SELECT id FROM plan_items WHERE job_id = ? AND owner_id = ?`)
+        .bind(jobId, device.owner_id)
+        .first<any>();
+      await applyJobSlotOutcome(env, device.owner_id, job, planItem?.id || null, statusForWrite, {
+        visibility,
+        scheduledAt: scheduledAt || null,
+        scheduleVerified: scheduleVerifiedFlag || isScheduledVerified({ visibility }),
+      });
+      await syncLedger(env, device.owner_id);
+    } catch (error) {
+      console.warn('[schedule] slot/ledger update failed', error);
+    }
+    await notifyOwner(env, device.owner_id, 'job', device.id, { jobId, status: statusForWrite });
   } else {
     await env.DB.prepare(
       `UPDATE jobs SET status = ?, progress = ?, step = ?, message = ?, lease_expires_at = ?, updated_at = ? WHERE id = ?`
     )
-      .bind(status, progress, step, message || null, addMs(25 * 60 * 1000), now, jobId)
+      .bind(statusForWrite, progress, stepRaw, message || null, addMs(25 * 60 * 1000), now, jobId)
       .run();
-    await notifyOwner(env, device.owner_id, 'job', device.id, { jobId, status });
+    await notifyOwner(env, device.owner_id, 'job', device.id, { jobId, status: statusForWrite });
   }
-  return json({ ok: true });
+  return json({ ok: true, status: statusForWrite, cancelled: statusForWrite === 'CANCELLED' });
 }
 
 async function agentJobLog(req: Request, env: Env, device: DeviceRow, jobId: string): Promise<Response> {
@@ -610,6 +715,53 @@ async function agentJobEvidence(req: Request, env: Env, device: DeviceRow, jobId
     .run();
   await notifyOwner(env, job.owner_id, 'evidence', device.id, { jobId });
   return json({ ok: true, stored: true });
+}
+
+const MAX_CHECK_AUTO_REPAIR = 2;
+
+/**
+ * CHECK_FAILED 自动修复：检测失败/无结论时自动重新排队检测（最多 3 次）；仍失败进入 WAITING_USER 等人工处理。
+ */
+async function scheduleCheckAutoRepair(
+  env: Env,
+  device: DeviceRow,
+  account: any,
+  reason: string
+): Promise<{ status: string; autoRetry: boolean; attempt: number }> {
+  const now = nowIso();
+  const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+  const row = await env.DB.prepare(
+    `SELECT COUNT(*) AS c FROM account_checks
+     WHERE account_id = ? AND owner_id = ? AND status IN ('FAILED','INCONCLUSIVE') AND finished_at >= ?`
+  )
+    .bind(account.id, device.owner_id, since)
+    .first<any>();
+  const failedCount = Number(row?.c || 0);
+  const safeReason = String(reason || '检测未得到明确结果').slice(0, 220);
+  if (failedCount <= MAX_CHECK_AUTO_REPAIR) {
+    const checkId = newIdSafe('chk');
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO account_checks (id, owner_id, account_id, device_id, platform, status, requested_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?)`
+      ).bind(checkId, device.owner_id, account.id, device.id, account.platform, now, now),
+      env.DB.prepare(
+        `UPDATE accounts SET status = 'CHECKING', last_check_at = ?, last_error = ?, updated_at = ? WHERE id = ?`
+      ).bind(
+        now,
+        `自动修复检测（第 ${failedCount + 1} 次，共 ${MAX_CHECK_AUTO_REPAIR + 1} 次）：${safeReason}`,
+        now,
+        account.id
+      ),
+    ]);
+    return { status: 'CHECKING', autoRetry: true, attempt: failedCount + 1 };
+  }
+  await env.DB.prepare(
+    `UPDATE accounts SET status = 'WAITING_USER', last_check_at = ?, last_error = ?, updated_at = ? WHERE id = ?`
+  )
+    .bind(now, `自动修复 ${MAX_CHECK_AUTO_REPAIR + 1} 次仍失败，等待人工处理：${safeReason}`, now, account.id)
+    .run();
+  return { status: 'WAITING_USER', autoRetry: false, attempt: failedCount };
 }
 
 async function agentCheckResult(req: Request, env: Env, device: DeviceRow, checkId: string): Promise<Response> {
@@ -691,11 +843,7 @@ async function agentCheckResult(req: Request, env: Env, device: DeviceRow, check
       ).slice(0, 120);
       // 公共主页账号必须拿到合法主页 ID 才算 ONLINE，否则提示重新绑定
       if (String(account.target_type || '').toLowerCase() === 'page' && !targetId) {
-        await env.DB.prepare(
-          `UPDATE accounts SET status = 'CHECK_FAILED', last_check_at = ?, last_error = ?, updated_at = ? WHERE id = ?`
-        )
-          .bind(now, '未检测到可管理的公共主页（缺少唯一 ID），请重新检测或重新绑定', now, account.id)
-          .run();
+        await scheduleCheckAutoRepair(env, device, account, '未检测到可管理的公共主页（缺少唯一 ID），请重新检测或重新绑定');
         await notifyOwner(env, device.owner_id, 'accounts', device.id, { checkId, accountId: check.account_id });
         return json({ ok: true });
       }
@@ -712,11 +860,7 @@ async function agentCheckResult(req: Request, env: Env, device: DeviceRow, check
         .bind(now, String(body.errorMessage || '需要重新登录').slice(0, 300), now, account.id)
         .run();
     } else {
-      await env.DB.prepare(
-        `UPDATE accounts SET status = 'CHECK_FAILED', last_check_at = ?, last_error = ?, updated_at = ? WHERE id = ?`
-      )
-        .bind(now, String(body.errorMessage || '检测未得到明确结果').slice(0, 300), now, account.id)
-        .run();
+      await scheduleCheckAutoRepair(env, device, account, String(body.errorMessage || '检测未得到明确结果'));
     }
   }
   await notifyOwner(env, device.owner_id, 'accounts', device.id, { checkId, accountId: check.account_id });

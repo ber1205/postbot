@@ -5,6 +5,7 @@ import { APP_NAME, AGENT_VERSION, EXTENSION_WAIT_CAP_MS, PLATFORM_LOGIN_URLS } f
 import { renderBootstrapPage, renderLocalPage } from './ui.js';
 import { contentPublicView, coverFileFor, removeLocalContent, saveUploadedContent, serveMedia, uploadRelay, cleanupRelay } from './media.js';
 import { importApexAssets, listApexCatalog } from './apex.js';
+import { apexAutomationStatus, startApexPrep } from './apexClient.js';
 import { cleanupManual, runSelfCheck, storageStatus } from './cleanup.js';
 import { planRolling, prepareRollingDay, resetRolling, summarizeRolling } from './rolling.js';
 import { CloudError } from './cloud.js';
@@ -190,6 +191,25 @@ export function createServer(agent) {
         const body = await readJsonBody(req);
         const result = await importApexAssets(agent, body);
         sendJson(req, res, 200, result, { wildcard: true });
+        return;
+      }
+      // ApexSlide 自动化备料桥（7 步）：未配置令牌时自动关闭
+      if (method === 'GET' && path === '/local/apex/automation') {
+        sendJson(req, res, 200, apexAutomationStatus(agent), { wildcard: true });
+        return;
+      }
+      if (method === 'GET' && path === '/local/apex/prep/status') {
+        sendJson(req, res, 200, apexAutomationStatus(agent), { wildcard: true });
+        return;
+      }
+      if (method === 'POST' && path === '/local/apex/prep') {
+        if (req.headers['x-streamx-local'] !== '1') {
+          sendJson(req, res, 403, { ok: false, code: 'E_CSRF', message: '缺少本地请求校验头' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const result = startApexPrep(agent, body);
+        sendJson(req, res, result.started ? 202 : 200, result, { wildcard: true });
         return;
       }
 

@@ -4,6 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>StreamX 控制台</title>
+    <link rel="icon" href="data:," />
     <link rel="stylesheet" href="/styles.css" />
     <link rel="stylesheet" href="/console/style.css" />
   </head>
@@ -56,32 +57,26 @@
           StreamX
         </a>
         <nav class="side-nav" id="side-nav">
-          <button type="button" class="nav-item active" data-tab="overview">
-            <span class="nav-dot"></span>总览
+          <button type="button" class="nav-item active" data-tab="workbench">
+            <span class="nav-dot"></span>工作台
+            <span class="nav-badge" id="badge-workbench"></span>
           </button>
-          <button type="button" class="nav-item" data-tab="devices">
-            <span class="nav-dot"></span>设备
-            <span class="nav-badge" id="badge-devices"></span>
+          <button type="button" class="nav-item" data-tab="materials">
+            <span class="nav-dot"></span>素材准备
           </button>
-          <button type="button" class="nav-item" data-tab="accounts">
-            <span class="nav-dot"></span>账号
-            <span class="nav-badge" id="badge-accounts"></span>
-          </button>
-          <button type="button" class="nav-item" data-tab="contents">
-            <span class="nav-dot"></span>视频内容
-          </button>
-          <button type="button" class="nav-item" data-tab="plans">
+          <button type="button" class="nav-item" data-tab="plan">
             <span class="nav-dot"></span>发布计划
           </button>
-          <button type="button" class="nav-item" data-tab="batches">
-            <span class="nav-dot"></span>发布任务
-            <span class="nav-badge" id="badge-batches"></span>
+          <button type="button" class="nav-item" data-tab="quota">
+            <span class="nav-dot"></span>今日额度
+            <span class="nav-badge" id="badge-quota"></span>
           </button>
-          <button type="button" class="nav-item" data-tab="jobs">
-            <span class="nav-dot"></span>任务记录
+          <button type="button" class="nav-item" data-tab="reports">
+            <span class="nav-dot"></span>检查报告
           </button>
-          <button type="button" class="nav-item" data-tab="records">
-            <span class="nav-dot"></span>发布台账
+          <button type="button" class="nav-item" data-tab="system">
+            <span class="nav-dot"></span>系统
+            <span class="nav-badge" id="badge-system"></span>
           </button>
         </nav>
         <div class="sidebar-foot">
@@ -99,8 +94,8 @@
       <main class="main">
         <header class="topbar">
           <div>
-            <h1 id="page-title">总览</h1>
-            <p id="page-subtitle" class="page-subtitle">StreamX 多平台多账号发布控制台</p>
+            <h1 id="page-title">工作台</h1>
+            <p id="page-subtitle" class="page-subtitle">今日健康、额度与运行概况</p>
           </div>
           <div class="topbar-actions">
             <span id="ws-pill" class="conn-pill"><i></i><span>连接中…</span></span>
@@ -114,6 +109,6 @@
     <div id="modal-host" class="modal-backdrop hidden"></div>
     <div id="toast-host" class="toast-host"></div>
 
-    <script type="module" src="/console/app.js?v=20261226a"></script>
+    <script type="module" src="/console/app.js?v=20261228a"></script>
   </body>
 </html>

@@ -1,3054 +1,2228 @@
-/**
- * StreamX 控制台 SPA
- * 原生 ES 模块，无构建步骤；与云端 /api/* 及本机助手交互。
- */
+/* StreamX 控制台 v1.4（FIX-13/14）：6 项导航 IA，全部数据来自真实后端/本机 Agent；无假数据、无死按钮。 */
 import { DEFAULT_AGENT_BASE } from './env.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
-const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
-const contentEl = $('#content');
-const modalHost = $('#modal-host');
-const toastHost = $('#toast-host');
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
-const PLATFORMS = ['youtube', 'x', 'tiktok', 'instagram', 'facebook'];
-const LANGUAGES = [
-  { code: 'ja', label: '日语' },
-  { code: 'th', label: '泰语' },
-  { code: 'ar', label: '阿拉伯语' },
-  { code: 'es', label: '西班牙语' },
-  { code: 'en', label: '英语' },
-];
-const LANGUAGE_LABELS = Object.fromEntries(LANGUAGES.map((l) => [l.code, l.label]));
-const PLAN_STATUS_LABELS = { ACTIVE: '进行中', CANCELLED: '已取消', COMPLETED: '已完成' };
-const PLAN_ITEM_STATUS_LABELS = {
-  SCHEDULED: '待生成任务',
-  MATERIALIZED: '等待执行',
-  PENDING: '等待中',
-  ASSIGNED: '已分配',
-  OPENING: '打开环境',
-  UPLOADING: '上传视频',
-  FILLING: '填写文案',
-  SUBMITTING: '提交中',
-  VERIFYING: '校验结果',
-  SUCCESS: '成功',
-  FAILED: '失败',
-  NEEDS_MANUAL: '需人工处理',
-  NEEDS_LOGIN: '需重新登录',
-  UNVERIFIED: '待人工核对',
-  CANCELLED: '已取消',
+const TABS = {
+  workbench: { title: '工作台', subtitle: '今日健康、额度与运行概况' },
+  materials: { title: '素材准备', subtitle: '按语言查看可用素材（READY ≤5 集）与导入' },
+  plan: { title: '发布计划', subtitle: '唯一创建入口：预演 → 确认 → 启动' },
+  quota: { title: '今日额度', subtitle: '今日已发 / 已排 / 剩余额度与加发 1-2 部（来自存量）' },
+  reports: { title: '检查报告', subtitle: '任务记录与发布回读（只读）' },
+  system: { title: '系统', subtitle: '设备 / 账号与矩阵 / 平台策略 / 系统健康' },
 };
-const PLATFORM_LABELS = {
-  youtube: 'YouTube',
-  x: 'X / Twitter',
-  tiktok: 'TikTok',
-  instagram: 'Instagram',
-  facebook: 'Facebook',
-};
-const ACCOUNT_STATUS_LABELS = {
-  UNKNOWN: '未知',
-  CHECKING: '检测中',
-  ONLINE: '在线',
-  NEEDS_LOGIN: '需重新登录',
-  CHECK_FAILED: '检测失败',
-  OFFLINE: '离线',
-};
-const JOB_STATUS_LABELS = {
-  PENDING: '等待中',
-  ASSIGNED: '已分配',
-  OPENING: '打开环境',
-  UPLOADING: '上传视频',
-  FILLING: '填写文案',
-  SUBMITTING: '提交中',
-  VERIFYING: '校验结果',
-  SUCCESS: '成功',
-  FAILED: '失败',
-  NEEDS_MANUAL: '需人工处理',
-  NEEDS_LOGIN: '需重新登录',
-  UNVERIFIED: '待人工核对',
-  CANCELLED: '已取消',
-};
-const BATCH_STATUS_LABELS = {
-  QUEUED: '排队中',
-  RUNNING: '执行中',
-  SUCCESS: '全部成功',
-  PARTIAL: '部分成功',
-  NEEDS_MANUAL: '需人工处理',
-  FAILED: '失败',
-  CANCELLED: '已取消',
-};
-const BIND_STATUS_LABELS = {
-  PENDING: '等待处理',
-  OPENING: '正在打开登录页',
-  WAITING_LOGIN: '等待登录',
-  DETECTED: '已检测到身份',
-  CONFIRMED: '已确认',
-  CANCELLED: '已取消',
-  EXPIRED: '已过期',
-  FAILED: '失败',
-};
-const TAB_META = {
-  overview: ['总览', '账号、设备与任务状态一览'],
-  devices: ['设备', '管理执行设备、配对与并发参数'],
-  accounts: ['账号', '绑定与维护各平台账号，绑定与发布分离'],
-  contents: ['视频内容', '上传视频到本机，视频默认不经过云端'],
-  plans: ['发布计划', '按语言与账号组自动交叉分散排期，到点按计划发布'],
-  batches: ['发布任务', '一条视频勾选多个账号，按账号查看进度'],
-  jobs: ['任务记录', '查看全部任务、日志与截图证据'],
-  records: ['发布台账', '每次发布的文案、两条链接、封面与结果链接（本地视频清理后仍可查看）'],
+
+const LANG_LABELS = { th: '泰语', ja: '日语', es: '西语', ar: '阿语', en: '英语' };
+const PLATFORM_LABELS = { tiktok: 'TikTok', youtube: 'YouTube', facebook: 'Facebook', instagram: 'Instagram', x: 'X' };
+const STATUS_LABELS = {
+  ONLINE: '在线', OFFLINE: '离线', NEEDS_LOGIN: '需登录', NEEDS_MANUAL: '需人工', UNVERIFIED: '未验证',
+  ACTIVE: '正常', UNBOUND: '未绑定', PENDING_REVIEW: '待审核', CHECK_FAILED: '校验失败',
+  PREVIEWED: '已预演', APPROVED: '已确认', WAITING_QUOTA_DECISION: '待额度决定', RUNNING: '运行中',
+  PAUSED: '已暂停', STOPPED: '已停止', DRAFT: '草稿',
+  QUEUED: '排队中', ASSIGNED: '已分配', OPENING: '打开中', UPLOADING: '上传中', FILLING: '填写中',
+  SUBMITTING: '提交中', VERIFYING: '校验中', SUCCESS: '成功', FAILED: '失败', CANCELLED: '已取消', EXPIRED: '已过期',
+  PARTIAL: '部分成功', SCHEDULED: '已排期', PUBLISHED: '已发布', PUBLISHING: '发布中',
+  READY: '就绪', PURGED: '已清理', UPLOADED: '已上传', IMPORTED: '已导入', PENDING: '待处理',
+  OK: '正常', ERROR: '异常', UNKNOWN: '未知', DISABLED: '停用',
 };
 
 const state = {
   me: null,
-  realtime: false,
-  tab: 'overview',
-  agentBase: localStorage.getItem('streamx_agent_base') || DEFAULT_AGENT_BASE,
-  overview: null,
-  devices: [],
-  accounts: [],
-  accountsUi: { deviceId: '', platform: 'youtube', label: '', confirmLabel: {}, confirmLangs: {}, confirmTarget: {} },
-  accountsFingerprint: '',
-  accountsPointerDown: false,
-  bindCreating: false,
-  contents: [],
-  batches: [],
-  jobs: [],
-  records: [],
-  storageStatus: null,
-  rollingStatus: null,
-  bindSessions: [],
-  plans: [],
-  planCapabilities: null,
-  planForm: null,
-  planPreview: null,
-  planPrefillDrama: '',
-  apexCatalog: null,
-  batchDetailId: null,
-  batchDetail: null,
-  ws: null,
-  wsOpen: false,
+  tab: 'workbench',
+  agentBase: localStorage.getItem('streamx.agentBase') || DEFAULT_AGENT_BASE,
   pollTimer: null,
-  refreshTimer: null,
-  pairCode: null,
+  tickBusy: false,
+  overview: null,
+  matrix: null,
+  accounts: null,
+  devices: null,
+  policies: null,
+  quota: null,
+  quotaLang: 'th',
+  topupChoice: 0,
+  topupBusy: false,
+  sessions: null,
+  activeSessionId: null,
+  sessionDetail: null,
+  sessionSchedule: null,
+  materials: null,
+  catalog: null,
+  localHealth: null,
+  storage: null,
+  rolling: null,
+  jobs: null,
+  records: null,
+  reportTab: 'jobs',
+  jobDetail: null,
+  jobDetailLoading: false,
+  planForm: { name: '', startDate: '', planDays: 1, dramasPerDay: 1, languages: ['th'] },
+  planPreview: null,
+  planPreviewBody: null,
+  planBusy: false,
+  makeupChoice: 0,
+  startBusy: false,
+  lastStartResult: null,
+  systemSection: 'devices',
 };
 
-const esc = (value) =>
-  String(value ?? '')
+/* ---------- 基础工具 ---------- */
+function esc(value) {
+  return String(value === null || value === undefined ? '' : value)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
 
-function fmtTime(iso) {
-  if (!iso) return '-';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '-';
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getMonth() + 1}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+function safeArr(value) {
+  return Array.isArray(value) ? value : [];
 }
 
 function fmtSize(bytes) {
-  const n = Number(bytes) || 0;
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
   return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }
 
-function platformLabel(id) {
-  return PLATFORM_LABELS[id] || id || '-';
+function fmtTime(iso) {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return new Intl.DateTimeFormat('zh-CN', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hour12: false, hourCycle: 'h23',
+  }).format(d);
 }
 
-function badge(status, labels) {
-  const text = (labels && labels[status]) || status || '-';
-  return `<span class="badge ${esc(status)}"><i></i>${esc(text)}</span>`;
+function fmtInTz(iso, tz = 'Asia/Shanghai') {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  try {
+    return new Intl.DateTimeFormat('zh-CN', {
+      timeZone: tz, month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hour12: false, hourCycle: 'h23',
+    }).format(d);
+  } catch {
+    return fmtTime(iso);
+  }
 }
 
-function toast(message, type = 'info') {
+function tzOffsetMs(date, tz) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+    }).formatToParts(date);
+    const map = {};
+    for (const p of parts) map[p.type] = p.value;
+    const asUtc = Date.UTC(Number(map.year), Number(map.month) - 1, Number(map.day), Number(map.hour), Number(map.minute), Number(map.second));
+    return asUtc - date.getTime();
+  } catch {
+    return 0;
+  }
+}
+
+/** 目标本地日期+时分 → UTC ISO（用于展示「目标本地 → 北京时间」） */
+function zonedToUtcIso(dateStr, hhmm, tz) {
+  const [y, m, d] = String(dateStr || '').split('-').map(Number);
+  const [hh, mm] = String(hhmm || '00:00').split(':').map(Number);
+  if (!y || !m || !d || !Number.isFinite(hh) || !Number.isFinite(mm)) return null;
+  const guess = Date.UTC(y, m - 1, d, hh, mm, 0);
+  const off = tzOffsetMs(new Date(guess), tz);
+  return new Date(guess - off).toISOString();
+}
+
+function langLabel(code) {
+  return LANG_LABELS[String(code || '').toLowerCase()] || code || '-';
+}
+
+function platformLabel(code) {
+  return PLATFORM_LABELS[String(code || '').toLowerCase()] || code || '-';
+}
+
+function statusLabel(status) {
+  return STATUS_LABELS[String(status || '').toUpperCase()] || status || '-';
+}
+
+function badge(status) {
+  const raw = String(status || '-');
+  return `<span class="badge ${esc(raw)}"><i></i>${esc(statusLabel(raw))}</span>`;
+}
+
+function localTodayShanghai() {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+}
+
+function toast(message, kind = '') {
+  const host = $('#toast-host');
+  if (!host) return;
   const el = document.createElement('div');
-  el.className = `toast ${type}`;
-  el.textContent = message;
-  toastHost.appendChild(el);
-  setTimeout(() => el.remove(), type === 'error' ? 6000 : 3600);
+  el.className = `toast ${kind}`;
+  el.textContent = String(message || '');
+  host.appendChild(el);
+  setTimeout(() => el.remove(), 4200);
 }
 
-async function copyText(text) {
-  if (!text) return false;
-  try {
-    if (navigator.clipboard?.writeText && window.isSecureContext) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    /* fall through to legacy copy */
-  }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.top = '-1000px';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.focus();
-    ta.select();
-    const ok = document.execCommand('copy');
-    ta.remove();
-    return ok;
-  } catch {
-    return false;
-  }
+function openModal(html, wide = false) {
+  const host = $('#modal-host');
+  host.innerHTML = `<div class="modal ${wide ? 'wide' : ''}">${html}</div>`;
+  host.classList.remove('hidden');
 }
 
-async function api(path, options = {}) {
-  const opts = { credentials: 'same-origin', ...options };
-  const isForm = opts.body instanceof FormData;
-  opts.headers = { ...(opts.headers || {}) };
-  if (opts.body !== undefined && !isForm && typeof opts.body !== 'string') {
-    opts.headers['content-type'] = 'application/json';
-    opts.body = JSON.stringify(opts.body);
-  }
-  const res = await fetch(path, opts);
-  const text = await res.text();
-  let data = null;
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = null;
-    }
-  }
-  if (!res.ok) {
-    const err = new Error(data?.message || `请求失败 (${res.status})`);
-    err.code = data?.code || `HTTP_${res.status}`;
-    err.status = res.status;
-    if (res.status === 401 && !path.startsWith('/api/auth/')) showLogin();
-    throw err;
-  }
-  return data;
+function closeModal() {
+  const host = $('#modal-host');
+  host.classList.add('hidden');
+  host.innerHTML = '';
 }
 
-async function agentFetch(path, options = {}, timeoutMs = 60000) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+/* ---------- API 封装 ---------- */
+async function withTimeout(promiseFactory, ms = 30000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
   try {
-    const headers = { 'x-streamx-local': '1', ...(options.headers || {}) };
-    const init = { ...options, headers, signal: ctrl.signal };
-    if (init.body !== undefined && !(init.body instanceof FormData) && typeof init.body !== 'string') {
-      headers['content-type'] = 'application/json';
-      init.body = JSON.stringify(init.body);
-    }
-    const res = await fetch(state.agentBase + path, init);
-    const text = await res.text();
-    let data = null;
-    if (text) {
-      try {
-        data = JSON.parse(text);
-      } catch {
-        data = null;
-      }
-    }
-    if (!res.ok) {
-      const err = new Error(data?.message || `本机助手返回 ${res.status}`);
-      err.code = data?.code || `HTTP_${res.status}`;
-      throw err;
-    }
-    return data;
-  } catch (error) {
-    if (error?.name === 'AbortError') throw new Error('连接本机助手超时，请确认本机助手正在运行');
-    if (error instanceof TypeError) throw new Error('无法连接本机助手，请确认本机助手正在运行');
-    throw error;
+    return await promiseFactory(controller.signal);
   } finally {
     clearTimeout(timer);
   }
 }
 
-/* ---------- Modal ---------- */
-function openModal(html, wide = false) {
-  modalHost.innerHTML = `<div class="modal${wide ? ' wide' : ''}">${html}</div>`;
-  modalHost.classList.remove('hidden');
-}
-
-function closeModal() {
-  modalHost.classList.add('hidden');
-  modalHost.innerHTML = '';
-}
-
-modalHost.addEventListener('click', (event) => {
-  if (event.target === modalHost) closeModal();
-  const closer = event.target.closest('[data-close]');
-  if (closer) closeModal();
-});
-
-modalHost.addEventListener('change', (event) => {
-  const target = event.target;
-  if (!(target instanceof HTMLElement)) return;
-  if (['plan-language', 'plan-mode', 'plan-auto-content'].includes(target.id)) {
-    if (state.planForm) {
-      capturePlanForm();
-      renderPlanWizard();
+async function api(path, options = {}) {
+  const { method = 'GET', body, timeout = 45000 } = options;
+  const init = { method, credentials: 'same-origin', headers: {}, signal: undefined };
+  if (body !== undefined) {
+    init.headers['content-type'] = 'application/json';
+    init.body = JSON.stringify(body);
+  }
+  let response;
+  try {
+    response = await withTimeout(
+      (signal) => fetch(path, { ...init, signal }),
+      timeout
+    );
+  } catch (error) {
+    const err = new Error(error?.name === 'AbortError' ? '请求超时，请稍后重试' : '网络异常，无法连接云端');
+    err.code = 'E_NETWORK';
+    throw err;
+  }
+  let data = null;
+  const text = await response.text();
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  if (!response.ok || (data && data.ok === false)) {
+    const err = new Error(data?.message || `请求失败（${response.status}）`);
+    err.status = response.status;
+    err.code = data?.code || `HTTP_${response.status}`;
+    err.details = data?.details || null;
+    if (response.status === 401 && state.me && path !== '/api/auth/login') {
+      state.me = null;
+      showLogin();
     }
-    return;
+    throw err;
   }
-  // 素材库弹窗：“选整部”联动分集复选
-  if (target instanceof HTMLInputElement && target.dataset.apexDrama) {
-    const checked = target.checked;
-    const dramaKey = target.dataset.apexDrama;
-    $$(`#apex-import-list input[name="apex-asset"][data-drama="${CSS.escape(dramaKey)}"]`).forEach((box) => {
-      if (!(box instanceof HTMLInputElement) || box.disabled) return;
-      box.checked = checked;
-    });
-  }
-});
+  return data || { ok: true };
+}
 
-/* ---------- Auth ---------- */
+async function agentFetch(path, options = {}, timeout = 8000) {
+  const { method = 'GET', body } = options;
+  const init = {
+    method,
+    headers: { 'x-streamx-local': '1' },
+    signal: undefined,
+  };
+  if (body !== undefined) {
+    init.headers['content-type'] = 'application/json';
+    init.body = JSON.stringify(body);
+  }
+  let response;
+  try {
+    response = await withTimeout((signal) => fetch(`${state.agentBase}${path}`, { ...init, signal }), timeout);
+  } catch (error) {
+    const err = new Error(error?.name === 'AbortError' ? '本机助手请求超时' : '无法连接本机助手（确认 Agent 已启动）');
+    err.code = 'E_AGENT_OFFLINE';
+    throw err;
+  }
+  let data = null;
+  const text = await response.text();
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  if (!response.ok || (data && data.ok === false)) {
+    const err = new Error(data?.message || `本机助手返回错误（${response.status}）`);
+    err.status = response.status;
+    err.code = data?.code || `AGENT_${response.status}`;
+    err.details = data?.details || null;
+    throw err;
+  }
+  return data || { ok: true };
+}
+
+/* ---------- 登录 / 路由 ---------- */
+function showLogin() {
+  stopPolling();
+  $('#app-view')?.classList.add('hidden');
+  $('#login-view')?.classList.remove('hidden');
+  setTimeout(() => $('#login-username')?.focus(), 60);
+}
+
+function showApp() {
+  $('#login-view')?.classList.add('hidden');
+  $('#app-view')?.classList.remove('hidden');
+  const name = state.me?.username || 'admin';
+  const userName = $('#user-name');
+  if (userName) userName.textContent = name;
+  const avatar = $('#user-avatar');
+  if (avatar) avatar.textContent = String(name).slice(0, 1).toUpperCase();
+  const role = $('#user-role');
+  if (role) role.textContent = state.me?.role || 'admin';
+  const params = new URLSearchParams(location.search);
+  const tab = params.get('tab');
+  setTab(tab && TABS[tab] ? tab : state.tab || 'workbench');
+  startPolling();
+}
+
+function updateNav() {
+  $$('#side-nav .nav-item').forEach((el) => el.classList.toggle('active', el.dataset.tab === state.tab));
+  const meta = TABS[state.tab] || TABS.workbench;
+  const title = $('#page-title');
+  const sub = $('#page-subtitle');
+  if (title) title.textContent = meta.title;
+  if (sub) sub.textContent = meta.subtitle;
+}
+
+function setStatusPill() {
+  const pill = $('#ws-pill');
+  if (!pill) return;
+  const online = Boolean(state.me);
+  pill.classList.toggle('online', online);
+  pill.classList.toggle('offline', !online);
+  const label = pill.querySelector('span');
+  if (label) label.textContent = online ? '云端已连接' : '未连接';
+}
+
+function updateBadges() {
+  const health = state.overview?.health;
+  const workbenchBadge = $('#badge-workbench');
+  if (workbenchBadge) {
+    const bad = Boolean(health && (health.fbInvalidTargets > 0 || health.unboundSeats > 0 || health.pendingReviewSeats > 0 || health.checkFailedSeats > 0 || health.cronStatus === 'ERROR'));
+    workbenchBadge.textContent = bad ? '!' : '';
+    workbenchBadge.style.display = bad ? '' : 'none';
+  }
+  const systemBadge = $('#badge-system');
+  if (systemBadge) {
+    const bad = Boolean(health && (health.fbInvalidTargets > 0 || health.unboundSeats > 0 || health.pendingReviewSeats > 0 || health.checkFailedSeats > 0));
+    systemBadge.textContent = bad ? '!' : '';
+    systemBadge.style.display = bad ? '' : 'none';
+  }
+  const quotaBadge = $('#badge-quota');
+  if (quotaBadge) {
+    const count = state.quota?.totals?.baselineTasks || 0;
+    quotaBadge.textContent = count > 0 ? `${count}` : '';
+    quotaBadge.style.display = count > 0 ? '' : 'none';
+  }
+}
+
+async function setTab(tab) {
+  if (!TABS[tab]) return;
+  state.tab = tab;
+  state.error = null;
+  updateNav();
+  setStatusPill();
+  const content = $('#content');
+  if (content) content.innerHTML = '<div class="empty">正在加载…</div>';
+  try {
+    await loadTab(tab);
+  } catch (error) {
+    if (error?.status === 401 || !state.me) return;
+    if (content) {
+      content.innerHTML = `<div class="panel"><div class="empty">加载失败：${esc(error.message || '未知错误')}<br/><button type="button" class="btn btn-ghost btn-sm" data-action="refresh" style="margin-top:10px">重试</button></div></div>`;
+    }
+  }
+}
+
+async function refreshActive(silent = false) {
+  if (!state.me || state.tickBusy) return;
+  state.tickBusy = true;
+  try {
+    if (!silent && $('#content')) $('#content').innerHTML = '<div class="empty">正在刷新…</div>';
+    await loadTab(state.tab);
+  } catch (error) {
+    if (!silent) toast(error.message || '刷新失败', 'error');
+  } finally {
+    state.tickBusy = false;
+  }
+}
+
+function startPolling() {
+  stopPolling();
+  state.pollTimer = setInterval(() => {
+    if (document.hidden || !state.me) return;
+    if (state.tab === 'plan' || state.tab === 'materials') return;
+    if (!$('#modal-host')?.classList.contains('hidden')) return;
+    refreshActive(true).catch(() => undefined);
+  }, 20000);
+}
+
+function stopPolling() {
+  if (state.pollTimer) clearInterval(state.pollTimer);
+  state.pollTimer = null;
+}
+
+async function loadTab(tab) {
+  if (tab === 'workbench') return loadWorkbench();
+  if (tab === 'materials') return loadMaterials();
+  if (tab === 'plan') return loadPlan();
+  if (tab === 'quota') return loadQuota();
+  if (tab === 'reports') return loadReports();
+  if (tab === 'system') return loadSystem();
+}
+
 async function checkAuth() {
   try {
     const data = await api('/api/auth/me');
-    state.me = data.user;
-    state.realtime = Boolean(data.realtime);
+    state.me = data.user || { username: 'admin' };
     showApp();
   } catch {
     showLogin();
   }
 }
 
-function showLogin() {
-  closeWS();
-  stopPolling();
-  $('#app-view').classList.add('hidden');
-  $('#login-view').classList.remove('hidden');
-  setTimeout(() => $('#login-username')?.focus(), 50);
-}
-
-function showApp() {
-  $('#login-view').classList.add('hidden');
-  $('#app-view').classList.remove('hidden');
-  const name = state.me?.username || 'admin';
-  $('#user-name').textContent = name;
-  $('#user-avatar').textContent = name.slice(0, 1).toUpperCase();
-  $('#user-role').textContent = state.me?.role || 'admin';
-  if (state.realtime) {
-    connectWS();
-  } else {
-    setConnPill('online', '自动刷新中');
-    startPolling();
-  }
-  const params = new URLSearchParams(location.search);
-  const wantTab = params.get('tab');
-  const prefLang = params.get('lang') || '';
-  const prefDrama = params.get('drama') || '';
-  if (wantTab && TAB_META[wantTab]) {
-    state.tab = wantTab;
-    $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.tab === wantTab));
-    const [title, subtitle] = TAB_META[wantTab];
-    $('#page-title').textContent = title;
-    $('#page-subtitle').textContent = subtitle;
-    if (wantTab === 'plans') {
-      state.planPrefillDrama = prefDrama;
-      state.planForm = { ...defaultPlanForm(), language: LANGUAGE_LABELS[prefLang] ? prefLang : 'ja' };
-    }
-  }
-  refreshCurrent(true).then(() => {
-    if (wantTab === 'plans' && state.me && state.plans.length >= 0) {
-      openPlanWizard();
-    }
-  });
-}
-
-$('#login-form').addEventListener('submit', async (event) => {
-  event.preventDefault();
-  const errorBox = $('#login-error');
-  const submit = $('#login-submit');
-  errorBox.classList.add('hidden');
-  submit.disabled = true;
-  submit.textContent = '登录中…';
+async function safeAgent(path, timeout = 4000) {
   try {
-    const data = await api('/api/auth/login', {
-      method: 'POST',
-      body: { username: $('#login-username').value.trim(), password: $('#login-password').value },
-    });
-    state.me = data.user;
-    state.realtime = Boolean(data.realtime);
-    $('#login-password').value = '';
-    showApp();
-  } catch (error) {
-    errorBox.textContent = error.message || '登录失败';
-    errorBox.classList.remove('hidden');
-  } finally {
-    submit.disabled = false;
-    submit.textContent = '登录';
-  }
-});
-
-$('#logout-btn').addEventListener('click', async () => {
-  try {
-    await api('/api/auth/logout', { method: 'POST' });
+    return await agentFetch(path, { method: 'GET' }, timeout);
   } catch {
-    /* ignore */
-  }
-  state.me = null;
-  showLogin();
-});
-
-/* ---------- Realtime ---------- */
-function setConnPill(status, text) {
-  const pill = $('#ws-pill');
-  pill.classList.remove('online', 'offline');
-  if (status) pill.classList.add(status);
-  $('span', pill).textContent = text;
-}
-
-function connectWS() {
-  closeWS();
-  if (!state.me || !state.realtime) {
-    startPolling();
-    return;
-  }
-  try {
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const SocketCtor = window['Web' + 'Socket'];
-    const ws = new SocketCtor(`${proto}//${location.host}/api/ws`);
-    state.ws = ws;
-    ws.onopen = () => {
-      state.wsOpen = true;
-      setConnPill('online', '实时已连接');
-      stopPolling();
-    };
-    ws.onmessage = (event) => {
-      let msg = null;
-      try {
-        msg = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-      if (!msg || msg.type === 'HELLO' || msg.type === 'PONG') return;
-      scheduleRefresh();
-    };
-    ws.onclose = () => {
-      state.wsOpen = false;
-      setConnPill('offline', '实时断开，重连中');
-      startPolling();
-      if (state.me) setTimeout(() => state.me && !state.wsOpen && connectWS(), 3500);
-    };
-    ws.onerror = () => {
-      try {
-        ws.close();
-      } catch {
-        /* ignore */
-      }
-    };
-  } catch {
-    startPolling();
+    return null;
   }
 }
 
-function closeWS() {
-  if (state.ws) {
-    try {
-      state.ws.onclose = null;
-      state.ws.close();
-    } catch {
-      /* ignore */
-    }
-    state.ws = null;
-  }
-  state.wsOpen = false;
-}
-
-function startPolling() {
-  if (state.pollTimer) return;
-  state.pollTimer = setInterval(() => {
-    if (state.me && !document.hidden) refreshCurrent(true);
-  }, 5000);
-}
-
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && state.me) refreshCurrent(true);
-});
-
-function stopPolling() {
-  if (state.pollTimer) {
-    clearInterval(state.pollTimer);
-    state.pollTimer = null;
-  }
-}
-
-function scheduleRefresh() {
-  if (state.refreshTimer) clearTimeout(state.refreshTimer);
-  state.refreshTimer = setTimeout(() => {
-    state.refreshTimer = null;
-    refreshCurrent(true);
-  }, 500);
-}
-
-/* ---------- Navigation ---------- */
-$('#side-nav').addEventListener('click', (event) => {
-  const btn = event.target.closest('[data-tab]');
-  if (!btn) return;
-  switchTab(btn.dataset.tab);
-});
-
-function switchTab(tab) {
-  if (!TAB_META[tab]) return;
-  state.tab = tab;
-  if (tab !== 'batches') {
-    state.batchDetailId = null;
-    state.batchDetail = null;
-  }
-  $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
-  const [title, subtitle] = TAB_META[tab];
-  $('#page-title').textContent = title;
-  $('#page-subtitle').textContent = subtitle;
-  if (tab === 'accounts') state.accountsFingerprint = '';
-  refreshCurrent();
-}
-
-$('#refresh-btn').addEventListener('click', () => refreshCurrent());
-
-async function refreshCurrent(silent = false) {
-  try {
-    if (state.tab === 'overview') await loadOverview();
-    else if (state.tab === 'devices') await loadDevices();
-    else if (state.tab === 'accounts') await loadAccounts(!silent);
-    else if (state.tab === 'contents') await loadContents();
-    else if (state.tab === 'plans') await loadPlans();
-    else if (state.tab === 'batches') await loadBatches();
-    else if (state.tab === 'jobs') await loadJobs();
-    else if (state.tab === 'records') await loadRecords();
-  } catch (error) {
-    if (!silent && error.status !== 401) toast(error.message || '加载失败', 'error');
-  }
-  updateBadges();
-}
-
-async function updateBadges() {
-  try {
-    const data = await api('/api/overview');
-    const ov = data.overview;
-    state.overview = ov;
-    const bindActive = state.bindSessions.filter((b) => b.status === 'DETECTED').length;
-    const accOffline = (ov.accounts.statuses.NEEDS_LOGIN || 0) + (ov.accounts.statuses.CHECK_FAILED || 0);
-    $('#badge-devices').textContent = ov.devices.total ? `${ov.devices.online}/${ov.devices.total}` : '';
-    $('#badge-accounts').textContent = accOffline ? String(accOffline) : '';
-    $('#badge-accounts').classList.toggle('alert', accOffline > 0);
-    const active = ov.batches.active || 0;
-    $('#badge-batches').textContent = bindActive ? `待确认 ${bindActive}` : active ? String(active) : '';
-    $('#badge-batches').classList.toggle('alert', bindActive > 0);
-  } catch {
-    /* ignore */
-  }
-}
-
-/* ================= Overview ================= */
-async function loadOverview() {
-  const [ovRes, bsRes, batchRes, storageRes, rollingRes] = await Promise.all([
+/* ================= 工作台 ================= */
+async function loadWorkbench() {
+  const results = await Promise.allSettled([
     api('/api/overview'),
-    api('/api/bind-sessions'),
-    api('/api/batches?limit=8'),
-    agentFetch('/local/storage/status', { method: 'GET' }, 6000).catch(() => null),
-    agentFetch('/local/rolling/status', { method: 'GET' }, 6000).catch(() => null),
+    api('/api/account-matrix'),
+    api(`/api/quota/today?language=${encodeURIComponent(state.quotaLang)}`),
+    api('/api/sessions?limit=30'),
+    api('/api/platform-schedule-policy'),
+    api('/api/publish-records?limit=8'),
+    safeAgent('/local/health'),
+    safeAgent('/local/storage/status'),
   ]);
-  state.overview = ovRes.overview;
-  state.bindSessions = bsRes.bindSessions || [];
-  state.batches = batchRes.batches || [];
-  state.storageStatus = storageRes || null;
-  state.rollingStatus = rollingRes?.run || null;
-  const ov = state.overview;
-  const accStatuses = ov.accounts.statuses || {};
-  const jobStatuses = ov.jobs.statuses || {};
-  const onlineAccounts = accStatuses.ONLINE || 0;
-  const pendingJobs = (jobStatuses.PENDING || 0) + (jobStatuses.ASSIGNED || 0);
-  const runningJobs = ['OPENING', 'UPLOADING', 'FILLING', 'SUBMITTING', 'VERIFYING'].reduce(
-    (sum, key) => sum + (jobStatuses[key] || 0),
-    0
-  );
-  const needManual = jobStatuses.NEEDS_MANUAL || 0;
-  const needLogin = jobStatuses.NEEDS_LOGIN || 0;
-  const activeBinds = state.bindSessions.filter((b) =>
-    ['PENDING', 'OPENING', 'WAITING_LOGIN', 'DETECTED'].includes(b.status)
-  );
-
-  contentEl.innerHTML = `
-    <div class="stats-grid">
-      <div class="stat-card">
-        <div class="label">在线设备</div>
-        <div class="value">${ov.devices.online} / ${ov.devices.total}</div>
-        <div class="sub">90 秒内有心跳的设备</div>
-      </div>
-      <div class="stat-card">
-        <div class="label">在线账号</div>
-        <div class="value">${onlineAccounts} / ${ov.accounts.total}</div>
-        <div class="sub">${accStatuses.NEEDS_LOGIN ? `需重新登录 ${accStatuses.NEEDS_LOGIN} 个` : '全部账号状态正常'}</div>
-      </div>
-      <div class="stat-card">
-        <div class="label">进行中任务</div>
-        <div class="value">${runningJobs}</div>
-        <div class="sub">等待中 ${pendingJobs} 个</div>
-      </div>
-      <div class="stat-card">
-        <div class="label">需要关注</div>
-        <div class="value">${needManual + needLogin}</div>
-        <div class="sub">人工处理 ${needManual} · 需登录 ${needLogin}</div>
-      </div>
-    </div>
-
-    ${renderStoragePanel(state.storageStatus)}
-    ${renderRollingPanel(state.rollingStatus)}
-
-    ${
-      activeBinds.length
-        ? `<div class="panel">
-            <div class="panel-head"><h2>进行中的绑定 / 重登会话</h2><span class="hint">系统检测到登录身份后请确认绑定</span></div>
-            <div class="stack">${activeBinds.map(renderBindSessionCard).join('')}</div>
-          </div>`
-        : ''
-    }
-
-    <div class="panel">
-      <div class="panel-head">
-        <h2>最近的发布批次</h2>
-        <button type="button" class="btn btn-ghost btn-sm" data-action="goto-batches">查看全部</button>
-      </div>
-      ${
-        state.batches.length
-          ? `<div class="stack">${state.batches.map(renderBatchCard).join('')}</div>`
-          : `<div class="empty">还没有发布任务。先在「设备」页完成本机助手配对，再在「账号」页绑定账号。</div>`
-      }
-    </div>
-
-    <div class="panel">
-      <div class="panel-head"><h2>快速开始</h2></div>
-      <div class="kv">
-        <dt>第 1 步</dt><dd>启动本机助手，在「设备」页生成一次性配对码并输入到本机助手页面。</dd>
-        <dt>第 2 步</dt><dd>在「账号」页选择设备与平台新增绑定，登录后确认身份。</dd>
-        <dt>第 3 步</dt><dd>在「视频内容」页上传视频（视频仅保存在本机，不经过云端）。</dd>
-        <dt>第 4 步</dt><dd>勾选若干平台若干账号创建发布批次，在此查看每个账号的进度与结果。</dd>
-      </div>
-    </div>`;
+  const [ov, mx, qt, ss, po, rec, lh, st] = results;
+  if (ov.status === 'fulfilled') state.overview = ov.value.overview || ov.value;
+  if (mx.status === 'fulfilled') state.matrix = mx.value;
+  if (qt.status === 'fulfilled') state.quota = qt.value.quota || qt.value;
+  if (ss.status === 'fulfilled') state.sessions = ss.value.sessions || [];
+  if (po.status === 'fulfilled') state.policies = po.value;
+  if (rec.status === 'fulfilled') state.records = rec.value.records || [];
+  state.localHealth = lh.status === 'fulfilled' ? lh.value : null;
+  state.storage = st.status === 'fulfilled' ? st.value : null;
+  if (ov.status === 'rejected') throw ov.reason;
+  updateBadges();
+  renderWorkbench();
 }
 
-function renderStoragePanel(st) {
-  if (!st) {
-    return `<div class="panel">
-      <div class="panel-head"><h2>本机磁盘与素材回收</h2><span class="hint">未连接本机助手</span></div>
-      <div class="hint">启动本机助手后这里会显示各磁盘水位、素材占用与已回收空间。</div>
-    </div>`;
+function healthChecks() {
+  const h = state.overview?.health || {};
+  const lh = state.localHealth;
+  const st = state.storage;
+  const checks = [];
+  const push = (key, label, level, value, extra = {}) => checks.push({ key, label, level, value, ...extra });
+
+  const matrixBad = Number(h.unboundSeats || 0) + Number(h.pendingReviewSeats || 0) + Number(h.checkFailedSeats || 0);
+  if (h.matrixSeats === undefined) push('matrix', '账号矩阵', 'warn', '暂无数据');
+  else if (matrixBad > 0) push('matrix', '账号矩阵', 'bad', `ACTIVE ${h.matrixActiveSeats}/${h.matrixSeats} · UNBOUND ${h.unboundSeats} · 待审 ${h.pendingReviewSeats} · 校验失败 ${h.checkFailedSeats}`, { goto: 'system' });
+  else push('matrix', '账号矩阵', 'ok', `ACTIVE ${h.matrixActiveSeats}/${h.matrixSeats}`);
+
+  if (Number(h.fbInvalidTargets || 0) > 0) push('fb', 'FB 目标', 'bad', `${h.fbInvalidTargets} 个非法目标（需 page/…）`, { goto: 'system' });
+  else push('fb', 'FB 目标', 'ok', '全部合法');
+
+  const minExt = h.minExtensionVersion || '2.2.10';
+  const extVersion = lh?.extension?.version || h.latestExtensionVersion || '';
+  if (!lh) push('extension', '扩展版本', 'warn', `本机助手未连接（要求 ≥${minExt}）`, { goto: 'system' });
+  else if (extVersion && String(extVersion).localeCompare(minExt, undefined, { numeric: true }) < 0) push('extension', '扩展版本', 'bad', `${extVersion}（要求 ≥${minExt}）`, { goto: 'system' });
+  else push('extension', '扩展版本', extVersion ? 'ok' : 'warn', extVersion || '未安装');
+
+  if (!lh) push('agent', '本机 Agent', 'warn', '17892 不可达', { goto: 'system' });
+  else push('agent', '本机 Agent', 'ok', `v${lh.agentVersion || '-'}`);
+
+  if (h.cronStatus === 'OK' && h.cronLastRun) {
+    const age = Date.now() - new Date(h.cronLastRun).getTime();
+    if (age > 180000) push('cron', 'cron 心跳', 'warn', `最近 ${fmtTime(h.cronLastRun)}（>3 分钟）`, { goto: 'system' });
+    else push('cron', 'cron 心跳', 'ok', `最近 ${fmtTime(h.cronLastRun)} · 物化 ${h.lastMaterialized ?? 0}`);
+  } else if (h.cronStatus === 'ERROR') {
+    push('cron', 'cron 心跳', 'bad', `错误：${h.cronError || '未知'}`, { goto: 'system' });
+  } else if (h.cronStatus && h.cronStatus !== 'UNKNOWN') {
+    push('cron', 'cron 心跳', 'warn', h.cronLastRun ? `最近 ${fmtTime(h.cronLastRun)} · ${h.cronStatus}` : h.cronStatus, { goto: 'system' });
+  } else {
+    push('cron', 'cron 心跳', 'warn', '暂无记录（等待下一分钟 tick）', { goto: 'system' });
   }
-  const levelLabel = { ok: '正常', warn: '注意', block: '空间不足（已阻止新导入）', emergency: '紧急', unknown: '未知' }[st.level] || st.level;
-  const usage = st.usage || {};
-  const stats = st.cleanupStats || {};
-  const health = st.health || {};
-  const mem = health.memory || {};
-  const orphan = health.apexOrphan || {};
-  const lh = health.linkHealth || st.linkHealth || {};
-  const pause = st.autoPause || { paused: false, reasons: [] };
-  const lastCheck = st.lastSelfCheck || null;
-  const disks = Array.isArray(st.disks) && st.disks.length ? st.disks : (st.disk ? [st.disk] : []);
-  const pauseHtml = pause.paused
-    ? `<div style="margin:10px 0;padding:10px 12px;border:1px solid rgba(239,68,68,.5);background:rgba(127,29,29,.25);border-radius:10px">
-        <strong style="color:#fca5a5">新任务已自动暂停</strong>
-        <ul style="margin:6px 0 0 18px">${(pause.reasons || []).map((r) => `<li>${esc(r.message || '')}${r.steps ? `<br><span class="hint">建议：${esc(r.steps)}</span>` : ''}</li>`).join('')}</ul>
-      </div>`
-    : '';
-  const failedLinks = (lh.entries || []).filter((e) => !e.ok && !e.expired).slice(0, 6);
-  const memText = `${fmtSize(mem.freePhysBytes || 0)} 可用物理 / ${fmtSize(mem.freeCommitBytes || 0)} 可用提交 · WUDFHost ${fmtSize(mem.wudfHostBytes || 0)}${Number(mem.wudfHostBytes || 0) > 4 * 1024 ** 3 ? '（≥4GB，建议重启系统）' : ''}`;
-  const orphanText = `blob ${Number(orphan.blobFiles || 0)} 个 / ${fmtSize(orphan.blobBytes || 0)}，其中无引用 ${Number(orphan.orphanFiles || 0)} 个 / ${fmtSize(orphan.orphanBytes || 0)}；待处理释放 ${Number(orphan.pendingReleaseFiles || 0)}，待消费回执 ${Number(orphan.pendingAckFiles || 0)}，清理重试 ${Number(orphan.cleanupRetries || 0)}`;
-  const linkText = `健康 ${Number(lh.ok || 0)} / 缓存 ${Number(lh.total || 0)}${failedLinks.length ? `；最近失败：${failedLinks.map((e) => `${e.source}/${e.baseId || '-'}（${e.reason || e.code}）`).join('；')}` : ''}`;
-  const selfCheckText = lastCheck ? `${esc(lastCheck.status || '')} · ${fmtTime(lastCheck.at)}${lastCheck.alerts ? ` · 告警 ${lastCheck.alerts} 项` : ''}` : '尚未生成';
-  const diskRows = disks.map((d) => {
-    const freeGB = Number(d.freeGB || 0);
-    const totalGB = Number(d.totalGB || 0);
-    const usedPct = totalGB ? Math.min(100, Math.round(((totalGB - freeGB) / totalGB) * 100)) : 0;
-    const barColor = d.level === 'ok' ? 'var(--ok, #22c55e)' : d.level === 'warn' ? '#f59e0b' : '#ef4444';
-    return `<div style="margin-top:6px">
-      <dt>${esc(d.label || '磁盘')} (${esc(d.drive || '')})</dt>
-      <dd><strong>${freeGB.toFixed(2)} GB 可用</strong> / ${totalGB.toFixed(2)} GB（已用 ${usedPct}%）<span class="hint"> · ${esc(d.level || '')}</span></dd>
-      <div style="height:8px;background:rgba(148,163,184,.25);border-radius:999px;overflow:hidden;margin-top:4px"><i style="display:block;height:100%;width:${usedPct}%;background:${barColor}"></i></div>
-    </div>`;
-  }).join('');
-  return `<div class="panel">
-    <div class="panel-head">
-      <h2>本机磁盘与素材回收</h2>
-      <div class="actions">
-        <span class="badge ${st.level === 'ok' ? 'ONLINE' : st.level === 'warn' ? 'PENDING' : 'FAILED'}">${esc(levelLabel)}</span>
-        <button type="button" class="btn btn-ghost btn-sm" data-action="storage-selfcheck">运行每日自检</button>
-        <button type="button" class="btn btn-ghost btn-sm" data-action="storage-cleanup">立即清理已完成素材</button>
-      </div>
+
+  if (Number(h.deviceOnline || 0) <= 0) push('devices', '设备在线', 'bad', '0 台在线', { goto: 'system' });
+  else push('devices', '设备在线', 'ok', `${h.deviceOnline}/${state.overview?.devices?.total ?? '-'} 在线`);
+
+  push('sessions', '运行中会话', Number(h.activeSessions || 0) > 0 ? 'warn' : 'ok', `${Number(h.activeSessions || 0)} 个 RUNNING`);
+
+  if (st) {
+    const mem = st.health?.memory || {};
+    const freeCommitGB = Number(mem.freeCommitBytes || 0) / 1024 ** 3;
+    const freePhysGB = Number(mem.freePhysBytes || 0) / 1024 ** 3;
+    const paused = Boolean(st.autoPause?.paused);
+    if (paused) push('memory', '内存 / 自动暂停', 'bad', `自动暂停中：${safeArr(st.autoPause?.reasons).map((r) => r.code || r.message).join(', ')}`, { goto: 'system' });
+    else if ((mem.freeCommitBytes > 0 && freeCommitGB < 2) || freePhysGB < 1) push('memory', '内存', 'warn', `可用物理 ${freePhysGB.toFixed(1)}GB${mem.freeCommitBytes > 0 ? ` · 提交 ${freeCommitGB.toFixed(1)}GB` : ''}`, { goto: 'system' });
+    else push('memory', '内存 / 自动暂停', 'ok', `可用物理 ${freePhysGB.toFixed(1)}GB · 未暂停`, { goto: 'system' });
+    const disks = safeArr(st.disks);
+    const worst = disks.find((d) => d.level === 'emergency' || d.level === 'critical');
+    if (worst) push('disk', '磁盘', 'bad', `${worst.drive || ''} 可用 ${(Number(worst.free || 0) / 1024 ** 3).toFixed(2)}GB（${worst.level}）`, { goto: 'system' });
+    else if (disks[0]) push('disk', '磁盘', 'ok', `${disks[0].drive || ''} 可用 ${(Number(disks[0].free || 0) / 1024 ** 3).toFixed(2)}GB`, { goto: 'system' });
+  } else if (h.autoPausePaused) {
+    push('memory', '自动暂停', 'bad', `自动暂停中（云端上报 ${h.autoPauseDevice || 'Agent'}）：${safeArr(h.autoPauseReasons).map((r) => r.code || r.message).join(', ')}`, { goto: 'system' });
+  } else {
+    push('memory', '内存 / 磁盘', 'warn', '本机助手未连接，无法读取');
+  }
+
+  const keep = lh?.keepAwake;
+  if (!lh) push('keepawake', '防休眠', 'warn', '未知');
+  else push('keepawake', '防休眠', keep?.active || keep?.enabled ? 'ok' : 'warn', keep?.active || keep?.enabled ? '已开启' : '未开启');
+
+  const yt = safeArr(state.policies?.policies).find((p) => p.platform === 'youtube');
+  if (!yt) push('youtube', 'YouTube 原生排程', 'warn', '策略未加载');
+  else if (yt.measured && yt.verifiedAt) push('youtube', 'YouTube 原生排程', 'ok', `已实测（${fmtTime(yt.verifiedAt)}）`);
+  else push('youtube', 'YouTube 原生排程', 'warn', `未实测（保守 ≤${yt.maxHorizonDays ?? 14} 天 · 提前 ${yt.minLeadMinutes ?? '-'} 分钟）`);
+
+  return checks;
+}
+
+function healthBannerHtml(checks, withDetails = true) {
+  const bad = checks.filter((c) => c.level === 'bad').length;
+  const warn = checks.filter((c) => c.level === 'warn').length;
+  const level = bad ? 'bad' : warn ? 'warn' : 'good';
+  const title = bad ? `系统健康：${bad} 项异常` : warn ? `系统健康：${warn} 项需关注` : '系统健康：全部正常';
+  return `<div class="health-banner ${level}">
+    <div class="health-title">
+      <span>${esc(title)}</span>
+      <button type="button" class="btn btn-ghost btn-sm" data-goto="system">查看系统详情</button>
     </div>
-    ${pauseHtml}
-    <div class="kv">
-      ${diskRows}
-      <dt>系统内存</dt><dd>${esc(memText)}</dd>
-      <dt>ApexSlide Blob / 回执</dt><dd>${esc(orphanText)}</dd>
-      <dt>来源链接健康</dt><dd>${esc(linkText)}</dd>
-      <dt>每日自检</dt><dd>${selfCheckText}</dd>
-      <dt>导入门禁</dt><dd>可用空间低于 ${Number((st.thresholds?.blockFreeBytes || 0) / 1073741824).toFixed(0)} GB 安全水位，或本次素材导入后会低于该水位时，自动阻止新素材导入</dd>
-      <dt>空间占用</dt><dd>ApexSlide 源库 ${fmtSize(usage.apex?.bytes)} · StreamX 工作副本 ${fmtSize(usage.contents?.bytes)} · 封面 ${fmtSize(usage.covers?.bytes)} · Chrome 环境 ${fmtSize(usage.chrome?.bytes)} · 证据 ${fmtSize(usage.evidence?.bytes)}</dd>
-      <dt>已自动回收</dt><dd>累计清理 ${Number(stats.totalFiles || 0)} 个文件 / 实际释放 ${fmtSize(stats.totalBytes)} · 已解除工作副本 ${Number(stats.totalReleased || 0)} 条（${fmtSize(stats.totalUnlinkedBytes)}）· 最近回收 ${fmtTime(stats.lastAt)}</dd>
-      <dt>ApexSlide 源文件释放</dt><dd>已收到释放回执 ${Number(stats.apexReleasedCount || 0)} 条 · 实际释放 ${fmtSize(stats.apexDiskFreedBytes)}（解除源文件 ${fmtSize(stats.apexUnlinkedBytes)}）· 最近回执 ${fmtTime(stats.lastAckAt)}</dd>
-      <dt>保留策略</dt><dd>成功终态后约 3 分钟宽限期自动清理本地副本并通知 ApexSlide 删除源文件；失败/待人工素材保留约 72 小时；封面快照保留用于台账预览；实际释放字节以 ApexSlide 回执为准</dd>
+    <div class="health-items">
+      ${checks
+        .map(
+          (c) => `<span class="health-item ${c.level}" ${c.goto ? `data-goto="${esc(c.goto)}"` : ''} style="cursor:${c.goto ? 'pointer' : 'default'}" title="${esc(c.key)}">
+            ${c.level === 'ok' ? '✓' : c.level === 'warn' ? '!' : '✕'} ${esc(c.label)}：${esc(c.value)}
+          </span>`
+        )
+        .join('')}
     </div>
+    ${withDetails && bad ? `<div class="hint" style="margin-top:8px">异常项可点击跳转到对应页面处理；系统页提供矩阵对账与 FB 重绑指引。</div>` : ''}
   </div>`;
 }
 
-function renderRollingPanel(run) {
-  const today = new Date();
-  const pad = (n) => String(n).padStart(2, '0');
-  const todayStr = `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`;
-  const next = run
-    ? (run.schedule || []).find((d) => !d.prepared && d.date >= todayStr) || (run.schedule || []).find((d) => !d.prepared)
-    : null;
-  const scheduleHtml = run
-    ? `<div class="table-wrap" style="margin-top:8px"><table><thead><tr><th>日期</th><th>状态</th><th>各语种素材</th></tr></thead><tbody>
-        ${(run.schedule || []).map((d) => `<tr>
-          <td>${esc(d.date)} ${d.isToday ? '<span class="lang-chip">今天</span>' : ''}</td>
-          <td>${d.prepared ? '<span class="lang-chip ok">已导入</span>' : '<span class="lang-chip">待准备（未下载）</span>'}</td>
-          <td>${Object.entries(d.languages || {}).map(([lang, x]) => `${esc(LANGUAGE_LABELS[lang] || lang)}：${x.dramaCount} 部 / ${x.assetCount} 条`).join(' · ') || '-'}</td>
-        </tr>`).join('')}
-      </tbody></table></div>`
-    : `<div class="hint" style="margin-top:8px">还没有多天滚动计划。选择天数后只会导入“当天”素材，未来几天仅保存选择清单，不会提前下载占用磁盘。</div>`;
+function quotaCardHtml(q, compact) {
+  if (!q) return `<div class="panel"><div class="empty">今日额度数据不可用</div></div>`;
+  const totals = q.totals || {};
+  const tz = q.timezone || 'Asia/Shanghai';
+  const options = safeArr(q.topupOptions);
+  const baseline = Number(totals.baselineTasks || 0);
+  const accounts = safeArr(q.accounts);
   return `<div class="panel">
     <div class="panel-head">
-      <h2>多天滚动准备（不预下载全部天数）</h2>
-      <span class="hint">只导入今天的素材；未来日期按需逐天准备</span>
-    </div>
-    <div class="toolbar" style="margin-top:0">
-      <label class="field">运行天数
-        <select id="rolling-days">
-          ${[1, 2, 3, 4, 5, 6, 7].map((n) => `<option value="${n}" ${run && Number(run.days) === n ? 'selected' : ''}>${n} 天</option>`).join('')}
-        </select>
-      </label>
-      <label class="field">每天每语种剧数
-        <input type="number" id="rolling-dramas" min="1" max="5" value="${Number(run?.rules?.dailyDramas) || 2}" style="width:80px" />
-      </label>
-      <label class="field">每剧素材数
-        <input type="number" id="rolling-assets" min="1" max="10" value="${Number(run?.rules?.assetsPerDrama) || 5}" style="width:80px" />
-      </label>
-      <div class="field">语种
-        ${['ja', 'th', 'ar', 'es'].map((l) => `<label class="lang-option" style="margin-right:6px"><input type="checkbox" name="rolling-lang" value="${l}" checked /> ${esc(LANGUAGE_LABELS[l] || l)}</label>`).join('')}
+      <div>
+        <h2>今日额度 · ${esc(langLabel(q.language))} · ${esc(q.date || '-')}</h2>
+        <span class="hint">时区 ${esc(tz)} · 基准 ${baseline} 任务 · 剩余 ${totals.remainingClips ?? 0} 条</span>
       </div>
-      <button type="button" class="btn btn-primary btn-sm" data-action="rolling-plan">生成滚动计划（仅导入今天）</button>
-      ${next ? `<button type="button" class="btn btn-ghost btn-sm" data-action="rolling-prepare-day" data-date="${esc(next.date)}">准备 ${esc(next.date)} 素材</button>` : ''}
-      ${run ? `<button type="button" class="btn btn-ghost btn-sm" data-action="rolling-reset">重置滚动计划</button>` : ''}
+      <button type="button" class="btn btn-ghost btn-sm" data-goto="quota">${compact ? '进入今日额度' : '刷新'}</button>
     </div>
-    ${run?.warnings?.length ? `<div class="hint" style="color:#f59e0b;margin-top:6px">${run.warnings.map(esc).join('<br/>')}</div>` : ''}
-    ${scheduleHtml}
+    ${baseline === 0 ? `<div class="warn-item" style="margin-bottom:10px">今天还没有已排计划（基准 0 任务）。加发 1/2 部仅在已有今日计划时可用；请先到「发布计划」创建并启动今天计划。</div>` : ''}
+    <div class="grid grid-4" style="margin-bottom:12px">
+      <div class="kpi ${baseline > 0 ? 'good' : 'warn'}"><div class="kpi-label">今日基准任务</div><div class="kpi-value">${baseline}</div><div class="kpi-sub">已发 ${totals.usedClips ?? totals.usedDramas ?? 0} · 待发 ${totals.pendingClips ?? 0}</div></div>
+      <div class="kpi"><div class="kpi-label">已占条数 / 部数</div><div class="kpi-value">${totals.occupiedClips ?? 0} <span class="muted small">/ ${totals.occupiedDramas ?? 0} 部</span></div><div class="kpi-sub">失败 ${totals.failedClips ?? 0} 条</div></div>
+      <div class="kpi"><div class="kpi-label">剩余条数</div><div class="kpi-value">${totals.remainingClips ?? 0}</div><div class="kpi-sub">每账号每天上限 ${totals.maxDramasPerAccount ?? 4} 部</div></div>
+      <div class="kpi"><div class="kpi-label">参与账号</div><div class="kpi-value">${totals.accountCount ?? accounts.length}</div><div class="kpi-sub">每账号普通/FB/IG/TT/YT 2 条、X 1 条</div></div>
+    </div>
+    ${compact ? '' : renderQuotaAccountsTable(accounts, tz)}
+    <div class="grid grid-2" style="margin-top:12px">
+      ${options
+        .map((opt) => {
+          const blockers = safeArr(opt.blockers);
+          return `<div class="option-card ${opt.available ? '' : 'disabled'} ${state.topupChoice === opt.extraDramas ? 'selected' : ''}">
+            <div class="chip-row">
+              <strong>${esc(opt.label || `每账号加发 ${opt.extraDramas} 部`)}</strong>
+              ${opt.available ? '<span class="lang-chip ok">可用</span>' : '<span class="lang-chip danger">不可用</span>'}
+            </div>
+            <div class="small muted">每账号 +${opt.extraDramas} 部 → 总任务 +${opt.totalExtraTasks ?? 0}（+${opt.totalExtraClips ?? 0} 条）· 加发后今日共 ${opt.afterTotals?.tasks ?? 0} 任务</div>
+            ${blockers.length ? `<div class="small" style="color:#fecaca">${blockers.map((b) => esc(b.message || b.code)).join('；')}</div>` : ''}
+            ${compact ? '' : `<div class="chip-row" style="margin-top:4px">
+              <button type="button" class="btn btn-primary btn-sm" data-action="apply-topup" data-choice="${opt.extraDramas}" ${opt.available && !state.topupBusy ? '' : 'disabled'}>按此方案加发</button>
+              <span class="hint">来源：今日未使用存量剧 + 剩余时段</span>
+            </div>`}
+          </div>`;
+        })
+        .join('')}
+    </div>
+    ${safeArr(q.notes).length ? `<div class="hint" style="margin-top:8px">${safeArr(q.notes).map((n) => esc(n)).join('；')}</div>` : ''}
   </div>`;
 }
 
-async function handleStorageCleanup() {
-  try {
-    const res = await agentFetch('/local/storage/cleanup', { method: 'POST', body: {} }, 120000);
-    toast(`清理完成：${res.purgedCount || 0} 条素材，释放 ${fmtSize(res.freedBytes || 0)}`, 'success');
-    await loadOverview();
-  } catch (error) {
-    toast(error.message || '清理失败', 'error');
-  }
+function renderQuotaAccountsTable(accounts, tz) {
+  if (!accounts.length) return '<div class="empty">暂无账号额度数据</div>';
+  return `<div class="scroll-x"><table class="queue-table">
+    <thead><tr>
+      <th>账号</th><th>平台 / 矩阵</th><th>目标</th><th>每剧条数</th><th>基准/上限</th>
+      <th>已占（部/条）</th><th>剩余（部/条）</th><th>空闲时段</th>
+    </tr></thead>
+    <tbody>
+      ${accounts
+        .map((a) => `<tr>
+          <td><strong>${esc(a.accountLabel || a.accountId)}</strong><div class="hint mono">${esc(a.accountId)}</div></td>
+          <td>${esc(platformLabel(a.platform))}<div class="hint">${esc(a.matrixLabel || '')}</div></td>
+          <td class="small">${esc(a.targetType || '')}/${esc(a.targetName || a.targetId || '-')}</td>
+          <td>${a.cpa ?? '-'}</td>
+          <td>${a.baseDramas ?? '-'} / ${a.maxDramas ?? '-'}</td>
+          <td>${a.occupiedDramas ?? 0} 部 / ${a.occupiedClips ?? 0} 条<div class="hint">已发 ${a.usedClips ?? 0} · 待发 ${a.pendingClips ?? 0} · 失败 ${a.failedClips ?? 0}</div></td>
+          <td>${a.remainingDramas ?? 0} 部 / ${a.remainingClips ?? 0} 条</td>
+          <td class="small">${safeArr(a.freeSlots).slice(0, 6).map((t) => esc(t)).join(' ') || '-'}<div class="hint">${safeArr(a.freeSlots).length} 个（${esc(tz)}）</div></td>
+        </tr>`)
+        .join('')}
+    </tbody>
+  </table></div>`;
 }
 
-async function handleStorageSelfCheck() {
-  try {
-    const res = await agentFetch('/local/storage/selfcheck', { method: 'POST', body: {} }, 30000);
-    toast(`自检完成：${res.status === 'ok' ? '正常' : '发现告警'}${res.alerts ? `（${res.alerts} 项）` : ''}`, res.status === 'ok' ? 'success' : 'error');
-    await loadOverview();
-  } catch (error) {
-    toast(error.message || '自检失败', 'error');
-  }
-}
-
-async function handleRollingPlan() {
-  const days = Number(document.getElementById('rolling-days')?.value) || 1;
-  const dailyDramas = Number(document.getElementById('rolling-dramas')?.value) || 2;
-  const assetsPerDrama = Number(document.getElementById('rolling-assets')?.value) || 5;
-  const languages = $$('input[name="rolling-lang"]:checked').map((el) => el.value);
-  if (!languages.length) return toast('至少选择一个语种', 'error');
-  try {
-    const res = await agentFetch('/local/rolling/plan', {
-      method: 'POST',
-      body: { days, dailyDramas, assetsPerDrama, languages, prepareToday: true },
-    }, 300000);
-    const prep = res.prepared || {};
-    toast(`滚动计划已生成：共 ${days} 天；今天导入 ${prep.importedIds?.length || 0} 条，未来 ${prep.deferredDays || 0} 天仅保存清单未下载`, 'success');
-    await loadOverview();
-  } catch (error) {
-    toast(error.message || '生成滚动计划失败', 'error');
-  }
-}
-
-async function handleRollingPrepareDay(date) {
-  if (!date) return;
-  try {
-    const res = await agentFetch('/local/rolling/prepare-day', { method: 'POST', body: { date } }, 300000);
-    toast(`${date} 已导入 ${res.importedIds?.length || 0} 条素材${res.errors?.length ? `，${res.errors.length} 条失败` : ''}`, res.errors?.length ? 'error' : 'success');
-    await loadOverview();
-  } catch (error) {
-    toast(error.message || '准备当日素材失败', 'error');
-  }
-}
-
-async function handleRollingReset() {
-  try {
-    await agentFetch('/local/rolling/reset', { method: 'POST', body: {} });
-    toast('滚动计划已重置', 'success');
-    await loadOverview();
-  } catch (error) {
-    toast(error.message || '重置失败', 'error');
-  }
-}
-
-/* ================= Devices ================= */
-async function loadDevices() {
-  const data = await api('/api/devices');
-  state.devices = data.devices || [];
-  contentEl.innerHTML = `
-    <div class="panel">
-      <div class="panel-head">
-        <h2>本机助手与设备</h2>
-        <div class="actions">
-          <button type="button" class="btn btn-primary btn-sm" data-action="pair-code">生成配对码</button>
-        </div>
-      </div>
-      ${
-        state.devices.length
-          ? `<div class="stack">${state.devices.map(renderDeviceCard).join('')}</div>`
-          : `<div class="empty">还没有配对设备。点击「生成配对码」，在本机助手页面输入配对码完成配对。</div>`
-      }
-    </div>
-
-    <div class="panel">
-      <div class="panel-head"><h2>配对与运行说明</h2></div>
-      <div class="kv">
-        <dt>配对流程</dt><dd>控制台生成 8 位一次性配对码 → 在本机助手页面输入配对码 → 自动连接并同步任务进度。</dd>
-        <dt>并发参数</dt><dd>默认每设备 2 个并发环境、单账号串行、账号间隔 60–180 秒；可按设备调整（并发 1–4，间隔 30–600 秒）。</dd>
-        <dt>运行环境</dt><dd>本机助手会自动准备运行环境，每个账号使用独立的登录环境，互不影响。</dd>
-      </div>
-    </div>`;
-}
-
-function renderDeviceCard(device) {
-  const s = device.settings || {};
-  const info = device.info || {};
-  return `
-    <div class="item-card">
-      <div>
-        <div class="title">
-          ${esc(device.name)}
-          ${badge(device.status, { ONLINE: '在线', OFFLINE: '离线' })}
-          <span class="badge">${esc(device.platform || 'windows')}</span>
-        </div>
-        <div class="meta">
-          账号 ${device.onlineAccounts || 0} 在线 / ${device.accounts || 0} 已绑定 ·
-          并发 ${s.maxConcurrent || 2} · 账号间隔 ${s.intervalMin || 60}–${s.intervalMax || 180} 秒 ·
-          助手版本 ${esc(device.agentVersion || '-')} · 组件版本 ${esc(device.extensionVersion || '-')}
-          <br />
-          最近在线 ${fmtTime(device.lastSeenAt)} ${info.hostname ? `· 主机 ${esc(info.hostname)}` : ''}
-        </div>
-      </div>
-      <div class="actions">
-        <button type="button" class="btn btn-ghost btn-sm" data-action="device-settings" data-id="${esc(device.id)}">参数设置</button>
-        <button type="button" class="btn btn-danger btn-sm" data-action="device-delete" data-id="${esc(device.id)}">移除设备</button>
-      </div>
-    </div>`;
-}
-
-async function openPairingModal() {
-  try {
-    const data = await api('/api/devices/pairing-code', { method: 'POST', body: { expiresInSec: 600 } });
-    state.pairCode = data.code;
-    openModal(`
-      <h2>设备配对码</h2>
-      <p class="modal-sub">请在 10 分钟内把配对码输入到本机助手页面，配对码仅可使用一次。</p>
-      <div class="pair-code" id="pair-code-value">${esc(data.code)}</div>
-      <p class="modal-sub" style="margin-top: 12px">过期时间：${fmtTime(data.expiresAt)}</p>
-      <div class="modal-actions">
-        <button type="button" class="btn btn-ghost btn-sm" data-action="copy-pair-code">复制配对码</button>
-        <button type="button" class="btn btn-primary btn-sm" data-close>完成</button>
-      </div>`);
-  } catch (error) {
-    toast(error.message || '生成配对码失败', 'error');
-  }
-}
-
-function openDeviceSettingsModal(deviceId) {
-  const device = state.devices.find((d) => d.id === deviceId);
-  if (!device) return;
-  const s = device.settings || {};
-  openModal(`
-    <h2>设备参数设置</h2>
-    <p class="modal-sub">${esc(device.name)} · 参数会随下一次同步下发到本机助手。</p>
-    <div class="form-grid">
-      <label class="field">设备名称
-        <input type="text" id="dev-name" value="${esc(device.name)}" maxlength="60" />
-      </label>
-      <div class="form-grid two">
-        <label class="field">并发环境数（1–4）
-          <input type="number" id="dev-max-concurrent" min="1" max="4" value="${Number(s.maxConcurrent) || 2}" />
-        </label>
-        <label class="field">账号间隔上限（30–600 秒）
-          <input type="number" id="dev-interval-max" min="30" max="600" value="${Number(s.intervalMax) || 180}" />
-        </label>
-      </div>
-      <label class="field">账号间隔下限（30–600 秒，且不大于上限）
-        <input type="number" id="dev-interval-min" min="30" max="600" value="${Number(s.intervalMin) || 60}" />
-      </label>
-    </div>
-    <div class="modal-actions">
-      <button type="button" class="btn btn-ghost btn-sm" data-close>取消</button>
-      <button type="button" class="btn btn-primary btn-sm" data-action="device-settings-save" data-id="${esc(device.id)}">保存设置</button>
-    </div>`);
-}
-
-/* ================= Accounts ================= */
-function accountsFingerprint(accounts, devices, bindSessions) {
-  return JSON.stringify({
-    a: accounts.map((a) => [a.id, a.label, a.platform, a.status, a.enabled, a.targetName, a.targetId, a.languages, a.lastCheckAt, a.lastOnlineAt]),
-    d: devices.map((d) => [d.id, d.name, d.online]),
-    b: bindSessions.map((b) => [b.id, b.status, b.label, b.detectedId, b.detectedName, b.targets, b.error]),
-  });
-}
-
-async function loadAccounts(force = false) {
-  const [accRes, devRes, bsRes] = await Promise.all([
-    api('/api/accounts'),
-    api('/api/devices'),
-    api('/api/bind-sessions'),
-  ]);
-  state.accounts = accRes.accounts || [];
-  state.devices = devRes.devices || [];
-  state.bindSessions = bsRes.bindSessions || [];
-  const fingerprint = accountsFingerprint(state.accounts, state.devices, state.bindSessions);
-  // 数据无变化时完全不重绘；指针按下期间或正在操作表单控件时暂缓重绘，避免点击语种时卡片被刷新打断
-  const active = document.activeElement;
-  const busy = Boolean(active && contentEl.contains(active) && /^(INPUT|SELECT|TEXTAREA)$/.test(active.tagName));
-  if (
-    state.tab === 'accounts' &&
-    !force &&
-    (fingerprint === state.accountsFingerprint || busy || state.accountsPointerDown)
-  ) {
-    return;
-  }
-  state.accountsFingerprint = fingerprint;
-  const activeBinds = state.bindSessions.filter((b) =>
-    ['PENDING', 'OPENING', 'WAITING_LOGIN', 'DETECTED'].includes(b.status)
-  );
-  const recentDone = state.bindSessions.filter((b) => !activeBinds.includes(b)).slice(0, 5);
-  const ui = state.accountsUi;
-  if (!ui.deviceId || !state.devices.some((d) => d.id === ui.deviceId)) {
-    ui.deviceId = state.devices[0]?.id || '';
-  }
-  if (!PLATFORMS.includes(ui.platform)) ui.platform = 'youtube';
-
-  contentEl.innerHTML = `
-    <div class="panel">
-      <div class="panel-head">
-        <h2>新增账号绑定</h2>
-        <span class="hint">绑定与发布分离；每个账号使用独立的登录环境</span>
-      </div>
-      <div class="toolbar">
-        <label class="field inline">目标设备
-          <select id="bind-device">
-            ${state.devices
-              .map(
-                (d) =>
-                  `<option value="${esc(d.id)}" ${d.id === ui.deviceId ? 'selected' : ''}>${esc(d.name)}${
-                    d.online ? '' : '（离线）'
-                  }</option>`
-              )
-              .join('')}
-          </select>
-        </label>
-        <label class="field inline">平台
-          <select id="bind-platform">
-            ${PLATFORMS.map(
-              (p) => `<option value="${p}" ${p === ui.platform ? 'selected' : ''}>${platformLabel(p)}</option>`
-            ).join('')}
-          </select>
-        </label>
-        <label class="field grow">备注名称（可选）
-          <input type="text" id="bind-label" value="${esc(ui.label || '')}" placeholder="例如：主频道 / 日常号" maxlength="60" />
-        </label>
-        <button type="button" class="btn btn-primary" data-action="bind-create" ${
-          state.devices.length && !state.bindCreating ? '' : 'disabled'
-        }>${state.bindCreating ? '创建中…' : '开始绑定'}</button>
-      </div>
-      ${state.devices.length ? '' : '<div class="empty" style="margin-top: 12px">请先在「设备」页完成设备配对。</div>'}
-    </div>
-
-    ${
-      activeBinds.length
-        ? `<div class="panel">
-            <div class="panel-head"><h2>进行中的绑定 / 重登会话</h2><span class="hint">检测到身份后点击确认绑定；若已有登录窗口进行中，新会话会自动排队</span></div>
-            <div class="stack">${activeBinds.map(renderBindSessionCard).join('')}</div>
-          </div>`
-        : ''
-    }
-
-    <div class="panel">
-      <div class="panel-head">
-        <h2>已绑定账号（${state.accounts.length}）</h2>
-        <span class="hint">只有「在线」账号可以勾选发布</span>
-      </div>
-      ${
-        state.accounts.length
-          ? `<div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>平台 / 账号</th>
-                    <th>语言</th>
-                    <th>状态</th>
-                    <th>所属设备</th>
-                    <th>最近检测</th>
-                    <th>最近在线</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${state.accounts.map(renderAccountRow).join('')}
-                </tbody>
-              </table>
-            </div>`
-          : `<div class="empty">还没有绑定账号。选择设备与平台后点击「开始绑定」，在弹出的浏览器窗口中登录即可。</div>`
-      }
-    </div>
-
-    ${
-      recentDone.length
-        ? `<div class="panel">
-            <div class="panel-head"><h2>最近结束的绑定会话</h2></div>
-            <div class="stack">${recentDone.map(renderBindSessionCard).join('')}</div>
-          </div>`
-        : ''
-    }`;
-}
-
-/* 账号页表单草稿：轮询重绘时保留用户已选设备、平台、备注与语言勾选 */
-function handleAccountsFormEvent(event) {
-  const target = event.target;
-  if (!(target instanceof HTMLElement)) return;
-  const ui = state.accountsUi;
-  const id = target.id || '';
-  if (id === 'bind-device' && target instanceof HTMLSelectElement) {
-    ui.deviceId = target.value;
-    return;
-  }
-  if (id === 'bind-platform' && target instanceof HTMLSelectElement) {
-    ui.platform = target.value;
-    return;
-  }
-  if (id === 'bind-label' && target instanceof HTMLInputElement) {
-    ui.label = target.value;
-    return;
-  }
-  if (id.startsWith('bind-confirm-label-') && target instanceof HTMLInputElement) {
-    const sid = id.slice('bind-confirm-label-'.length);
-    ui.confirmLabel[sid] = target.value;
-    return;
-  }
-  if (id.startsWith('bind-target-') && target instanceof HTMLSelectElement) {
-    const sid = id.slice('bind-target-'.length);
-    ui.confirmTarget[sid] = target.value;
-    return;
-  }
-  if (target instanceof HTMLInputElement && target.name.startsWith('bind-lang-')) {
-    const sid = target.name.slice('bind-lang-'.length);
-    ui.confirmLangs[sid] = $$(`input[name="bind-lang-${CSS.escape(sid)}"]:checked`).map((el) => el.value);
-    const countEl = $(`#bind-lang-count-${CSS.escape(sid)}`);
-    if (countEl) countEl.textContent = `已选 ${ui.confirmLangs[sid].length} 项`;
-  }
-}
-
-contentEl.addEventListener('input', handleAccountsFormEvent);
-contentEl.addEventListener('change', handleAccountsFormEvent);
-contentEl.addEventListener(
-  'pointerdown',
-  () => {
-    if (state.tab === 'accounts') state.accountsPointerDown = true;
-  },
-  true
-);
-const clearAccountsPointer = () => {
-  setTimeout(() => {
-    state.accountsPointerDown = false;
-  }, 0);
-};
-window.addEventListener('pointerup', clearAccountsPointer, true);
-window.addEventListener('pointercancel', clearAccountsPointer, true);
-
-function renderBindSessionCard(session) {
-  const active = ['PENDING', 'OPENING', 'WAITING_LOGIN', 'DETECTED'].includes(session.status);
-  const targets = Array.isArray(session.targets) ? session.targets : [];
-  const canConfirm = session.status === 'DETECTED';
-  const ui = state.accountsUi;
-  const draftLabel = ui.confirmLabel[session.id] !== undefined ? ui.confirmLabel[session.id] : session.label || session.detectedName || '';
-  const draftLangs = Array.isArray(ui.confirmLangs[session.id]) ? ui.confirmLangs[session.id] : [];
-  const draftTarget = ui.confirmTarget[session.id] || '';
-  const targetOptions = targets
-    .filter((t) => t && (t.id || t.name))
-    .map((t) => {
-      const type = String(t.type || '').toLowerCase();
-      const missingId = type === 'page' && !t.id;
-      return `<option value="${esc(t.id || '')}" data-name="${esc(t.name || '')}" data-type="${esc(type)}" ${
-        missingId ? 'disabled' : ''
-      } ${draftTarget && draftTarget === String(t.id || '') ? 'selected' : ''}>${esc(t.name || t.id || '未命名')}${
-        t.id && t.name ? `（${esc(t.id)}）` : ''
-      } · ${esc(targetTypeLabel(t.type))}${missingId ? '（缺少唯一 ID，请重新检测）' : ''}</option>`;
-    })
-    .join('');
-  return `
-    <div class="item-card" data-session-id="${esc(session.id)}">
-      <div>
-        <div class="title">
-          ${platformLabel(session.platform)}
-          <span class="badge">${session.kind === 'RELOGIN' ? '重新登录' : '新增绑定'}</span>
-          ${badge(session.status, BIND_STATUS_LABELS)}
-          ${session.label ? `<span class="hint">${esc(session.label)}</span>` : ''}
-        </div>
-        <div class="meta">
-          设备：${esc(session.deviceName || session.deviceId)} ·
-          创建：${fmtTime(session.createdAt)} · 过期：${fmtTime(session.expiresAt)}
-          ${
-            session.detectedName || session.detectedId
-              ? `<br />检测到身份：${esc(session.detectedName || '')} ${session.detectedId ? `（${esc(session.detectedId)}）` : ''}`
-              : ''
-          }
-          ${session.error ? `<br />错误：${esc(session.error)}` : ''}
-          ${
-            session.status === 'PENDING'
-              ? '<br />等待本机助手领取并打开登录页（如已有登录窗口进行中，会自动排队）…'
-              : ''
-          }
-          ${
-            session.status === 'OPENING' || session.status === 'WAITING_LOGIN'
-              ? '<br />请在弹出的浏览器窗口完成登录，系统会自动识别账号身份。'
-              : ''
-          }
+function renderWorkbench() {
+  const content = $('#content');
+  const checks = healthChecks();
+  const q = state.quota;
+  const sessions = safeArr(state.sessions);
+  const active = sessions.filter((s) => ['RUNNING', 'PAUSED'].includes(String(s.status)));
+  const running = sessions.filter((s) => String(s.status) === 'RUNNING');
+  const records = safeArr(state.records).slice(0, 6);
+  const lh = state.localHealth;
+  const st = state.storage;
+  content.innerHTML = `
+    ${healthBannerHtml(checks)}
+    <div class="grid grid-2" style="margin-bottom:16px">
+      ${quotaCardHtml(q, true)}
+      <div class="panel">
+        <div class="panel-head">
+          <div><h2>本机助手（${esc(state.agentBase)}）</h2><span class="hint">Agent / Chrome / 扩展 / 内存 / 防休眠</span></div>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="refresh-local">刷新本机</button>
         </div>
         ${
-          canConfirm
-            ? `<div class="toolbar" style="margin-top: 10px">
-                ${
-                  targets.length > 0
-                    ? `<label class="field inline">确认身份（个人主页 / 公共主页）
-                        <select id="bind-target-${esc(session.id)}">${targetOptions}</select>
-                      </label>`
-                    : ''
-                }
-                <label class="field inline">账号备注
-                  <input type="text" id="bind-confirm-label-${esc(session.id)}" value="${esc(draftLabel)}" maxlength="60" />
-                </label>
-                <div class="field" style="flex-basis: 100%">发布语言（可复选，稍后也可在账号页修改）
-                  <span class="hint" id="bind-lang-count-${esc(session.id)}">已选 ${draftLangs.length} 项</span>
-                  <div class="lang-options" id="bind-langs-${esc(session.id)}">
-                    ${LANGUAGES.map(
-                      (l) =>
-                        `<label class="lang-option"><input type="checkbox" name="bind-lang-${esc(session.id)}" value="${l.code}" ${
-                          draftLangs.includes(l.code) ? 'checked' : ''
-                        } /> ${esc(l.label)}</label>`
-                    ).join('')}
-                  </div>
-                </div>
-                <button type="button" class="btn btn-primary btn-sm" data-action="bind-confirm" data-id="${esc(session.id)}">确认绑定</button>
-                <button type="button" class="btn btn-ghost btn-sm" data-action="bind-cancel" data-id="${esc(session.id)}">取消</button>
-              </div>`
-            : ''
+          lh
+            ? `<dl class="kv">
+                <dt>Agent 版本</dt><dd>${esc(lh.agentVersion || '-')} · 配对 ${lh.paired ? '已配对' : '未配对'} · 设备 ${esc(lh.deviceName || lh.deviceId || '-')}</dd>
+                <dt>扩展</dt><dd>${lh.extension?.installed ? `已安装 v${esc(lh.extension.version || '-')}` : '未安装'} <span class="hint">${esc(lh.extension?.path || '')}</span></dd>
+                <dt>Chrome</dt><dd>${esc(lh.chrome?.version || lh.chrome?.channel || '-')} ${lh.chrome?.running ? '<span class="lang-chip ok">运行中</span>' : '<span class="lang-chip">未运行</span>'}</dd>
+                <dt>防休眠</dt><dd>${lh.keepAwake?.active || lh.keepAwake?.enabled ? '已开启' : '未开启'} ${lh.offline ? '· 云端离线' : ''}</dd>
+                <dt>内存 / 磁盘</dt><dd>${st ? `内存可用 ${(Number(st.health?.memory?.freePhysBytes || 0) / 1024 ** 3).toFixed(1)} GB · 磁盘 ${safeArr(st.disks).map((d) => `${esc(d.drive || '')} ${(Number(d.free || 0) / 1024 ** 3).toFixed(2)}GB`).join(' / ') || '-'}` : '未读取'}</dd>
+                <dt>自动暂停</dt><dd>${st ? (st.autoPause?.paused ? `<span style="color:#fecaca">暂停中：${esc(safeArr(st.autoPause?.reasons).map((r) => r.message || r.code).join('；'))}</span>` : '未触发') : '-'}</dd>
+                <dt>数据目录</dt><dd class="mono small">${esc(lh.dataDir || '-')}</dd>
+              </dl>`
+            : `<div class="empty">无法连接本机助手（${esc(state.agentBase)}）。请确认 Agent 已启动；不影响云端浏览与只读检查。</div>`
         }
       </div>
-      ${
-        active && !canConfirm
-          ? `<div class="actions">
-              <button type="button" class="btn btn-ghost btn-sm" data-action="bind-cancel" data-id="${esc(session.id)}">取消会话</button>
-            </div>`
-          : ''
-      }
+    </div>
+    <div class="grid grid-3">
+      <div class="panel">
+        <div class="panel-head"><div><h2>运行中的会话</h2><span class="hint">RUNNING / PAUSED · 共 ${active.length} 个</span></div><button type="button" class="btn btn-ghost btn-sm" data-goto="plan">发布计划</button></div>
+        ${
+          active.length
+            ? active.map((s) => `<div class="day-card">
+                <div class="day-head"><strong>${esc(s.name || s.id)}</strong>${badge(s.status)}</div>
+                <div class="hint">${esc(s.id)} · 更新 ${fmtTime(s.updatedAt || s.updated_at)}</div>
+                <div style="margin-top:6px"><button type="button" class="btn btn-ghost btn-sm" data-action="open-session" data-id="${esc(s.id)}">查看会话详情</button></div>
+              </div>`).join('')
+            : `<div class="empty">当前没有运行中的会话（0 个 RUNNING）。</div>`
+        }
+      </div>
+      <div class="panel">
+        <div class="panel-head"><div><h2>最近发布回读</h2><span class="hint">来自 /api/publish-records</span></div><button type="button" class="btn btn-ghost btn-sm" data-goto="reports">检查报告</button></div>
+        ${
+          records.length
+            ? `<div class="scroll-x"><table class="queue-table"><thead><tr><th>时间</th><th>账号</th><th>平台</th><th>状态</th></tr></thead><tbody>
+                ${records.map((r) => `<tr><td class="small">${fmtTime(r.finishedAt || r.publishAt || r.createdAt)}</td><td class="small">${esc(r.accountLabel || r.accountId || '-')}</td><td>${esc(platformLabel(r.platform))}</td><td>${badge(r.status)}</td></tr>`).join('')}
+              </tbody></table></div>`
+            : `<div class="empty">暂无发布记录。</div>`
+        }
+      </div>
+      <div class="panel">
+        <div class="panel-head"><div><h2>今日操作指引</h2><span class="hint">前端仅依赖后端真实数据</span></div></div>
+        <ol class="small" style="margin:0;padding-left:18px;line-height:1.9">
+          <li><button type="button" class="link-btn" data-goto="materials">素材准备</button>：确认各语种 READY ≤5 集（泰语 5 集版），导入缺失素材。</li>
+          <li><button type="button" class="link-btn" data-goto="plan">发布计划</button>：选择天数/每天剧数/语种 → 只读预演 → 确认并启动。</li>
+          <li><button type="button" class="link-btn" data-goto="quota">今日额度</button>：查看已发/已排/剩余；需要时加发 1/2 部（仅用今日未使用存量）。</li>
+          <li><button type="button" class="link-btn" data-goto="reports">检查报告</button>：查看任务与回读（visibility、scheduleVerified、失败原因）。</li>
+        </ol>
+        <div class="hint" style="margin-top:8px">运行中会话 ${running.length} 个；扩展要求 ≥ ${esc(state.overview?.health?.minExtensionVersion || '2.2.10')}。</div>
+      </div>
     </div>`;
 }
 
-function targetTypeLabel(type) {
-  const value = String(type || '').toLowerCase();
-  if (value === 'page') return '公共主页';
-  if (value === 'channel') return '频道';
-  if (value === 'profile') return '个人资料';
-  if (value === 'account') return '个人账号';
-  return '账号';
+/* ================= 素材准备 ================= */
+async function loadMaterials() {
+  const [mr, lh, cat, roll, contents] = await Promise.allSettled([
+    api('/api/materials/readiness'),
+    safeAgent('/local/health'),
+    safeAgent('/local/apex/catalog', 8000),
+    safeAgent('/local/rolling/status'),
+    api('/api/contents'),
+  ]);
+  if (mr.status === 'rejected') throw mr.reason;
+  state.materials = mr.value;
+  state.localHealth = lh.status === 'fulfilled' ? lh.value : null;
+  state.catalog = cat.status === 'fulfilled' ? cat.value : null;
+  state.rolling = roll.status === 'fulfilled' ? roll.value : null;
+  state.contents = contents.status === 'fulfilled' ? contents.value.contents || [] : [];
+  renderMaterials();
 }
 
-function languagesHtml(langs) {
-  const list = Array.isArray(langs) ? langs : [];
-  if (!list.length) return '<span class="hint">未设置</span>';
-  return list
-    .map((code) => `<span class="lang-chip">${esc(LANGUAGE_LABELS[code] || code)}</span>`)
-    .join(' ');
+function catalogDramasForLang(lang) {
+  return safeArr(state.catalog?.dramas).filter((d) => String(d.lang || '').toLowerCase() === lang);
 }
 
-function renderAccountRow(account) {
-  const displayName = account.label || account.targetName || account.targetId || '未命名账号';
-  const sub = [
-    targetTypeLabel(account.targetType),
-    account.targetName && account.targetName !== displayName ? account.targetName : '',
-    account.targetId,
-  ]
-    .filter(Boolean)
-    .join(' · ');
-  return `
-    <tr>
-      <td>
-        <strong>${esc(platformLabel(account.platform))}</strong> · ${esc(displayName)}
-        ${sub ? `<span class="cell-sub">${esc(sub)}</span>` : ''}
-        ${account.lastError ? `<span class="cell-sub" style="color: #fca5a5">${esc(account.lastError)}</span>` : ''}
-      </td>
-      <td>${languagesHtml(account.languages)}</td>
-      <td>${badge(account.status, ACCOUNT_STATUS_LABELS)}${account.enabled ? '' : '<span class="cell-sub">已停用</span>'}</td>
-      <td>${esc(account.deviceName || '-')}${account.deviceOnline ? '' : '<span class="cell-sub">设备离线</span>'}</td>
-      <td>${fmtTime(account.lastCheckAt)}</td>
-      <td>${fmtTime(account.lastOnlineAt)}</td>
-      <td>
-        <div class="actions">
-          <button type="button" class="btn btn-ghost btn-sm" data-action="account-check" data-id="${esc(account.id)}">检测</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-action="account-relogin" data-id="${esc(account.id)}">重新登录</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-action="account-edit" data-id="${esc(account.id)}">编辑</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-action="account-toggle" data-id="${esc(account.id)}">${
-            account.enabled ? '停用' : '启用'
-          }</button>
-          <button type="button" class="btn btn-danger btn-sm" data-action="account-delete" data-id="${esc(account.id)}">删除</button>
-        </div>
-      </td>
-    </tr>`;
-}
-
-function openAccountEditModal(accountId) {
-  const acc = state.accounts.find((a) => a.id === accountId);
-  if (!acc) return;
-  openModal(`
-    <h2>编辑账号</h2>
-    <p class="modal-sub">${esc(platformLabel(acc.platform))} · ${esc(acc.targetName || acc.targetId || '')}</p>
-    <div class="form-grid">
-      <label class="field">账号备注
-        <input type="text" id="acc-edit-label" value="${esc(acc.label || '')}" maxlength="60" />
-      </label>
-      <label class="field">目标身份类型
-        <select id="acc-edit-target-type">
-          <option value="account" ${acc.targetType === 'account' ? 'selected' : ''}>个人账号</option>
-          <option value="page" ${acc.targetType === 'page' ? 'selected' : ''}>公共主页</option>
-          <option value="channel" ${acc.targetType === 'channel' ? 'selected' : ''}>频道</option>
-        </select>
-      </label>
-      <label class="field">目标身份 ID
-        <input type="text" id="acc-edit-target-id" value="${esc(acc.targetId || '')}" maxlength="120" placeholder="例如公共主页用户名或 profile.php?id=123" />
-      </label>
-      <label class="field">目标身份名称
-        <input type="text" id="acc-edit-target-name" value="${esc(acc.targetName || '')}" maxlength="120" placeholder="例如公共主页名称" />
-      </label>
-      <div class="field" style="grid-column: 1 / -1">发布语言（可复选）
-        <div class="lang-options">
-          ${LANGUAGES.map(
-            (l) =>
-              `<label class="lang-option"><input type="checkbox" name="acc-edit-lang" value="${l.code}" ${
-                (acc.languages || []).includes(l.code) ? 'checked' : ''
-              } /> ${esc(l.label)}</label>`
-          ).join('')}
-        </div>
-      </div>
-    </div>
-    <div class="modal-actions">
-      <button type="button" class="btn btn-ghost btn-sm" data-close>取消</button>
-      <button type="button" class="btn btn-primary btn-sm" data-action="account-edit-save" data-id="${esc(accountId)}">保存</button>
-    </div>`);
-}
-
-/* ================= Contents ================= */
-async function checkAgentHealth() {
-  try {
-    const data = await agentFetch('/local/health', { method: 'GET' }, 2500);
-    return data || { ok: false };
-  } catch {
-    return { ok: false };
+function pendingAssetKeysForLang(lang, dramaKey) {
+  const keys = [];
+  for (const d of catalogDramasForLang(lang)) {
+    if (dramaKey && String(d.dramaKey) !== String(dramaKey)) continue;
+    for (const ep of safeArr(d.episodes)) {
+      if (ep.exists && !ep.importedContentId) keys.push(String(ep.assetKey));
+    }
   }
+  return keys;
 }
 
-async function loadContents() {
-  const [contentRes, devRes] = await Promise.all([api('/api/contents'), api('/api/devices')]);
-  state.contents = contentRes.contents || [];
-  state.devices = devRes.devices || [];
-  const health = await checkAgentHealth();
-  const agentOk = Boolean(health.ok);
+function renderMaterials() {
+  const content = $('#content');
+  const data = state.materials || {};
+  const totals = data.totals || {};
+  const languages = safeArr(data.languages);
+  const lh = state.localHealth;
+  const cat = state.catalog;
+  const rollRun = state.rolling?.run || null;
 
-  contentEl.innerHTML = `
-    <div class="panel">
-      <div class="panel-head">
-        <h2>上传视频</h2>
-        <div class="toolbar" style="margin: 0">
-          <span class="helper-state ${agentOk ? 'ok' : ''}">
-            <i></i>
-            ${agentOk ? `本机助手已连接${health.agentVersion ? ` · v${esc(health.agentVersion)}` : ''}${health.paired ? ' · 已配对' : ' · 未配对'}` : '未检测到本机助手，请先启动本机助手'}
-          </span>
-          <button type="button" class="btn btn-ghost btn-sm" data-action="apex-open" ${agentOk && health.paired ? '' : 'disabled'}>从素材库导入</button>
-        </div>
-      </div>
-      <div class="upload-box">
-        <div class="toolbar">
-          <label class="field grow">视频文件
-            <input type="file" id="upload-file" accept="video/*" />
-          </label>
-          <label class="field grow">标题
-            <input type="text" id="upload-title" placeholder="默认使用文件名" maxlength="300" />
-          </label>
-        </div>
-        <label class="field">描述（可选）
-          <textarea id="upload-desc" placeholder="将在创建发布任务时默认带入，可按批次修改" maxlength="5000"></textarea>
-        </label>
-        <div class="toolbar">
-          <button type="button" class="btn btn-primary" data-action="upload-content" id="upload-btn" ${agentOk ? '' : 'disabled'}>上传视频</button>
-          <a class="btn btn-ghost" href="${esc(state.agentBase)}/" target="_blank" rel="noreferrer">打开本机助手</a>
-          <span class="hint">视频仅保存在本机，不会经过云端；单文件上限 1GB</span>
-        </div>
-        <div class="file-progress"><i id="upload-progress"></i></div>
-        <div class="hint" id="upload-status">${agentOk ? '等待选择视频文件' : '请先启动本机助手：运行 start.bat 后刷新本页'}</div>
-      </div>
-    </div>
-
-    <div class="panel">
-      <div class="panel-head">
-        <h2>视频内容（${state.contents.length}）</h2>
-        <span class="hint">视频文件保存在所属本机，记录信息在云端</span>
-      </div>
-      ${
-        state.contents.length
-          ? `<div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>标题</th>
-                    <th>大小</th>
-                    <th>所属设备</th>
-                    <th>上传时间</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${state.contents.map(renderContentRow).join('')}
-                </tbody>
-              </table>
-            </div>`
-          : `<div class="empty">还没有视频内容。启动本机助手后在上方选择视频文件上传，或直接打开本机助手上传。</div>`
-      }
-    </div>`;
-}
-
-function localCoverUrl(key) {
-  return key ? `${state.agentBase}/local/covers/${encodeURIComponent(key)}` : '';
-}
-
-function renderContentRow(content) {
-  const tags = [];
-  if (content.source && content.source !== 'local') tags.push('<span class="lang-chip">素材库</span>');
-  if (content.language) tags.push(`<span class="lang-chip">${esc(LANGUAGE_LABELS[content.language] || content.language)}</span>`);
-  if (content.attributionReady === false) {
-    tags.push('<span class="lang-chip danger">缺推广链接</span>');
-  }
-  if (content.storageState === 'PURGED') tags.push('<span class="lang-chip">本地视频已清理</span>');
-  const cover = localCoverUrl(content.coverKey || content.id);
-  return `
-    <tr>
-      <td>
-        <div style="display:flex;gap:10px;align-items:flex-start">
-          <img src="${esc(cover)}" alt="封面" style="width:48px;height:64px;object-fit:cover;border-radius:6px;background:rgba(148,163,184,.2);flex:0 0 auto" onerror="this.style.display='none'" />
+  const langHtml = languages
+    .map((lang) => {
+      const code = String(lang.language || '').toLowerCase();
+      const dramas = safeArr(lang.dramas);
+      const pendingKeys = pendingAssetKeysForLang(code);
+      const catalogDramas = catalogDramasForLang(code);
+      const catalogByKey = new Map(catalogDramas.map((d) => [String(d.dramaKey), d]));
+      const cards = dramas.length
+        ? dramas
+            .map((drama) => {
+              const local = catalogByKey.get(String(drama.dramaKey));
+              const localEps = safeArr(local?.episodes);
+              const localReadyCount = localEps.filter((e) => e.exists).length;
+              const localImportedCount = localEps.filter((e) => e.importedContentId).length;
+              const pending = pendingAssetKeysForLang(code, drama.dramaKey);
+              const readyNums = safeArr(drama.episodeNumbers);
+              return `<div class="day-card">
+                <div class="day-head">
+                  <div>
+                    <strong>${esc(drama.dramaKey)}</strong>
+                    ${drama.readyForPlan ? `<span class="lang-chip ok">就绪 ${esc(drama.acceptedVariant || '')}</span>` : `<span class="lang-chip danger">素材不足</span>`}
+                  </div>
+                  <div class="chip-row">
+                    <span class="hint">READY ${drama.readyCount} 条 / 每账号每剧需 ≥${drama.minRequired} 条（泰语 5 集版 ≥5）</span>
+                    <button type="button" class="btn btn-primary btn-sm" data-action="materials-import-drama" data-lang="${esc(code)}" data-drama="${esc(drama.dramaKey)}" ${pending.length && lh ? '' : 'disabled'}>
+                      ${pending.length ? `导入全部可用集（${pending.length}）` : '本地无待导入'}
+                    </button>
+                  </div>
+                </div>
+                <div class="chip-row" style="margin-bottom:6px">
+                  ${readyNums.map((n) => `<span class="ep-chip">EP${n}</span>`).join('')}
+                  ${safeArr(drama.purgedEpisodes).map((n) => `<span class="ep-chip purged">EP${n} 已 PURGED</span>`).join('')}
+                  ${safeArr(drama.missingEpisodes).map((n) => `<span class="ep-chip missing">EP${n} 缺失</span>`).join('')}
+                  ${!readyNums.length && !safeArr(drama.episodes).length ? '<span class="hint">暂无 READY 分集</span>' : ''}
+                </div>
+                <div class="hint">READY 资产：${safeArr(drama.clips).slice(0, 12).map((c) => `EP${c.episode ?? '?'} ${c.title || c.contentId}`).join(' · ') || '-'}</div>
+                <div class="hint">本机素材库：${local ? `${localEps.length} 集文件（存在 ${localReadyCount} · 已导入 ${localImportedCount}）` : '未在目录中找到该剧'}</div>
+                ${safeArr(drama.warnings).length ? `<div class="warn-list" style="margin-top:6px">${safeArr(drama.warnings).map((w) => `<div class="warn-item">${esc(w)}</div>`).join('')}</div>` : ''}
+              </div>`;
+            })
+            .join('')
+        : `<div class="empty">该语种暂无 READY 素材。${
+            pendingKeys.length
+              ? `本机素材库有 ${pendingKeys.length} 个可导入文件，点击右上角一键导入全部可用集。`
+              : catalogDramas.length
+              ? '本机素材库已有文件但尚未导入为 READY，请点击右上角导入。'
+              : '本机素材库暂无该语种可用文件；请先在素材程序完成下载/同步。'
+          }</div>`;
+      return `<div class="panel" style="margin-bottom:16px">
+        <div class="panel-head">
           <div>
-            <strong>${esc(content.title || content.filename || '未命名视频')}</strong>
-            ${tags.length ? `<span class="cell-sub">${tags.join(' ')}</span>` : ''}
-            ${content.description ? `<span class="cell-sub">${esc(content.description.slice(0, 80))}</span>` : ''}
-            ${content.promoLandingUrl ? `<span class="cell-sub">推荐链接：${esc(content.promoLandingUrl)}</span>` : ''}
+            <h2>${esc(lang.languageLabel || langLabel(code))}（${esc(code)}）</h2>
+            <span class="hint">时区 ${esc(lang.timezone || '-')} · 可用席位 ${lang.seats?.usable ?? 0}/${lang.seats?.total ?? 0} · READY 剧 ${lang.readyDramas ?? 0}/${lang.totalDramas ?? 0}</span>
+          </div>
+          <div class="chip-row">
+            <button type="button" class="btn btn-ghost btn-sm" data-action="refresh">刷新</button>
+            <button type="button" class="btn btn-primary btn-sm" data-action="materials-import-lang" data-lang="${esc(code)}" ${pendingKeys.length && lh ? '' : 'disabled'}>
+              导入/下载全部可用集（${pendingKeys.length}）
+            </button>
           </div>
         </div>
-      </td>
-      <td>${fmtSize(content.size)}</td>
-      <td>${esc(content.deviceName || content.deviceId)}</td>
-      <td>${fmtTime(content.createdAt)}</td>
-      <td>
-        <div class="actions">
-          <button type="button" class="btn btn-primary btn-sm" data-action="batch-new" data-id="${esc(content.id)}">发布</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-action="plan-new" data-id="${esc(content.id)}">排期</button>
-          <button type="button" class="btn btn-danger btn-sm" data-action="content-delete" data-id="${esc(content.id)}">删除</button>
+        <div class="hint" style="margin-bottom:10px">素材清单来源：GET /api/materials/readiness + 本机 /local/apex/catalog；每账号每剧按规则发 2 条（X 1 条），系统会全量均衡使用全部 READY 素材（不设每剧素材数上限）。</div>
+        ${cards}
+      </div>`;
+    })
+    .join('');
+
+  content.innerHTML = `
+    <div class="panel" style="margin-bottom:16px">
+      <div class="panel-head">
+        <div><h2>素材下载清单（仅备料，不会发布）</h2><span class="hint">本机 Agent：${lh ? `已连接 v${esc(lh.agentVersion || '-')} · 扩展 ${esc(lh.extension?.version || '未安装')}` : '未连接（导入按钮不可用）'}${cat ? ` · 素材清单 ${safeArr(cat.dramas).length} 部 / ${esc(cat.storageRoot || '')}` : ''}</span></div>
+        <div class="chip-row">
+          <button type="button" class="btn btn-ghost btn-sm" data-action="refresh-local">刷新本机清单</button>
         </div>
-      </td>
-    </tr>`;
+      </div>
+      <div class="grid grid-4">
+        <div class="kpi"><div class="kpi-label">READY 素材</div><div class="kpi-value">${totals.readyContents ?? 0}</div><div class="kpi-sub">未归组 ${totals.ungroupedContents ?? 0}</div></div>
+        <div class="kpi"><div class="kpi-label">READY 剧（可排）</div><div class="kpi-value">${totals.readyDramas ?? 0} <span class="muted small">/ ${totals.dramas ?? 0}</span></div><div class="kpi-sub">PURGED ${totals.purgedContents ?? 0} · 非 READY ${totals.nonReadyContents ?? 0}</div></div>
+        <div class="kpi"><div class="kpi-label">本机素材库</div><div class="kpi-value">${cat ? safeArr(cat.dramas).length : '-'} <span class="muted small">部</span></div><div class="kpi-sub">${cat ? `分集文件 ${safeArr(cat.dramas).reduce((n, d) => n + safeArr(d.episodes).filter((e) => e.exists).length, 0)} 个` : '未连接 Agent'}</div></div>
+        <div class="kpi"><div class="kpi-label">旧滚动备料（只读）</div><div class="kpi-value">${rollRun ? esc(rollRun.status || '存在') : '无'}</div><div class="kpi-sub">旧批次已归档，不再创建任务</div></div>
+      </div>
+      ${safeArr(data.warnings).length ? `<div class="warn-list" style="margin-top:10px">${safeArr(data.warnings).map((w) => `<div class="warn-item">${esc(w)}</div>`).join('')}</div>` : ''}
+      ${cat ? `<div class="hint" style="margin-top:8px">本机清单：${safeArr(cat.dramas).map((d) => `${esc(d.nameCn || d.name || d.dramaKey)}[${esc(langLabel(d.lang))} ${safeArr(d.episodes).filter((e) => e.exists).length} 集]`).join('　') || '空'}</div>` : ''}
+    </div>
+    ${langHtml || '<div class="panel"><div class="empty">后端未返回语种素材数据</div></div>'}`;
 }
 
-/* ================= 素材库导入 ================= */
-async function openApexImportModal() {
-  let catalog = null;
-  try {
-    catalog = await agentFetch('/local/apex/catalog', { method: 'GET' }, 8000);
-  } catch (error) {
-    openModal(
-      `<h2>从素材库导入</h2>
-       <p class="modal-sub">无法读取素材清单：${esc(error.message || '未知错误')}</p>
-       <div class="hint">请确认素材程序已启动并完成同步，然后再试。</div>
-       <div class="modal-actions"><button type="button" class="btn btn-ghost btn-sm" data-close>关闭</button></div>`,
-      true
-    );
-    return;
+/* ================= 发布计划 ================= */
+async function loadPlan() {
+  const lang = state.planForm.languages?.[0] || state.quotaLang || 'th';
+  const results = await Promise.allSettled([
+    api('/api/materials/readiness'),
+    api(`/api/quota/today?language=${encodeURIComponent(lang)}`),
+    api('/api/platform-schedule-policy'),
+    safeAgent('/local/health'),
+    api('/api/sessions?limit=30'),
+  ]);
+  const [mr, qt, po, lh, ss] = results;
+  if (mr.status === 'fulfilled') state.materials = mr.value;
+  if (qt.status === 'fulfilled') state.quota = qt.value.quota || qt.value;
+  if (po.status === 'fulfilled') state.policies = po.value;
+  state.localHealth = lh.status === 'fulfilled' ? lh.value : null;
+  if (ss.status === 'fulfilled') state.sessions = ss.value.sessions || [];
+  if (!state.planForm.startDate) state.planForm.startDate = state.quota?.date || localTodayShanghai();
+  const availLangs = safeArr(state.materials?.languages).map((l) => String(l.language));
+  if (!state.planForm.languages?.length || !state.planForm.languages.every((l) => availLangs.includes(l))) {
+    const preferred = ['th', 'ja', 'es', 'ar'].filter((l) => availLangs.includes(l));
+    state.planForm.languages = preferred.length ? ['th'].filter((l) => preferred.includes(l)) : preferred.slice(0, 1);
+    if (!state.planForm.languages.length) state.planForm.languages = preferred.slice(0, 1);
   }
-  state.apexCatalog = catalog;
-  const dramas = catalog.dramas || [];
-  const body = dramas.length
-    ? dramas
-        .map((drama) => {
-          const langLabel = LANGUAGE_LABELS[drama.lang] || drama.lang || '未标语言';
-          const promoBad = drama.promoOk
-            ? '<span class="lang-chip ok">推广链接就绪</span>'
-            : `<span class="lang-chip danger">推广链接校验失败：${esc((drama.promoErrors || ['缺推广链接']).join('；'))}</span>`;
-          const eps = (drama.episodes || [])
-            .map((ep) => {
-              const disabled = !ep.exists || Boolean(ep.importedContentId);
-              const cls = disabled ? 'hint' : '';
-              return `<label class="lang-option ${cls}" style="display:flex;gap:6px;margin:4px 0">
-                <input type="checkbox" name="apex-asset" value="${esc(ep.assetKey)}" ${
-                  disabled ? 'disabled' : ''
-                } data-drama="${esc(drama.dramaKey)}" data-lang="${esc(drama.lang)}" />
-                <span>${esc(ep.title)} · ${fmtSize(ep.sizeBytes)} ${ep.exists ? '' : '（文件缺失）'} ${
-                  ep.importedContentId ? '（已导入）' : ''
-                }</span>
-              </label>`;
-            })
-            .join('');
-          return `<div class="panel" style="margin-bottom: 12px; padding: 12px 14px">
-            <div class="panel-head" style="margin-bottom: 6px">
-              <div>
-                <strong>${esc(drama.nameCn || drama.name || drama.dramaKey)}</strong>
-                <span class="hint">${esc(drama.name && drama.name !== drama.nameCn ? drama.name : '')} · ${esc(drama.dramaKey)}</span>
-              </div>
-              <div class="toolbar" style="margin: 0">
-                <span class="lang-chip">${esc(langLabel)}</span>
-                ${promoBad}
-                <span class="hint">${drama.episodeCount} 集</span>
-                <label class="lang-option"><input type="checkbox" data-apex-drama="${esc(drama.dramaKey)}" /> 选整部</label>
-              </div>
+  if (state.activeSessionId) await loadPlanSessionExtras(state.activeSessionId);
+  renderPlan();
+}
+
+async function loadPlanSessionExtras(sessionId) {
+  try {
+    const [detail, schedule] = await Promise.all([
+      api(`/api/sessions/${encodeURIComponent(sessionId)}`),
+      api(`/api/sessions/${encodeURIComponent(sessionId)}/schedule`),
+    ]);
+    state.sessionDetail = detail;
+    state.sessionSchedule = schedule;
+  } catch {
+    state.sessionDetail = null;
+    state.sessionSchedule = null;
+  }
+}
+
+function currentPlanBody(includeMakeup = false) {
+  const f = state.planForm;
+  const body = {
+    name: String(f.name || '').trim() || undefined,
+    startDate: f.startDate,
+    planDays: Number(f.planDays) || 1,
+    dramasPerDay: Number(f.dramasPerDay) || 1,
+    languages: safeArr(f.languages).slice(),
+  };
+  if (includeMakeup) body.makeupDramas = Number(state.makeupChoice) || 0;
+  return body;
+}
+
+function renderPlan() {
+  const content = $('#content');
+  const data = state.materials;
+  const languages = safeArr(data?.languages);
+  const f = state.planForm;
+  const dayOptions = Array.from({ length: 14 }, (_, i) => i + 1)
+    .map((n) => `<option value="${n}" ${Number(f.planDays) === n ? 'selected' : ''}>${n} 天</option>`)
+    .join('');
+  content.innerHTML = `
+    <div class="panel" style="margin-bottom:16px">
+      <div class="panel-head">
+        <div><h2>发布计划参数</h2><span class="hint">唯一创建入口。修改任意参数后必须重新预演；预演只读，不写账本/矩阵/会话。</span></div>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="refresh">刷新数据</button>
+      </div>
+      <div class="form-grid">
+        <label class="field">任务单名称（可选）<input id="pl-name" type="text" value="${esc(f.name || '')}" placeholder="留空由后端生成" /></label>
+        <label class="field">开始日期（运营日 Asia/Shanghai）<input id="pl-start" type="date" value="${esc(f.startDate || '')}" /></label>
+        <label class="field">发布天数（1-14）<select id="pl-days">${dayOptions}</select></label>
+        <label class="field">每天每语种剧数（1-2）<select id="pl-perday">
+          <option value="1" ${Number(f.dramasPerDay) === 1 ? 'selected' : ''}>每天 1 部</option>
+          <option value="2" ${Number(f.dramasPerDay) === 2 ? 'selected' : ''}>每天 2 部</option>
+        </select></label>
+      </div>
+      <div style="margin-top:12px">
+        <div class="hint" style="margin-bottom:6px">发布语种（时区由后端按语种固定：泰 Asia/Bangkok · 日 Asia/Tokyo · 西 Europe/Madrid · 阿 Asia/Dubai）</div>
+        <div class="check-row" id="plan-langs">
+          ${
+            languages.length
+              ? languages
+                  .map((l) => {
+                    const code = String(l.language);
+                    const checked = safeArr(f.languages).includes(code);
+                    return `<label class="check-chip">
+                      <input type="checkbox" name="pl-lang" value="${esc(code)}" ${checked ? 'checked' : ''} />
+                      ${esc(l.languageLabel || langLabel(code))}（可用 ${l.readyDramas ?? 0} 部 READY · 时区 ${esc(l.timezone || '-')}）
+                    </label>`;
+                  })
+                  .join('')
+              : '<span class="hint">无法读取素材就绪数据，请先到素材准备页刷新</span>'
+          }
+        </div>
+      </div>
+      <div class="toolbar" style="margin-top:14px">
+        <button type="button" class="btn btn-primary" data-action="preview-plan" ${state.planBusy ? 'disabled' : ''}>${state.planBusy ? '预演中…' : '预演（只读）'}</button>
+        <button type="button" class="btn btn-ghost" data-action="reset-plan">重置预演</button>
+        <span class="hint">每账号每剧固定：普通/FB/IG/TikTok/YT 2 条、X 1 条；总需求 = 天数 × 每天剧数（同剧计划内只排一次）；素材全量均衡分配。</span>
+      </div>
+    </div>
+    <div id="plan-preview">${renderPlanPreviewHtml()}</div>
+    <div id="plan-session">${renderPlanSessionHtml()}</div>`;
+}
+
+function renderPlanPreviewArea() {
+  const box = $('#plan-preview');
+  if (box) box.innerHTML = renderPlanPreviewHtml();
+}
+
+function renderPlanPreviewHtml() {
+  const p = state.planPreview;
+  if (!p) {
+    return `<div class="panel"><div class="ok-note">尚未预演。填写参数后点击「预演（只读）」；不会写入任何生产数据。</div></div>`;
+  }
+  const blockers = safeArr(p.blockers);
+  const warnings = safeArr(p.warnings);
+  const requirements = safeArr(p.requirements);
+  const dayPlans = safeArr(p.dayPlans);
+  const allocStats = safeArr(p.allocationStats);
+  const conflicts = safeArr(p.conflicts);
+  const makeup = p.makeup || null;
+  const fresh = Boolean(state.planPreview && state.planPreviewBody && JSON.stringify(currentPlanBody(false)) === JSON.stringify(state.planPreviewBody.body) && Number(state.makeupChoice) === Number(state.planPreviewBody.makeup));
+  const canStart = fresh && !blockers.length && dayPlans.length > 0 && !state.startBusy;
+
+  const blockerJump = (code) => {
+    if (['E_NO_MATERIALS', 'E_INSUFFICIENT_DRAMAS'].includes(code)) return 'materials';
+    if (['E_SEAT_NOT_ACTIVE', 'E_MISSING_LANGUAGE', 'E_FB_INVALID_TARGET', 'E_NO_BOUND_ACCOUNT', 'E_ACCOUNT_OFFLINE'].includes(code)) return 'system';
+    return '';
+  };
+  const reqHtml = requirements.length
+    ? `<div class="grid grid-2" style="margin-bottom:12px">${requirements
+        .map(
+          (r) => `<div class="kpi ${r.enough ? 'good' : 'bad'}">
+            <div class="kpi-label">${esc(r.label || langLabel(r.language))} · ${esc(r.timezone || '')}</div>
+            <div class="kpi-value">${r.enough ? '满足' : '不足'} <span class="muted small">需求 ${r.required} 部 / 可用 ${r.available} 部</span></div>
+            <div class="kpi-sub">每账号每剧至少 ${r.minClipsRequired} 条；可用剧：${safeArr(r.usableDramas).map((d) => esc(d.dramaKey || d)).join('、') || '-'}</div>
+            ${r.suggestion ? `<div class="small" style="margin-top:4px;color:#fde68a">${esc(r.suggestion)}</div>` : ''}
+            ${!r.enough ? `<div style="margin-top:6px"><button type="button" class="btn btn-ghost btn-sm" data-goto="${r.available <= 0 ? 'materials' : 'plan'}">${r.available <= 0 ? '去素材准备' : '调整天数/剧数'}</button></div>` : ''}
+          </div>`
+        )
+        .join('')}</div>`
+    : '';
+
+  const dayHtml = dayPlans.length
+    ? dayPlans
+        .map((dp) => {
+          const tz = dp.timezone || 'Asia/Shanghai';
+          const clips = safeArr(dp.clips);
+          const assignments = safeArr(dp.assignments);
+          const dayItems = safeArr(p.itemsPreview).filter((it) => it.slotDate === dp.date && String(it.language || '') === String(dp.language || ''));
+          return `<div class="day-card">
+            <div class="day-head">
+              <div><strong>${esc(dp.date)} · ${esc(langLabel(dp.language))} · ${esc(dp.title || dp.dramaKey)}</strong> <span class="hint">${esc(dp.dramaKey)}</span></div>
+              <div class="chip-row"><span class="lang-chip">${esc(tz)}</span><span class="chip-row"><span class="ep-chip">素材 ${dp.clipCount} 条</span><span class="ep-chip">任务 ${dayItems.length || dp.taskCount || 0}</span></span></div>
             </div>
-            <div style="max-height: 170px; overflow: auto">${eps || '<div class="hint">暂无分集文件</div>'}</div>
+            <div style="margin-bottom:8px">${clips.map((c) => `<span class="ep-chip">EP${esc(c.episode ?? '?')} ${esc(c.title || c.contentId)}</span>`).join('')}</div>
+            <div class="scroll-x"><table class="queue-table">
+              <thead><tr><th>账号</th><th>平台 / 矩阵</th><th>发布素材</th><th>时段（${esc(tz)} → 北京时间）</th></tr></thead>
+              <tbody>
+                ${assignments
+                  .map((a) => {
+                    const times = safeArr(a.slotTimes);
+                    const timesHtml = times
+                      .map((t) => {
+                        const iso = zonedToUtcIso(dp.date, t, tz);
+                        return `<span class="ep-chip">${esc(t)}${iso ? ` → 北京 ${fmtInTz(iso, 'Asia/Shanghai')}` : ''}</span>`;
+                      })
+                      .join(' ');
+                    return `<tr>
+                      <td><strong>${esc(a.accountLabel || a.accountId)}</strong></td>
+                      <td>${esc(platformLabel(a.platform))}<div class="hint">${esc(a.matrixLabel || '')}</div></td>
+                      <td class="small">${safeArr(a.clips).map((c) => `EP${esc(c.episode ?? '?')}`).join(' + ')}</td>
+                      <td>${timesHtml || '-'}</td>
+                    </tr>`;
+                  })
+                  .join('')}
+              </tbody>
+            </table></div>
           </div>`;
         })
         .join('')
-    : `<div class="empty">素材清单中暂无可导入的剧集。${
-        catalog.manifestPath ? `清单路径：${esc(catalog.manifestPath)}` : ''
-      }</div>`;
-  openModal(
-    `<h2>从素材库导入</h2>
-     <p class="modal-sub">从素材清单选择要导入的视频（采用硬链接，不额外占用磁盘空间）；导入后可在「视频内容」与「发布计划」中使用。</p>
-     <div class="hint" style="margin-bottom: 10px">清单时间：${fmtTime(catalog.generatedAt)} · 共 ${dramas.length} 部剧 · 存储目录：${esc(catalog.storageRoot || '')}</div>
-     <div id="apex-import-list">${body}</div>
-     <div class="modal-actions">
-       <button type="button" class="btn btn-ghost btn-sm" data-close>取消</button>
-       <button type="button" class="btn btn-primary btn-sm" data-action="apex-import">导入选中素材</button>
-     </div>`,
-    true
-  );
-}
+    : `<div class="empty">没有可排的日计划（可能被阻断或素材不足）。</div>`;
 
-async function importSelectedApex() {
-  const keys = $$('#apex-import-list input[name="apex-asset"]:checked').map((el) => el.value);
-  if (!keys.length) {
-    toast('请先勾选要导入的素材', 'error');
-    return;
-  }
-  try {
-    toast(`正在导入 ${keys.length} 条素材…`);
-    const result = await agentFetch('/local/apex/import', { method: 'POST', body: { assetKeys: keys, mode: 'hardlink' } }, 600000);
-    closeModal();
-    const errCount = (result.errors || []).length;
-    toast(`导入完成：成功 ${result.imported} 条，跳过 ${result.skipped} 条${errCount ? `，失败 ${errCount} 条` : ''}`, errCount ? 'error' : 'success');
-    if (errCount) {
-      const first = result.errors[0];
-      toast(`失败示例：${first.assetKey} · ${first.error}`, 'error');
-    }
-    refreshCurrent(true);
-  } catch (error) {
-    toast(error.message || '导入素材失败', 'error');
-  }
-}
+  const allocHtml = allocStats.length
+    ? `<div class="grid grid-2" style="margin-bottom:12px">${allocStats
+        .map(
+          (s) => `<div class="kpi">
+            <div class="kpi-label">素材分配 · ${esc(langLabel(s.language))}</div>
+            <div class="kpi-value">${s.totalAssignments ?? 0} <span class="muted small">次</span></div>
+            <div class="kpi-sub">素材 ${s.clipCount} 条 · 覆盖 ${s.coveredCount}/${s.clipCount}${s.allCovered ? '（全覆盖）' : ''} · 极差 ${s.spread} · 使用次数 ${safeArr(s.usageCounts).join('/') || '-'} · 唯一配对 ${s.uniquePairs ?? 0}${s.pairReuseCount ? ` · 配对复用 ${s.pairReuseCount}` : ''}</div>
+          </div>`
+        )
+        .join('')}</div>`
+    : '';
 
-function uploadContent() {
-  const fileInput = $('#upload-file');
-  const file = fileInput?.files?.[0];
-  if (!file) {
-    toast('请先选择视频文件', 'error');
-    return;
-  }
-  if (file.size > 1024 * 1024 * 1024) {
-    toast('视频超过 1GB 上限', 'error');
-    return;
-  }
-  const title = ($('#upload-title')?.value || '').trim() || file.name.replace(/\.[^.]+$/, '');
-  const description = ($('#upload-desc')?.value || '').trim();
-  const btn = $('#upload-btn');
-  const bar = $('#upload-progress');
-  const statusEl = $('#upload-status');
-  btn.disabled = true;
-  bar.style.width = '0%';
-  statusEl.textContent = '正在上传…';
+  const makeupHtml = makeup
+    ? `<div class="panel" style="margin-bottom:12px">
+        <div class="panel-head"><div><h2>今日剩余额度补发（可选）</h2><span class="hint">${esc(makeup.note || '')}</span></div></div>
+        ${
+          makeup.required
+            ? `<div class="grid grid-2">
+                <label class="option-card ${Number(state.makeupChoice) === 0 ? 'selected' : ''}">
+                  <div class="chip-row"><input type="radio" name="pl-makeup" value="0" ${Number(state.makeupChoice) === 0 ? 'checked' : ''} /><strong>不补发（0 部）</strong></div>
+                  <div class="hint">严格按今日基准执行，不追加历史剩余额度。</div>
+                </label>
+                ${safeArr(makeup.options)
+                  .map(
+                    (o) => `<label class="option-card ${o.disabled ? 'disabled' : ''} ${Number(state.makeupChoice) === Number(o.choice) ? 'selected' : ''}">
+                      <div class="chip-row">
+                        <input type="radio" name="pl-makeup" value="${esc(o.choice)}" ${o.disabled ? 'disabled' : ''} ${Number(state.makeupChoice) === Number(o.choice) ? 'checked' : ''} />
+                        <strong>补发选项 ${esc(o.choice)}：${esc(o.label || `补发 ${o.choice} 部`)}</strong>
+                      </div>
+                      <div class="hint">${esc(o.description || `额外 +${o.extraDramas} 部 / +${o.extraClips} 条`)}</div>
+                      ${o.disabled ? `<div class="small" style="color:#fde68a">${esc(o.disabledReason || '已自动禁用')}</div>` : ''}
+                    </label>`
+                  )
+                  .join('')}
+              </div>
+              <div class="hint" style="margin-top:6px">修改补发选择会自动重新预演（previewHash 随补发选项变化）。</div>`
+            : `<div class="ok-note">当前没有历史/今日剩余欠账，补发为 0 部。</div>`
+        }
+      </div>`
+    : '';
 
-  const params = new URLSearchParams({ title, description, filename: file.name, mime: file.type || 'application/octet-stream' });
-  const xhr = new XMLHttpRequest();
-  xhr.open('POST', `${state.agentBase}/local/contents?${params.toString()}`);
-  xhr.setRequestHeader('x-streamx-local', '1');
-  xhr.setRequestHeader('content-type', file.type || 'application/octet-stream');
-  xhr.upload.onprogress = (event) => {
-    if (!event.lengthComputable) return;
-    const pct = Math.min(100, Math.round((event.loaded / event.total) * 100));
-    bar.style.width = `${pct}%`;
-    statusEl.textContent = `上传中 ${pct}% · ${fmtSize(event.loaded)} / ${fmtSize(event.total)}`;
-  };
-  xhr.onload = () => {
-    let data = null;
-    try {
-      data = JSON.parse(xhr.responseText);
-    } catch {
-      data = null;
-    }
-    if (xhr.status >= 200 && xhr.status < 300 && data?.ok) {
-      bar.style.width = '100%';
-      statusEl.textContent = '上传完成';
-      toast('视频已上传', 'success');
-      setTimeout(() => loadContents().catch(() => undefined), 400);
-    } else {
-      btn.disabled = false;
-      statusEl.textContent = data?.message || `上传失败（${xhr.status}）`;
-      toast(data?.message || `上传失败（${xhr.status}）`, 'error');
-    }
-  };
-  xhr.onerror = () => {
-    btn.disabled = false;
-    statusEl.textContent = '无法连接本机助手，请确认本机助手正在运行';
-    toast('无法连接本机助手', 'error');
-  };
-  xhr.send(file);
-}
-
-async function deleteContent(contentId) {
-  const content = state.contents.find((c) => c.id === contentId);
-  if (!window.confirm(`确定删除视频「${content?.title || contentId}」吗？本地文件也会一并删除。`)) return;
-  try {
-    await api(`/api/contents/${encodeURIComponent(contentId)}`, { method: 'DELETE' });
-    await agentFetch(`/local/contents/${encodeURIComponent(contentId)}`, { method: 'DELETE' }).catch(() => undefined);
-    toast('视频已删除', 'success');
-    refreshCurrent(true);
-  } catch (error) {
-    toast(error.message || '删除失败', 'error');
-  }
-}
-
-/* ================= Batch creation ================= */
-async function openBatchModal(contentId) {
-  try {
-    const [accRes, contentRes] = await Promise.all([api('/api/accounts'), api('/api/contents')]);
-    state.accounts = accRes.accounts || [];
-    state.contents = contentRes.contents || [];
-    if (!state.contents.length) {
-      toast('请先上传一条视频', 'error');
-      return;
-    }
-    const content = state.contents.find((c) => c.id === contentId) || state.contents[0];
-    state.batchDraft = {
-      contentId: content.id,
-      name: '',
-      title: content.title || '',
-      description: content.description || '',
-      tags: '',
-      visibility: 'public',
-      autoPublish: true,
-      selected: new Set(),
-    };
-    state.batchIdem = `ui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-    renderBatchModal();
-  } catch (error) {
-    toast(error.message || '加载失败', 'error');
-  }
-}
-
-function renderBatchModal() {
-  const d = state.batchDraft;
-  const content = state.contents.find((c) => c.id === d.contentId) || state.contents[0];
-  const sorted = [...state.accounts].sort((a, b) => {
-    const ka = `${a.platform}:${a.label || a.targetName || ''}`;
-    const kb = `${b.platform}:${b.label || b.targetName || ''}`;
-    return ka.localeCompare(kb);
-  });
-  const picks = sorted
-    .map((acc) => {
-      const crossDevice = content && acc.deviceId !== content.deviceId;
-      const online = acc.status === 'ONLINE' && acc.enabled;
-      const disabled = !online || crossDevice;
-      const reason = !online
-        ? `状态：${ACCOUNT_STATUS_LABELS[acc.status] || acc.status}${acc.enabled ? '' : '（已停用）'}`
-        : crossDevice
-          ? '视频保存在其他电脑上，请在同一台电脑上传后发布'
-          : '本机设备';
-      const checked = d.selected.has(acc.id) && !disabled;
-      return `
-        <label class="account-pick ${disabled ? 'disabled' : ''}" title="${esc(reason)}">
-          <input type="checkbox" class="acc-pick-input" data-account-id="${esc(acc.id)}" ${checked ? 'checked' : ''} ${
-            disabled ? 'disabled' : ''
-          } />
-          <strong>${esc(platformLabel(acc.platform))}</strong>
-          <span>${esc(acc.label || acc.targetName || acc.targetId || '未命名')}</span>
-          <span class="spacer"></span>
-          <span class="cell-sub">${esc(acc.deviceName || '')} · ${esc(reason)}</span>
-        </label>`;
-    })
-    .join('');
-
-  openModal(
-    `
-    <h2>创建发布任务</h2>
-    <p class="modal-sub">一条视频勾选若干平台若干账号，系统按账号拆分任务；同一账号串行、账号间默认间隔 60–180 秒。</p>
-    <div class="form-grid">
-      <label class="field">视频内容
-        <select id="batch-content">
-          ${state.contents
-            .map(
-              (c) =>
-                `<option value="${esc(c.id)}" ${c.id === d.contentId ? 'selected' : ''}>${esc(c.title || c.filename || c.id)} · ${fmtSize(
-                  c.size
-                )} · ${esc(c.deviceName || c.deviceId)}</option>`
-            )
-            .join('')}
-        </select>
-      </label>
-      <label class="field">批次名称（可选）
-        <input type="text" id="batch-name" value="${esc(d.name)}" placeholder="例如：新品发布 12-16" maxlength="120" />
-      </label>
-      <div class="form-grid two">
-        <label class="field">发布标题（所有平台共用）
-          <input type="text" id="batch-title" value="${esc(d.title)}" maxlength="300" />
-        </label>
-        <label class="field">可见性
-          <select id="batch-visibility">
-            ${[
-              ['public', '公开'],
-              ['unlisted', '不公开'],
-              ['private', '私密'],
-            ]
-              .map(([v, label]) => `<option value="${v}" ${d.visibility === v ? 'selected' : ''}>${label}</option>`)
-              .join('')}
-          </select>
-        </label>
-      </div>
-      <label class="field">描述
-        <textarea id="batch-desc" maxlength="10000">${esc(d.description)}</textarea>
-      </label>
-      <label class="field">标签（逗号或空格分隔）
-        <input type="text" id="batch-tags" value="${esc(d.tags)}" placeholder="streamx, 视频发布" />
-      </label>
-      <label class="account-pick" style="cursor: default">
-        <input type="checkbox" id="batch-auto-publish" ${d.autoPublish ? 'checked' : ''} />
-        <span>自动发布（关闭后仅保存草稿，取决于平台是否支持）</span>
-      </label>
-      <div>
-        <div class="panel-head" style="margin-bottom: 8px">
-          <h3>选择目标账号（已选 <span id="batch-selected-count">${d.selected.size}</span>）</h3>
-          <span class="hint">仅在线账号可选</span>
-        </div>
-        <div class="account-pick-list">
-          ${picks || '<div class="empty">还没有已绑定的账号，请先在「账号」页完成绑定。</div>'}
-        </div>
-      </div>
-    </div>
-    <div class="modal-actions">
-      <button type="button" class="btn btn-ghost btn-sm" data-close>取消</button>
-      <button type="button" class="btn btn-primary btn-sm" data-action="batch-submit">创建并开始发布</button>
-    </div>`,
-    true
-  );
-}
-
-async function submitBatch() {
-  const d = state.batchDraft;
-  if (!d) return;
-  const accountIds = [...d.selected];
-  if (!accountIds.length) {
-    toast('请至少选择一个在线账号', 'error');
-    return;
-  }
-  const content = state.contents.find((c) => c.id === d.contentId);
-  try {
-    const res = await api('/api/batches', {
-      method: 'POST',
-      body: {
-        contentId: d.contentId,
-        targets: accountIds.map((accountId) => ({ accountId })),
-        name: d.name.trim() || content?.title || '未命名发布',
-        options: {
-          title: d.title.trim(),
-          description: d.description.trim(),
-          tags: d.tags,
-          visibility: d.visibility,
-          autoPublish: d.autoPublish,
-        },
-        idempotencyKey: state.batchIdem,
-      },
-    });
-    closeModal();
-    state.batchDraft = null;
-    state.batchIdem = null;
-    toast(res.duplicate ? '已存在相同批次，已为你打开' : '发布任务已创建', 'success');
-    state.tab = 'batches';
-    state.batchDetailId = res.batch.id;
-    $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.tab === 'batches'));
-    $('#page-title').textContent = TAB_META.batches[0];
-    $('#page-subtitle').textContent = TAB_META.batches[1];
-    await loadBatches();
-    updateBadges();
-  } catch (error) {
-    toast(error.message || '创建失败', 'error');
-  }
-}
-
-/* Modal form bindings */
-modalHost.addEventListener('change', (event) => {
-  const target = event.target;
-  if (!state.batchDraft) return;
-  const d = state.batchDraft;
-  if (target.id === 'batch-content') {
-    d.contentId = target.value;
-    const content = state.contents.find((c) => c.id === d.contentId);
-    if (content && !d.title.trim()) d.title = content.title || '';
-    if (content && !d.description.trim()) d.description = content.description || '';
-    renderBatchModal();
-    return;
-  }
-  if (target.classList.contains('acc-pick-input')) {
-    const id = target.dataset.accountId;
-    if (target.checked) d.selected.add(id);
-    else d.selected.delete(id);
-    const counter = $('#batch-selected-count');
-    if (counter) counter.textContent = String(d.selected.size);
-    return;
-  }
-  if (target.id === 'batch-auto-publish') d.autoPublish = target.checked;
-  if (target.id === 'batch-visibility') d.visibility = target.value;
-});
-
-modalHost.addEventListener('input', (event) => {
-  if (!state.batchDraft) return;
-  const target = event.target;
-  const d = state.batchDraft;
-  if (target.id === 'batch-name') d.name = target.value;
-  if (target.id === 'batch-title') d.title = target.value;
-  if (target.id === 'batch-desc') d.description = target.value;
-  if (target.id === 'batch-tags') d.tags = target.value;
-});
-
-/* ================= Batches ================= */
-function batchProgress(batch) {
-  const total = Number(batch.totalJobs) || 0;
-  const success = Number(batch.successJobs) || 0;
-  const failed = Number(batch.failedJobs) || 0;
-  const manual = Number(batch.needsManualJobs) || 0;
-  const pct = total ? Math.round((success / total) * 100) : 0;
-  return { total, success, failed, manual, pct };
-}
-
-function renderBatchCard(b) {
-  const p = batchProgress(b);
   return `
-    <div class="item-card">
-      <div>
-        <div class="title">
-          ${esc(b.name || b.contentTitle || '发布批次')}
-          ${badge(b.status, BATCH_STATUS_LABELS)}
-          <span class="hint">${esc(b.contentTitle || '')} · ${fmtSize(b.contentSize)}</span>
-        </div>
-        <div class="meta">
-          共 ${p.total} 个账号 · 成功 ${p.success} · 失败 ${p.failed} · 待处理/待核对 ${p.manual} · 创建 ${fmtTime(b.createdAt)}
-          ${b.finishedAt ? ` · 完成 ${fmtTime(b.finishedAt)}` : ''}
-        </div>
-        <div class="progress ${b.status === 'SUCCESS' ? 'done' : p.manual ? 'warn' : ''}" style="margin-top: 8px; max-width: 360px">
-          <i style="width: ${p.pct}%"></i>
-        </div>
-      </div>
-      <div class="actions">
-        <button type="button" class="btn btn-ghost btn-sm" data-action="batch-open" data-id="${esc(b.id)}">查看进度</button>
-      </div>
-    </div>`;
-}
-
-async function loadBatches() {
-  if (state.batchDetailId) {
-    await loadBatchDetail(state.batchDetailId);
-    return;
-  }
-  const data = await api('/api/batches?limit=50');
-  state.batches = data.batches || [];
-  contentEl.innerHTML = `
-    <div class="panel">
+    <div class="panel" style="margin-bottom:16px">
       <div class="panel-head">
-        <h2>发布批次（${state.batches.length}）</h2>
-        <div class="actions">
-          <button type="button" class="btn btn-primary btn-sm" data-action="batch-pick-new">新建发布任务</button>
+        <div>
+          <h2>预演结果 ${blockers.length ? badge('FAILED') : badge('SUCCESS')}</h2>
+          <span class="hint">${fresh ? '预览与当前表单一致' : '表单已变化或已过期，需重新预演'} · previewHash <span class="mono">${esc(p.previewHash || '-')}</span> · 计划 ${esc(p.plan?.planDays ?? state.planForm.planDays)} 天 × 每天 ${esc(p.plan?.dramasPerDay ?? state.planForm.dramasPerDay)} 部 · 今日 ${esc(p.today || '-')}</span>
+        </div>
+        <div class="chip-row">
+          <span class="lang-chip">${esc(Object.values(p.timezonesByLanguage || {}).join(' / ') || p.timezone || '-')}</span>
+          <span class="ep-chip">${safeArr(p.itemsPreview).length} 条任务</span>
         </div>
       </div>
+      ${!fresh ? '<div class="warn-item" style="margin-bottom:10px">当前参数与预演时不一致，请重新点击「预演（只读）」。修改后启动按钮保持禁用。</div>' : ''}
       ${
-        state.batches.length
-          ? `<div class="stack">${state.batches.map(renderBatchCard).join('')}</div>`
-          : `<div class="empty">还没有发布任务。先在「视频内容」页上传视频，再点击「新建发布任务」勾选目标账号。</div>`
+        blockers.length
+          ? `<div class="blocker-list" style="margin-bottom:12px">${blockers
+              .map((b) => {
+                const code = String(b.code || 'BLOCKER');
+                const jump = blockerJump(code);
+                const details = b.details && typeof b.details === 'object' ? b.details : null;
+                return `<div class="blocker">
+                  <span class="blocker-code">${esc(code)}</span>${esc(b.message || '')}
+                  ${b.language ? `<span class="hint">（${esc(langLabel(b.language))}）</span>` : ''}
+                  ${details?.suggestion ? `<div class="small" style="margin-top:4px">建议：${esc(details.suggestion)}</div>` : ''}
+                  ${jump ? `<div style="margin-top:6px"><button type="button" class="btn btn-ghost btn-sm" data-goto="${jump}">去处理</button></div>` : ''}
+                </div>`;
+              })
+              .join('')}</div>`
+          : `<div class="ok-note" style="margin-bottom:12px">无阻断项（blockers = []），可确认启动。</div>`
       }
-    </div>`;
-}
-
-async function loadBatchDetail(batchId) {
-  try {
-    const data = await api(`/api/batches/${encodeURIComponent(batchId)}`);
-    const batch = data.batch;
-    const jobs = data.jobs || [];
-    state.batchDetail = { batch, jobs };
-    const p = batchProgress(batch);
-    contentEl.innerHTML = `
-      <div class="panel">
-        <div class="panel-head">
-          <h2>${esc(batch.name || '发布批次')} ${badge(batch.status, BATCH_STATUS_LABELS)}</h2>
-          <div class="actions">
-            <button type="button" class="btn btn-ghost btn-sm" data-action="batch-back">返回列表</button>
-            <button type="button" class="btn btn-danger btn-sm" data-action="batch-cancel" data-id="${esc(batch.id)}">取消等待中任务</button>
+      ${warnings.length ? `<div class="warn-list" style="margin-bottom:12px">${warnings.map((w) => `<div class="warn-item">${esc(w)}</div>`).join('')}</div>` : ''}
+      ${conflicts.length ? `<div class="blocker-list" style="margin-bottom:12px">${conflicts.map((c) => `<div class="blocker"><span class="blocker-code">E_SLOT_CONFLICT</span>${esc(c.accountLabel || c.accountId)} ${esc(c.slotDate)} 时段 #${esc(c.slotIndex)} 已被会话 ${esc(c.existingSessionId || '-')}（${esc(c.existingStatus || '-')}）占用</div>`).join('')}</div>` : ''}
+      ${reqHtml}
+      ${allocHtml}
+      ${makeupHtml}
+      ${dayHtml}
+      <div class="panel" style="background:rgba(7,11,20,0.35);margin-top:4px">
+        <div class="panel-head" style="margin-bottom:8px">
+          <div><h3>确认启动</h3><span class="hint">启动会创建会话（POST /api/sessions）→ 确认（approve）→ 启动（launch）并物化真实任务；不会跳过任何阻断项。</span></div>
+          <div class="chip-row">
+            <button type="button" class="btn btn-primary" data-action="start-plan" ${canStart ? '' : 'disabled'}>${state.startBusy ? '正在启动…' : '确认并启动…'}</button>
           </div>
         </div>
-        <div class="kv">
-          <dt>视频内容</dt><dd>${esc(batch.contentTitle || batch.contentId)} · ${fmtSize(batch.contentSize)}</dd>
-          <dt>发布标题</dt><dd>${esc(batch.options?.title || '-')}</dd>
-          <dt>可见性</dt><dd>${esc(batch.options?.visibility || 'public')} · ${batch.options?.autoPublish === false ? '仅草稿' : '自动发布'}</dd>
-          <dt>进度</dt><dd>${p.success} / ${p.total} 成功 · 失败 ${p.failed} · 待处理/待核对 ${p.manual}</dd>
-          <dt>创建时间</dt><dd>${fmtTime(batch.createdAt)}${batch.finishedAt ? ` · 完成 ${fmtTime(batch.finishedAt)}` : ''}</dd>
-        </div>
-        <div class="progress ${batch.status === 'SUCCESS' ? 'done' : p.manual ? 'warn' : ''}" style="margin-top: 14px">
-          <i style="width: ${p.pct}%"></i>
-        </div>
+        ${!canStart ? `<div class="hint">${blockers.length ? '存在阻断项，无法启动' : !fresh ? '请先重新预演' : '暂无可执行任务'}</div>` : `<div class="hint">开始日期 ${esc(state.planForm.startDate)} · ${state.planForm.planDays} 天 × 每天 ${state.planForm.dramasPerDay} 部 · 补发 ${state.makeupChoice} 部 · 语种 ${esc(safeArr(state.planForm.languages).map(langLabel).join('、'))}</div>`}
       </div>
-      <div class="panel">
-        <div class="panel-head">
-          <h2>各账号任务</h2>
-          <span class="hint">同一账号串行执行，账号间隔按设备设置</span>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>平台 / 账号</th>
-                <th>状态</th>
-                <th>进度</th>
-                <th>步骤</th>
-                <th>尝试</th>
-                <th>更新时间</th>
-                <th>操作</th>
-              </tr>
-            </thead>
+    </div>`;
+}
+
+function renderPlanSessionHtml() {
+  const r = state.lastStartResult;
+  if (!r) return '';
+  const detail = r.detail || state.sessionDetail;
+  const session = detail?.session || {};
+  const sid = r.sessionId || session.id || '';
+  const active = ['PREVIEWED', 'APPROVED', 'PAUSED', 'RUNNING'].includes(String(session.status || ''));
+  const stopRes = state.lastStopResult && state.lastStopResult.sessionId === sid ? state.lastStopResult : null;
+  const inFlight = safeArr(detail?.inFlight);
+  const schedule = state.sessionSchedule;
+  const accounts = safeArr(schedule?.accounts);
+  return `<div class="panel" style="margin-bottom:16px">
+    <div class="panel-head">
+      <div>
+        <h2>已启动会话与排期时间线</h2>
+        <span class="hint">会话 ${esc(sid || '-')} · 真实物化任务 <strong>${esc(r.materializedJobs ?? 0)}</strong> 个 · ${esc(session.name || '')}</span>
+      </div>
+      <div class="chip-row">
+        ${session.status ? badge(session.status) : ''}
+        ${sid && active ? `<button type="button" class="btn btn-ghost btn-sm" data-action="stop-session" data-id="${esc(sid)}">停止会话</button>` : ''}
+        <button type="button" class="btn btn-ghost btn-sm" data-goto="quota">今日额度</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-goto="reports">检查报告</button>
+      </div>
+    </div>
+    ${r.error ? `<div class="blocker" style="margin-bottom:8px"><span class="blocker-code">${esc(r.error.code || 'ERROR')}</span>${esc(r.error.message || '启动失败')}</div>` : ''}
+    ${stopRes ? `<div class="ok-note" style="margin-bottom:8px">已请求停止：等待中任务立即取消 ${esc(stopRes.stopSummary?.pendingCancelled ?? 0)} 条；上传中任务标记「完成当前上传后停止」${esc(stopRes.stopSummary?.inFlightMarked ?? 0)} 条${inFlight.length ? `（${inFlight.map((j) => `<span class="mono">${esc(j.id)}</span> ${esc(j.status)}`).join('、')}）` : ''}</div>` : ''}
+    ${inFlight.length ? `<div class="warn-item" style="margin-bottom:8px">停止中 / 上传中任务 ${inFlight.length} 条（不会中途打断已开始的上传，完成当前上传后停止后续）：${inFlight.map((j) => `<div class="small"><span class="mono">${esc(j.id)}</span> · ${esc(j.accountLabel || j.accountId || '')} · ${esc(j.status)} · ${esc(j.step || '')}${j.cancelRequested ? ' · 已标记停止' : ''}</div>`).join('')}</div>` : ''}
+    ${
+      accounts.length
+        ? `<div class="scroll-x"><table class="queue-table">
+            <thead><tr><th>账号</th><th>平台</th><th>日期</th><th>时段</th><th>目标本地 / 北京</th><th>状态</th><th>素材</th><th>任务</th></tr></thead>
             <tbody>
-              ${jobs.map(renderBatchJobRow).join('')}
+              ${accounts
+                .flatMap((acc) =>
+                  Object.entries(acc.byDate || {}).flatMap(([date, slots]) =>
+                    safeArr(slots).map((slot) => `<tr>
+                      <td>${esc(acc.accountLabel || acc.accountId)}</td>
+                      <td>${esc(platformLabel(acc.platform))}</td>
+                      <td>${esc(date)}</td>
+                      <td>${esc(slot.slotTime || fmtInTz(slot.publishAt, session.timezone || 'Asia/Shanghai'))}</td>
+                      <td class="small">${esc(session.timezone || '')} ${esc(slot.slotTime || '')} → 北京 ${esc(fmtTime(slot.publishAt))}</td>
+                      <td>${badge(slot.status || 'PLANNED')}<div class="hint">${esc(slot.error || '')}</div></td>
+                      <td class="small">EP${esc(slot.contentTitle || slot.contentId || '-')}</td>
+                      <td class="mono small">${esc(slot.jobId || '-')}</td>
+                    </tr>`)
+                  )
+                )
+                .join('')}
             </tbody>
-          </table>
-        </div>
-      </div>`;
-  } catch (error) {
-    if (error.status === 404) {
-      state.batchDetailId = null;
-      state.batchDetail = null;
-      return loadBatches();
+          </table></div>`
+        : `<div class="empty">排期数据暂不可用（${esc(r.materializedJobs !== undefined ? '任务已物化，可稍后刷新查看时间线' : '')}）。</div>`
     }
-    throw error;
+  </div>`;
+}
+
+/* ================= 今日额度 ================= */
+async function loadQuota() {
+  const results = await Promise.allSettled([
+    api(`/api/quota/today?language=${encodeURIComponent(state.quotaLang)}`),
+    api('/api/sessions?limit=30'),
+  ]);
+  const [qt, ss] = results;
+  if (ss.status === 'fulfilled') state.sessions = ss.value.sessions || [];
+  if (qt.status === 'fulfilled') {
+    state.quota = qt.value.quota || qt.value;
+  } else {
+    state.quota = null;
+    renderQuota(qt.reason);
+    return;
   }
+  updateBadges();
+  renderQuota();
 }
 
-function renderBatchJobRow(job) {
-  const canRetry = ['FAILED', 'NEEDS_MANUAL', 'NEEDS_LOGIN', 'UNVERIFIED'].includes(job.status);
-  const canCancel = job.status === 'PENDING';
-  return `
-    <tr>
-      <td>
-        <strong>${esc(platformLabel(job.platform))}</strong> · ${esc(job.accountLabel || job.accountTargetId || job.accountId || '-')}
-        ${
-          job.errorMessage
-            ? `<span class="cell-sub" style="color: #fca5a5">${esc(job.errorMessage)}</span>`
-            : job.message
-              ? `<span class="cell-sub">${esc(job.message)}</span>`
-              : ''
-        }
-      </td>
-      <td>${badge(job.status, JOB_STATUS_LABELS)}</td>
-      <td>
-        <div class="progress ${job.status === 'SUCCESS' ? 'done' : job.status === 'FAILED' ? 'warn' : ''}">
-          <i style="width: ${Math.max(0, Math.min(100, Number(job.progress) || 0))}%"></i>
-        </div>
-      </td>
-      <td>${esc(job.step || '-')}</td>
-      <td>${Number(job.attempt) || 0}</td>
-      <td>${fmtTime(job.updatedAt || job.createdAt)}</td>
-      <td>
-        <div class="actions">
-          <button type="button" class="btn btn-ghost btn-sm" data-action="job-detail" data-id="${esc(job.id)}">详情</button>
-          ${
-            canRetry
-              ? `<button type="button" class="btn btn-primary btn-sm" data-action="job-retry" data-id="${esc(job.id)}" data-status="${esc(job.status)}">重试</button>`
-              : ''
-          }
-          ${canCancel ? `<button type="button" class="btn btn-danger btn-sm" data-action="job-cancel" data-id="${esc(job.id)}">取消</button>` : ''}
-        </div>
-      </td>
-    </tr>`;
-}
-
-async function cancelBatch(batchId) {
-  if (!window.confirm('确定取消该批次中所有等待中的任务吗？执行中的任务不受影响。')) return;
-  try {
-    await api(`/api/batches/${encodeURIComponent(batchId)}/cancel`, { method: 'POST' });
-    toast('已取消等待中的任务', 'success');
-    refreshCurrent(true);
-  } catch (error) {
-    toast(error.message || '取消失败', 'error');
+function renderQuota(loadError = null) {
+  const content = $('#content');
+  if (loadError) {
+    content.innerHTML = `<div class="panel"><div class="empty">加载今日额度失败：${esc(loadError.message || '未知错误')}<br/><button type="button" class="btn btn-ghost btn-sm" data-action="refresh" style="margin-top:10px">重试</button></div></div>`;
+    return;
   }
-}
-
-/* ================= Jobs ================= */
-async function loadJobs() {
-  const filter = state.jobFilter || '';
-  const qs = new URLSearchParams({ limit: '100' });
-  if (filter) qs.set('status', filter);
-  const data = await api(`/api/jobs?${qs.toString()}`);
-  state.jobs = data.jobs || [];
-  const statuses = Object.keys(JOB_STATUS_LABELS);
-  contentEl.innerHTML = `
-    <div class="panel">
+  const q = state.quota;
+  const notes = safeArr(q?.notes);
+  const sessions = safeArr(state.sessions).filter((s) => String(s.status) === 'RUNNING');
+  content.innerHTML = `
+    <div class="panel" style="margin-bottom:16px">
       <div class="panel-head">
-        <h2>任务记录（${state.jobs.length}）</h2>
-        <label class="field inline">状态筛选
-          <select id="job-filter">
-            <option value="">全部状态</option>
-            ${statuses.map((s) => `<option value="${s}" ${filter === s ? 'selected' : ''}>${JOB_STATUS_LABELS[s]}</option>`).join('')}
-          </select>
-        </label>
+        <div><h2>今日额度（只读实时计算）</h2><span class="hint">数据来源：GET /api/quota/today?language=…（实时读取 jobs/plan_items/schedule_slots/contents，不依赖旧投影）；运营日 ${esc(q?.date || localTodayShanghai())}（Asia/Shanghai）</span></div>
+        <div class="chip-row">
+          ${['th', 'ja', 'es', 'ar']
+            .map((code) => `<button type="button" class="section-tab ${state.quotaLang === code ? 'active' : ''}" data-action="quota-lang" data-lang="${code}">${esc(langLabel(code))}</button>`)
+            .join('')}
+          <button type="button" class="btn btn-ghost btn-sm" data-action="refresh">刷新</button>
+        </div>
       </div>
+      <div class="hint">规则：每账号每剧每日普通/FB/IG/TikTok/YT 2 条、X 1 条；每账号每天最多 4 部；加发 1/2 部仅使用「今日未使用存量」并占据剩余时段，不覆盖/移动已排计划。</div>
       ${
-        state.jobs.length
-          ? `<div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>平台 / 账号</th>
-                    <th>视频</th>
-                    <th>状态</th>
-                    <th>进度 / 步骤</th>
-                    <th>更新时间</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${state.jobs.map(renderJobRow).join('')}
-                </tbody>
-              </table>
-            </div>`
-          : `<div class="empty">${filter ? '该状态下没有任务' : '还没有任务记录'}</div>`
+        sessions.length
+          ? `<div class="ok-note" style="margin-top:8px">当前运行中会话：${sessions.map((s) => `<span class="mono">${esc(s.id)}</span>（${esc(s.name || '')}）`).join('、')} <button type="button" class="link-btn" data-goto="plan">查看计划</button></div>`
+          : `<div class="warn-item" style="margin-top:8px">当前没有运行中的发布会话；今日基准 0 时加发不可用。请先到「发布计划」预演并启动今日计划。</div>`
+      }
+    </div>
+    ${quotaCardHtml(q, false)}
+    ${
+      state.lastTopup
+        ? `<div class="panel" style="margin-top:16px"><div class="panel-head"><div><h2>最近一次加发结果</h2><span class="hint">${esc(fmtTime(state.lastTopup.at))}</span></div></div>
+            <div class="ok-note">已为 ${esc(langLabel(state.lastTopup.language))} 加发 ${esc(state.lastTopup.choice)} 部（今日 ${esc(state.lastTopup.date)}）。${state.lastTopup.idempotent ? '（幂等命中，未重复加发）' : ''} 新增任务 ${esc(state.lastTopup.result?.topup?.totalExtraTasks ?? state.lastTopup.result?.totalExtraTasks ?? '-')} 个。</div>
+          </div>`
+        : ''
+    }
+    ${notes.length ? `<div class="panel" style="margin-top:16px"><div class="panel-head"><div><h2>说明</h2></div></div><ul class="small" style="margin:0;padding-left:18px;line-height:1.9">${notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul></div>` : ''}`;
+}
+
+/* ================= 检查报告 ================= */
+async function loadReports() {
+  const sessionId = state.reportFilter?.sessionId || '';
+  const qs = sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : '';
+  const results = await Promise.allSettled([
+    api(`/api/jobs?limit=200${qs}`),
+    api(`/api/publish-records?limit=200${qs}`),
+    api('/api/sessions?limit=50'),
+    api('/api/batches?limit=20'),
+  ]);
+  const [jb, rc, ss, bs] = results;
+  if (jb.status === 'rejected' && rc.status === 'rejected') throw jb.reason;
+  state.jobs = jb.status === 'fulfilled' ? jb.value.jobs || [] : [];
+  state.records = rc.status === 'fulfilled' ? rc.value.records || [] : [];
+  state.sessions = ss.status === 'fulfilled' ? ss.value.sessions || [] : state.sessions || [];
+  state.batches = bs.status === 'fulfilled' ? bs.value.batches || [] : [];
+  renderReports();
+}
+
+function reportFiltered(list, isRecord) {
+  const f = state.reportFilter || {};
+  const sessionId = f.sessionId || '';
+  const date = f.date || '';
+  const language = f.language || '';
+  const platform = f.platform || '';
+  const account = String(f.account || '').trim().toLowerCase();
+  const status = f.status || '';
+  const sessionPlanIds = isRecord && sessionId ? new Set(safeArr(state.jobs).map((j) => j.planId).filter(Boolean)) : null;
+  return safeArr(list).filter((row) => {
+    if (sessionId) {
+      if (isRecord) {
+        if (!sessionPlanIds.has(row.planId)) return false;
+      } else if (String(row.sessionId || '') !== sessionId) return false;
+    }
+    if (date) {
+      const hay = `${row.publishAt || ''} ${row.finishedAt || ''} ${row.createdAt || ''} ${row.updatedAt || ''}`;
+      if (!hay.includes(date)) return false;
+    }
+    if (language && String(row.language || '').toLowerCase() !== language) return false;
+    if (platform && String(row.platform || '').toLowerCase() !== platform) return false;
+    if (account) {
+      const hay = `${row.accountId || ''} ${row.accountLabel || ''}`.toLowerCase();
+      if (!hay.includes(account)) return false;
+    }
+    if (status && String(row.status || '') !== status) return false;
+    return true;
+  });
+}
+
+function renderReports() {
+  const content = $('#content');
+  const f = state.reportFilter || {};
+  const jobs = reportFiltered(state.jobs, false);
+  const records = reportFiltered(state.records, true);
+  const sessions = safeArr(state.sessions);
+  const tab = state.reportTab || 'jobs';
+
+  const jobsRows = jobs.length
+    ? jobs
+        .map(
+          (j) => `<tr>
+            <td class="small nowrap">${fmtTime(j.createdAt)}</td>
+            <td class="small mono">${esc(j.sessionId || '-')}</td>
+            <td class="small"><strong>${esc(j.accountLabel || j.accountId || '-')}</strong><div class="hint mono">${esc(j.accountId || '')}</div></td>
+            <td>${esc(platformLabel(j.platform))}<div class="hint">${esc(langLabel(j.language))}</div></td>
+            <td class="small">${esc(j.dramaKey || '-')}${j.contentEpisode !== null && j.contentEpisode !== undefined ? ` / EP${esc(j.contentEpisode)}` : ''}<div class="hint">${esc(j.contentTitle || j.contentId || '')}</div></td>
+            <td>${badge(j.status)}<div class="hint">${esc(j.step || j.message || '')}</div></td>
+            <td class="small nowrap">${fmtInTz(j.publishAt, 'Asia/Shanghai')}<div class="hint">${esc(j.visibility || '')}${j.nativeSchedule ? ' · 原生排程' : ''}</div></td>
+            <td class="small">${j.errorCode ? `<div style="color:#fecaca">${esc(j.errorCode)}：${esc(j.errorMessage || '')}</div>` : '<span class="hint">-</span>'}</td>
+            <td class="nowrap"><button type="button" class="btn btn-ghost btn-sm" data-action="open-job" data-job="${esc(j.id)}">详情</button></td>
+          </tr>`
+        )
+        .join('')
+    : '';
+  const recordsRows = records.length
+    ? records
+        .map(
+          (r) => `<tr>
+            <td class="small nowrap">${fmtTime(r.finishedAt || r.publishAt || r.createdAt)}</td>
+            <td class="small"><strong>${esc(r.accountLabel || r.accountId || '-')}</strong><div class="hint mono">${esc(r.accountId || '')}</div></td>
+            <td>${esc(platformLabel(r.platform))}<div class="hint">${esc(langLabel(r.language))}</div></td>
+            <td class="small">${esc(r.dramaKey || '-')}<div class="hint">${esc(r.title || '')}</div></td>
+            <td>${badge(r.status)}<div class="hint">${esc(r.errorCode ? `${r.errorCode}：${r.errorMessage || ''}` : '')}</div></td>
+            <td class="small">可见性：${esc(r.visibility || '-')}<div class="hint">scheduleVerified：${r.scheduleVerified ? 'true' : 'false'}${r.verifiedAt ? ` · ${fmtTime(r.verifiedAt)}` : ''}${r.slotStatus ? ` · ${esc(r.slotStatus)}` : ''}</div></td>
+            <td class="small">${r.resultUrl ? `<a href="${esc(r.resultUrl)}" target="_blank" rel="noopener noreferrer">打开结果</a>` : '-'}</td>
+            <td class="nowrap">${r.jobId ? `<button type="button" class="btn btn-ghost btn-sm" data-action="open-job" data-job="${esc(r.jobId)}">任务详情</button>` : '-'}</td>
+          </tr>`
+        )
+        .join('')
+    : '';
+  const batches = safeArr(state.batches);
+
+  content.innerHTML = `
+    <div class="panel" style="margin-bottom:16px">
+      <div class="panel-head">
+        <div><h2>检查报告（只读归档）</h2><span class="hint">数据来源：GET /api/jobs、GET /api/publish-records、GET /api/sessions、GET /api/batches；旧批次/旧向导仅保留只读归档，不可再创建。</span></div>
+        <div class="chip-row">
+          <button type="button" class="section-tab ${tab === 'jobs' ? 'active' : ''}" data-action="report-tab" data-report-tab="jobs">任务记录（${jobs.length}/${safeArr(state.jobs).length}）</button>
+          <button type="button" class="section-tab ${tab === 'records' ? 'active' : ''}" data-action="report-tab" data-report-tab="records">发布回读（${records.length}/${safeArr(state.records).length}）</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="refresh">刷新</button>
+        </div>
+      </div>
+      <div class="form-grid" style="align-items:end">
+        <label class="field">会话<select id="rf-session">
+          <option value="">全部会话</option>
+          ${sessions.map((s) => `<option value="${esc(s.id)}" ${f.sessionId === s.id ? 'selected' : ''}>${esc(s.name || s.id)}（${esc(statusLabel(s.status))}）</option>`).join('')}
+        </select></label>
+        <label class="field">日期<input id="rf-date" type="date" value="${esc(f.date || '')}" /></label>
+        <label class="field">语种<select id="rf-language">
+          <option value="">全部</option>
+          ${['th', 'ja', 'es', 'ar'].map((c) => `<option value="${c}" ${f.language === c ? 'selected' : ''}>${esc(langLabel(c))}</option>`).join('')}
+        </select></label>
+        <label class="field">平台<select id="rf-platform">
+          <option value="">全部</option>
+          ${['tiktok', 'youtube', 'facebook', 'instagram', 'x'].map((c) => `<option value="${c}" ${f.platform === c ? 'selected' : ''}>${esc(platformLabel(c))}</option>`).join('')}
+        </select></label>
+        <label class="field">账号（ID/名称）<input id="rf-account" type="text" value="${esc(f.account || '')}" placeholder="模糊匹配" /></label>
+        <label class="field">状态<select id="rf-status">
+          <option value="">全部</option>
+          ${['SUCCESS', 'PUBLISHED', 'SCHEDULED', 'FAILED', 'NEEDS_MANUAL', 'NEEDS_LOGIN', 'UNVERIFIED', 'CANCELLED', 'PENDING', 'RUNNING'].map((c) => `<option value="${c}" ${f.status === c ? 'selected' : ''}>${esc(statusLabel(c))}</option>`).join('')}
+        </select></label>
+        <div class="chip-row"><button type="button" class="btn btn-ghost" data-action="report-reset">重置筛选</button></div>
+      </div>
+    </div>
+    <div class="panel" style="margin-bottom:16px">
+      ${
+        tab === 'jobs'
+          ? jobsRows
+            ? `<div class="scroll-x"><table class="queue-table"><thead><tr><th>创建时间</th><th>会话</th><th>账号</th><th>平台/语种</th><th>素材</th><th>状态/步骤</th><th>发布时刻（北京）</th><th>失败原因</th><th></th></tr></thead><tbody>${jobsRows}</tbody></table></div>`
+            : `<div class="empty">没有符合条件的任务记录。</div>`
+          : recordsRows
+          ? `<div class="scroll-x"><table class="queue-table"><thead><tr><th>完成时间</th><th>账号</th><th>平台/语种</th><th>素材</th><th>状态/失败原因</th><th>回读字段</th><th>结果</th><th></th></tr></thead><tbody>${recordsRows}</tbody></table></div>`
+          : `<div class="empty">没有符合条件的发布记录。</div>`
+      }
+    </div>
+    <div class="panel">
+      <div class="panel-head"><div><h2>旧批次归档（只读）</h2><span class="hint">v1.4 起旧滚动/旧向导/旧批次不再提供创建入口；仅保留查看。</span></div></div>
+      ${
+        batches.length
+          ? `<div class="scroll-x"><table class="queue-table"><thead><tr><th>批次</th><th>状态</th><th>创建时间</th><th>说明</th></tr></thead><tbody>
+              ${batches.map((b) => `<tr><td class="mono small">${esc(b.id)}</td><td>${badge(b.status)}</td><td class="small">${fmtTime(b.createdAt || b.created_at)}</td><td class="small">${esc(b.contentTitle || b.title || '旧批次（只读）')}</td></tr>`).join('')}
+            </tbody></table></div>`
+          : `<div class="empty">暂无旧批次记录。</div>`
       }
     </div>`;
 }
 
-function renderJobRow(job) {
-  const canRetry = ['FAILED', 'NEEDS_MANUAL', 'NEEDS_LOGIN', 'UNVERIFIED'].includes(job.status);
-  const canCancel = job.status === 'PENDING';
-  return `
-    <tr>
-      <td>
-        <strong>${esc(platformLabel(job.platform))}</strong> · ${esc(job.accountLabel || job.accountTargetId || job.accountId || '-')}
-        ${job.errorMessage ? `<span class="cell-sub" style="color: #fca5a5">${esc(job.errorMessage)}</span>` : ''}
-      </td>
-      <td>${esc(job.contentTitle || job.contentId)}</td>
-      <td>${badge(job.status, JOB_STATUS_LABELS)}</td>
-      <td>
-        <div class="progress ${job.status === 'SUCCESS' ? 'done' : job.status === 'FAILED' ? 'warn' : ''}">
-          <i style="width: ${Math.max(0, Math.min(100, Number(job.progress) || 0))}%"></i>
-        </div>
-        <span class="cell-sub">${esc(job.step || '-')}</span>
-      </td>
-      <td>${fmtTime(job.updatedAt || job.createdAt)}</td>
-      <td>
-        <div class="actions">
-          <button type="button" class="btn btn-ghost btn-sm" data-action="job-detail" data-id="${esc(job.id)}">详情</button>
-          ${
-            canRetry
-              ? `<button type="button" class="btn btn-primary btn-sm" data-action="job-retry" data-id="${esc(job.id)}" data-status="${esc(job.status)}">重试</button>`
-              : ''
-          }
-          ${canCancel ? `<button type="button" class="btn btn-danger btn-sm" data-action="job-cancel" data-id="${esc(job.id)}">取消</button>` : ''}
-        </div>
-      </td>
-    </tr>`;
+/* ================= 系统 ================= */
+async function loadSystem() {
+  const results = await Promise.allSettled([
+    api('/api/overview'),
+    api('/api/account-matrix'),
+    api('/api/accounts'),
+    api('/api/devices'),
+    api('/api/platform-schedule-policy'),
+    safeAgent('/local/health'),
+    safeAgent('/local/storage/status'),
+  ]);
+  const [ov, mx, acc, dev, po, lh, st] = results;
+  if (ov.status === 'fulfilled') state.overview = ov.value.overview || ov.value;
+  if (mx.status === 'fulfilled') state.matrix = mx.value;
+  if (acc.status === 'fulfilled') state.accounts = acc.value.accounts || [];
+  if (dev.status === 'fulfilled') state.devices = dev.value.devices || [];
+  if (po.status === 'fulfilled') state.policies = po.value;
+  state.localHealth = lh.status === 'fulfilled' ? lh.value : null;
+  state.storage = st.status === 'fulfilled' ? st.value : null;
+  if (ov.status === 'rejected') throw ov.reason;
+  updateBadges();
+  renderSystem();
 }
 
-async function fetchLocalEvidence(jobId) {
+function renderSystem() {
+  const content = $('#content');
+  const sections = [
+    ['devices', '设备'],
+    ['matrix', '账号与矩阵'],
+    ['policies', '平台策略'],
+    ['health', '系统健康'],
+  ];
+  const active = state.systemSection || 'devices';
+  content.innerHTML = `
+    <div class="section-tabs">
+      ${sections.map(([key, label]) => `<button type="button" class="section-tab ${active === key ? 'active' : ''}" data-action="system-section" data-section="${key}">${esc(label)}</button>`).join('')}
+      <button type="button" class="btn btn-ghost btn-sm" data-action="refresh">刷新</button>
+      ${active === 'matrix' ? `<button type="button" class="btn btn-primary btn-sm" data-action="system-reconcile">矩阵对账（reconcile）</button>` : ''}
+    </div>
+    <div id="system-body">${renderSystemBody(active)}</div>`;
+}
+
+function renderSystemBody(section) {
+  if (section === 'devices') {
+    const devices = safeArr(state.devices);
+    return `<div class="panel">
+      <div class="panel-head"><div><h2>设备 / 本机 Agent</h2><span class="hint">数据来源：GET /api/devices 与 /local/health</span></div></div>
+      ${
+        devices.length
+          ? `<div class="scroll-x"><table class="queue-table"><thead><tr><th>设备</th><th>平台</th><th>状态</th><th>自动暂停</th><th>扩展版本</th><th>最近心跳</th><th>创建时间</th></tr></thead><tbody>
+              ${devices.map((d) => {
+                const ap = d.info?.autoPause;
+                return `<tr>
+                <td><strong>${esc(d.name || d.deviceId || d.id)}</strong><div class="hint mono">${esc(d.deviceId || d.id || '')}</div></td>
+                <td>${esc(d.platform || '-')}</td>
+                <td>${badge(d.status)}</td>
+                <td class="small">${ap ? (ap.paused ? `<span style="color:#fecaca">暂停中：${esc(safeArr(ap.reasons).map((r) => r.code || r.message).join(', '))}</span><div class="hint">${fmtTime(ap.at)}</div>` : `未触发<div class="hint">${fmtTime(ap.at)}</div>`) : '-'}</td>
+                <td>${esc(d.extensionVersion || d.extension_version || '-')}</td>
+                <td class="small">${fmtTime(d.lastSeenAt || d.last_seen_at)}</td>
+                <td class="small">${fmtTime(d.createdAt || d.created_at)}</td>
+              </tr>`;
+              }).join('')}
+            </tbody></table></div>`
+          : `<div class="empty">暂无设备上报记录。</div>`
+      }
+      <div class="hint" style="margin-top:8px">本机助手：${state.localHealth ? `Agent v${esc(state.localHealth.agentVersion || '-')} · 扩展 ${esc(state.localHealth.extension?.version || '未安装')} · Chrome ${esc(state.localHealth.chrome?.version || state.localHealth.chrome?.channel || '-')}` : '未连接（17892 不可达）'}</div>
+    </div>`;
+  }
+  if (section === 'matrix') {
+    const mx = state.matrix || {};
+    const states = mx.states || {};
+    const slots = safeArr(mx.slots);
+    const accounts = safeArr(state.accounts);
+    const langs = ['th', 'ja', 'es', 'ar'].filter((c) => slots.some((s) => s.language === c));
+    const accountIds = new Set(accounts.map((a) => a.id));
+    const seatAccountIds = new Set(slots.map((s) => s.accountId).filter(Boolean));
+    const missingSeat = accounts.filter((a) => !seatAccountIds.has(a.id));
+    return `${healthBannerHtml(healthChecks().filter((c) => ['matrix', 'fb', 'devices'].includes(c.key)) || [], false)}
+    <div class="panel" style="margin-bottom:16px">
+      <div class="panel-head">
+        <div><h2>账号矩阵（${slots.length} 席位）与线上账号（${accounts.length}）对账</h2><span class="hint">GET /api/account-matrix（含目标信息）· POST /api/account-matrix/reconcile</span></div>
+        <div class="chip-row">
+          <button type="button" class="btn btn-ghost btn-sm" data-action="rebind-guide">重绑指引</button>
+        </div>
+      </div>
+      <div class="grid grid-4">
+        <div class="kpi ${Number(states.ACTIVE || 0) === slots.length && slots.length ? 'good' : 'warn'}"><div class="kpi-label">ACTIVE</div><div class="kpi-value">${Number(states.ACTIVE || 0)}</div><div class="kpi-sub">总席位 ${slots.length} · 唯一账号 ${mx.matrix?.uniqueAccounts ?? '-'}</div></div>
+        <div class="kpi ${Number(states.UNBOUND || 0) > 0 ? 'bad' : 'good'}"><div class="kpi-label">UNBOUND 未绑定</div><div class="kpi-value">${Number(states.UNBOUND || 0)}</div></div>
+        <div class="kpi ${Number(states.PENDING_REVIEW || 0) > 0 ? 'bad' : 'good'}"><div class="kpi-label">PENDING_REVIEW 待审核</div><div class="kpi-value">${Number(states.PENDING_REVIEW || 0)}</div></div>
+        <div class="kpi ${Number(states.CHECK_FAILED || 0) > 0 ? 'bad' : 'good'}"><div class="kpi-label">CHECK_FAILED 校验失败</div><div class="kpi-value">${Number(states.CHECK_FAILED || 0)}</div></div>
+      </div>
+      ${state.reconcileResult ? `<div class="ok-note" style="margin-top:10px">最近对账结果：${esc(JSON.stringify(state.reconcileResult))}</div>` : ''}
+      ${missingSeat.length ? `<div class="warn-item" style="margin-top:10px">线上有 ${missingSeat.length} 个账号未占用任何矩阵席位：${missingSeat.map((a) => esc(a.label || a.id)).join('、')}</div>` : ''}
+    </div>
+    ${langs
+      .map((lang) => {
+        const seats = slots.filter((s) => s.language === lang);
+        return `<div class="panel" style="margin-bottom:14px">
+          <div class="panel-head"><div><h2>${esc(langLabel(lang))}（${esc(lang)}）· ${seats.length} 席位</h2><span class="hint">${seats.filter((s) => s.state === 'ACTIVE').length} ACTIVE · ${seats.filter((s) => s.platform === 'facebook').map((s) => `${esc(s.matrixLabel)}→${esc(s.targetType)}/${esc(s.targetId)}`).join('；') || '无 FB 席位'}</span></div></div>
+          <div class="grid grid-3">
+            ${seats
+              .map((s) => {
+                const level = s.state !== 'ACTIVE' ? 'bad' : s.platform === 'facebook' && s.fbTargetValid === false ? 'bad' : 'ok';
+                return `<div class="matrix-seat ${level === 'bad' ? 'bad' : ''}">
+                  <div class="chip-row">${badge(s.state)}<strong>${esc(s.matrixLabel || s.accountKey || '-')}</strong><span class="hint">${esc(platformLabel(s.platform))} · 每剧 ${s.clipsPerDrama ?? '-'} 条</span></div>
+                  <div class="small">账号：${s.accountLabel ? esc(s.accountLabel) : '<span class="muted">未绑定</span>'} ${s.accountId ? `<span class="mono muted">${esc(s.accountId)}</span>` : ''}</div>
+                  <div class="small">线上状态：${s.accountStatus ? badge(s.accountStatus) : '-'}${s.platform === 'facebook' ? ` · FB 目标：${esc(s.targetType || '')}/${esc(s.targetId || '-')}${s.fbTargetValid === false ? ' <span style="color:#fecaca">非法（必须 page/数字ID）</span>' : s.fbTargetValid === true ? ' <span style="color:#bbf7d0">合法</span>' : ''}` : ''}</div>
+                  ${s.reviewNote ? `<div class="hint">备注：${esc(s.reviewNote)}</div>` : ''}
+                </div>`;
+              })
+              .join('')}
+          </div>
+        </div>`;
+      })
+      .join('')}
+    <div class="panel">
+      <div class="panel-head"><div><h2>线上账号（${accounts.length}）</h2><span class="hint">GET /api/accounts · 与矩阵席位对账</span></div></div>
+      <div class="scroll-x"><table class="queue-table"><thead><tr><th>账号</th><th>平台</th><th>状态</th><th>目标</th><th>语种</th><th>最近心跳</th></tr></thead><tbody>
+        ${accounts
+          .map((a) => `<tr>
+            <td><strong>${esc(a.label || a.targetName || a.id)}</strong><div class="hint mono">${esc(a.id)}</div></td>
+            <td>${esc(platformLabel(a.platform))}</td>
+            <td>${badge(a.status)}</td>
+            <td class="small">${esc(a.targetType || '')}/${esc(a.targetId || '-')}<div class="hint">${esc(a.targetName || '')}</div></td>
+            <td class="small">${safeArr(a.languages || a.languages_json || []).join(' / ') || '-'}</td>
+            <td class="small">${fmtTime(a.lastSeenAt || a.last_seen_at || a.updatedAt)}</td>
+          </tr>`)
+          .join('')}
+      </tbody></table></div>
+    </div>`;
+  }
+  if (section === 'policies') {
+    const policies = safeArr(state.policies?.policies);
+    return `<div class="panel">
+      <div class="panel-head"><div><h2>平台排程策略</h2><span class="hint">GET /api/platform-schedule-policy${state.policies?.today ? ` · today ${esc(state.policies.today)}` : ''}</span></div></div>
+      ${
+        policies.length
+          ? `<div class="grid grid-2">${policies
+              .map(
+                (p) => `<div class="option-card">
+                  <div class="chip-row"><strong>${esc(p.platformLabel || platformLabel(p.platform))}</strong><span class="lang-chip ${p.supportsNativeSchedule ? 'ok' : ''}">${p.supportsNativeSchedule ? '原生提前排程' : 'at_time 到点发布'}</span>${p.measured && p.verifiedAt ? '<span class="lang-chip ok">已实测</span>' : '<span class="lang-chip">未实测</span>'}</div>
+                  <dl class="kv">
+                    <dt>提前量/宽限</dt><dd>minLeadMinutes ${esc(p.minLeadMinutes ?? '-')} · at_time 宽限 ${esc(p.atTimeGraceMinutes ?? '-')} 分钟</dd>
+                    <dt>原生窗口</dt><dd>maxHorizonDays ${esc(p.maxHorizonDays ?? '-')} · safetyMarginDays ${esc(p.safetyMarginDays ?? '-')} · effectiveHorizonDays ${esc(p.effectiveHorizonDays ?? '-')}</dd>
+                    <dt>实测回填</dt><dd>${p.measured ? `measured=${esc(JSON.stringify(p.measured))}` : '未实测'}${p.verifiedAt ? ` · verifiedAt ${fmtTime(p.verifiedAt)}` : ''}</dd>
+                    <dt>最近回读</dt><dd class="small">${esc(JSON.stringify(safeArr(p.recentReadback).slice(0, 2)))}</dd>
+                  </dl>
+                </div>`
+              )
+              .join('')}</div>`
+          : `<div class="empty">暂无平台策略数据。</div>`
+      }
+      <div class="hint" style="margin-top:8px">以上数值均来自 GET /api/platform-schedule-policy 实时返回；未实测平台使用保守默认值，实测完成后自动回填 measured/verifiedAt。</div>
+    </div>`;
+  }
+  if (section === 'health') {
+    const checks = healthChecks();
+    const h = state.overview?.health || {};
+    const lh = state.localHealth;
+    const st = state.storage;
+    return `
+      ${healthBannerHtml(checks)}
+      <div class="grid grid-2">
+        <div class="panel">
+          <div class="panel-head"><div><h2>云端健康（overview.health）</h2><span class="hint">GET /api/overview</span></div><button type="button" class="btn btn-ghost btn-sm" data-action="refresh">刷新</button></div>
+          <dl class="kv">
+            <dt>cron 最近运行</dt><dd>${esc(fmtTime(h.cronLastRun))} → ${esc(fmtTime(h.cronFinishedAt))} · 状态 ${badge(h.cronStatus)} · 物化 ${esc(h.lastMaterialized ?? 0)}${h.cronError ? `<div class="small" style="color:#fecaca">${esc(h.cronError)}</div>` : ''}</dd>
+            <dt>cron 要求</dt><dd>每分钟 tick；>&gt;3 分钟无心跳需检查 Worker cron</dd>
+            <dt>运行中会话</dt><dd>${esc(h.activeSessions ?? 0)} 个 RUNNING</dd>
+            <dt>设备在线</dt><dd>${esc(h.deviceOnline ?? 0)} / ${esc(state.overview?.devices?.total ?? '-')}</dd>
+            <dt>矩阵席位</dt><dd>ACTIVE ${esc(h.matrixActiveSeats ?? '-')} / 总 ${esc(h.matrixSeats ?? '-')} · UNBOUND ${esc(h.unboundSeats ?? 0)} · 待审 ${esc(h.pendingReviewSeats ?? 0)} · 校验失败 ${esc(h.checkFailedSeats ?? 0)}</dd>
+            <dt>FB 非法目标</dt><dd>${Number(h.fbInvalidTargets || 0) > 0 ? `<span style="color:#fecaca">${h.fbInvalidTargets} 个</span>` : '0 个'}</dd>
+            <dt>扩展版本</dt><dd>云端最近上报 ${esc(h.latestExtensionVersion || '无')} · 要求 ≥ ${esc(h.minExtensionVersion || '2.2.10')}</dd>
+            <dt>自动暂停（Agent 上报）</dt><dd>${h.autoPausePaused ? `<span style="color:#fecaca">暂停中（${esc(h.autoPauseDevice || '-')}）：${esc(safeArr(h.autoPauseReasons).map((r) => r.message || r.code).join('；'))}</span>` : '未触发'}${h.autoPauseAt ? `<div class="hint">上报时间 ${fmtTime(h.autoPauseAt)}</div>` : ''}</dd>
+          </dl>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><div><h2>本机 / 存储健康</h2><span class="hint">/local/health + /local/storage/status</span></div><button type="button" class="btn btn-ghost btn-sm" data-action="refresh-local">刷新本机</button></div>
+          ${
+            lh
+              ? `<dl class="kv">
+                  <dt>Agent / 扩展</dt><dd>Agent v${esc(lh.agentVersion || '-')} · 扩展 v${esc(lh.extension?.version || '未安装')} · ${lh.extension?.installed ? '已安装' : '未安装'}</dd>
+                  <dt>Chrome</dt><dd>${esc(lh.chrome?.version || lh.chrome?.channel || '-')} ${lh.chrome?.running ? '运行中' : '未运行'}</dd>
+                  <dt>内存</dt><dd>${st ? `可用物理 ${(Number(st.health?.memory?.freePhysBytes || 0) / 1024 ** 3).toFixed(2)} GB · 提交 ${(Number(st.health?.memory?.freeCommitBytes || 0) / 1024 ** 3).toFixed(2)} GB · 已用 ${esc(st.health?.memory?.usedPercent ?? '-')}%` : '未读取'}</dd>
+                  <dt>磁盘</dt><dd>${st ? safeArr(st.disks).map((d) => `${esc(d.drive || '')} 可用 ${(Number(d.free || 0) / 1024 ** 3).toFixed(2)}GB（${esc(d.level || '-')}）`).join('；') || '-' : '未读取'}</dd>
+                  <dt>自动暂停</dt><dd>${st ? (st.autoPause?.paused ? `<span style="color:#fecaca">暂停中：${esc(safeArr(st.autoPause?.reasons).map((r) => r.message || r.code).join('；'))}</span>` : '未触发') : '-'}</dd>
+                  <dt>防休眠</dt><dd>${lh.keepAwake?.active || lh.keepAwake?.enabled ? '已开启' : '未开启'}</dd>
+                  <dt>数据目录</dt><dd class="mono small">${esc(lh.dataDir || '-')}</dd>
+                </dl>`
+              : `<div class="empty">本机助手未连接（${esc(state.agentBase)}），无法读取扩展/内存/磁盘信息。</div>`
+          }
+        </div>
+      </div>`;
+  }
+  return '';
+}
+
+/* ================= 计划预演与启动 ================= */
+function readPlanFormFromDom() {
+  const name = $('#pl-name')?.value?.trim() || '';
+  const startDate = $('#pl-start')?.value || state.planForm.startDate || '';
+  const planDays = Math.min(14, Math.max(1, Number($('#pl-days')?.value || state.planForm.planDays || 1)));
+  const dramasPerDay = Math.min(2, Math.max(1, Number($('#pl-perday')?.value || state.planForm.dramasPerDay || 1)));
+  const languages = $$('#plan-langs input[name="pl-lang"]:checked').map((el) => String(el.value));
+  return { name, startDate, planDays, dramasPerDay, languages };
+}
+
+function invalidatePlanPreview() {
+  // 保留旧预演结果用于展示「已失效」，但表单已变化 → fresh=false → 启动按钮禁用，必须重新预演
+  state.makeupChoice = 0;
+  state.planSeq = (state.planSeq || 0) + 1;
+  state.planBusy = false;
+  renderPlanPreviewArea();
+}
+
+function onPlanFormMutated() {
+  const next = readPlanFormFromDom();
+  if (JSON.stringify(next) === JSON.stringify(state.planForm)) return;
+  state.planForm = next;
+  invalidatePlanPreview();
+}
+
+function validatePlanForm() {
+  const f = state.planForm;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(f.startDate || ''))) return '请选择有效的开始日期';
+  if (!(Number(f.planDays) >= 1 && Number(f.planDays) <= 14)) return '发布天数需为 1-14';
+  if (!(Number(f.dramasPerDay) >= 1 && Number(f.dramasPerDay) <= 2)) return '每天每语种剧数需为 1-2';
+  if (!safeArr(f.languages).length) return '请至少选择一个语种';
+  return null;
+}
+
+async function runPlanPreview(keepChoice = false) {
+  const invalid = validatePlanForm();
+  if (invalid) {
+    toast(invalid, 'error');
+    return;
+  }
+  if (!keepChoice) state.makeupChoice = 0;
+  const body = currentPlanBody(true);
+  const seq = (state.planSeq = (state.planSeq || 0) + 1);
+  state.planBusy = true;
+  const btn = $('[data-action="preview-plan"]');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '预演中…';
+  }
   try {
-    const res = await fetch(`${state.agentBase}/local/evidence?jobId=${encodeURIComponent(jobId)}`, {
-      headers: { 'x-streamx-local': '1' },
-      signal: AbortSignal.timeout ? AbortSignal.timeout(2500) : undefined,
+    const data = await api('/api/sessions/preview', { method: 'POST', body });
+    if (seq !== state.planSeq) return;
+    const result = data.preview || data;
+    state.planPreview = result;
+    state.planPreviewBody = { body: currentPlanBody(false), makeup: Number(state.makeupChoice) || 0 };
+    state.planBusy = false;
+    renderPlanPreviewArea();
+    toast('预演完成（只读，未写入任何生产数据）', 'success');
+  } catch (error) {
+    if (seq !== state.planSeq) return;
+    state.planBusy = false;
+    state.planPreview = {
+      blockers: [{ code: error.code || 'E_PREVIEW_FAILED', message: error.message || '预演失败', details: error.details || null }],
+      warnings: [],
+      requirements: [],
+      dayPlans: [],
+      allocationStats: [],
+      previewHash: '',
+    };
+    state.planPreviewBody = { body: currentPlanBody(false), makeup: Number(state.makeupChoice) || 0 };
+    renderPlanPreviewArea();
+    toast(error.message || '预演失败', 'error');
+  } finally {
+    state.planBusy = false;
+    const b = $('[data-action="preview-plan"]');
+    if (b) {
+      b.disabled = false;
+      b.textContent = '预演（只读）';
+    }
+  }
+}
+
+function planIsFresh() {
+  const p = state.planPreview;
+  const meta = state.planPreviewBody;
+  if (!p || !meta || !p.previewHash) return false;
+  return JSON.stringify(currentPlanBody(false)) === JSON.stringify(meta.body) && Number(state.makeupChoice) === Number(meta.makeup);
+}
+
+function openStartPlanConfirm() {
+  const p = state.planPreview;
+  if (!p || !planIsFresh() || safeArr(p.blockers).length || !safeArr(p.dayPlans).length) {
+    toast('预演已过期或存在阻断项，请重新预演', 'error');
+    return;
+  }
+  const f = state.planForm;
+  openModal(`<div class="modal-head"><div><div class="modal-title">确认启动发布计划</div><div class="modal-subtitle">将写入真实计划/任务；启动后按排期自动发布，请确认无误。</div></div><button type="button" class="modal-close" data-close>×</button></div>
+    <div class="modal-body">
+      <dl class="kv">
+        <dt>开始日期</dt><dd>${esc(f.startDate)}</dd>
+        <dt>计划</dt><dd>${esc(f.planDays)} 天 × 每天 ${esc(f.dramasPerDay)} 部 · 语种 ${esc(safeArr(f.languages).map(langLabel).join('、'))}</dd>
+        <dt>补发</dt><dd>${esc(state.makeupChoice)} 部（额外）</dd>
+        <dt>时区</dt><dd>${esc(Object.values(p.timezonesByLanguage || {}).join(' / ') || '-')}</dd>
+        <dt>预演任务</dt><dd>${safeArr(p.itemsPreview).length} 条任务 · 阻断项 0</dd>
+        <dt>previewHash</dt><dd class="mono">${esc(p.previewHash)}</dd>
+      </dl>
+      <div class="warn-item" style="margin-top:10px">点击确认后将依次调用：创建会话 → 确认 → 启动并物化真实任务。</div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn btn-ghost" data-close>取消</button>
+      <button type="button" class="btn btn-primary" data-action="confirm-start">确认并启动</button>
+    </div>`, true);
+}
+
+async function confirmStartPlan() {
+  const p = state.planPreview;
+  if (!p || !planIsFresh()) {
+    closeModal();
+    toast('预演已过期，请重新预演', 'error');
+    return;
+  }
+  closeModal();
+  state.startBusy = true;
+  renderPlanPreviewArea();
+  const body = { ...currentPlanBody(false), makeupDramas: Number(state.makeupChoice) || 0, previewHash: p.previewHash };
+  let sessionId = null;
+  try {
+    const created = await api('/api/sessions', { method: 'POST', body, timeout: 90000 });
+    sessionId = created.session?.id || created.id;
+    if (!sessionId) throw new Error('创建会话未返回 sessionId');
+    await api(`/api/sessions/${encodeURIComponent(sessionId)}/approve`, {
+      method: 'POST',
+      body: { makeupChoice: Number(state.makeupChoice) || 0, previewHash: p.previewHash },
+      timeout: 90000,
     });
-    if (!res.ok) return [];
-    const data = await res.json();
-    return Array.isArray(data?.items) ? data.items : [];
-  } catch {
-    return [];
+    const launched = await api(`/api/sessions/${encodeURIComponent(sessionId)}/launch`, { method: 'POST', body: {}, timeout: 90000 });
+    state.lastStartResult = {
+      sessionId,
+      materializedJobs: Number(launched.materializedJobs || 0),
+      detail: launched,
+      at: new Date().toISOString(),
+    };
+    state.activeSessionId = sessionId;
+    state.planPreview = null;
+    state.planPreviewBody = null;
+    state.makeupChoice = 0;
+    state.startBusy = false;
+    toast(`已启动：真实物化任务 ${state.lastStartResult.materializedJobs} 个`, 'success');
+    renderPlanPreviewArea();
+    try {
+      await loadPlanSessionExtras(sessionId);
+    } catch {
+      /* 排期读取失败不覆盖已成功的启动结果 */
+    }
+    const box = $('#plan-session');
+    if (box) box.innerHTML = renderPlanSessionHtml();
+    try {
+      await loadPlan();
+    } catch {
+      /* 列表刷新失败不覆盖已成功的启动结果 */
+    }
+  } catch (error) {
+    state.startBusy = false;
+    state.lastStartResult = {
+      sessionId,
+      error: { code: error.code || 'ERROR', message: error.message || '启动失败' },
+      at: new Date().toISOString(),
+    };
+    if (sessionId) state.activeSessionId = sessionId;
+    renderPlanPreviewArea();
+    const box = $('#plan-session');
+    if (box) box.innerHTML = renderPlanSessionHtml();
+    toast(error.message || '启动失败', 'error');
+  }
+}
+
+/* ================= 今日额度加发 ================= */
+function openTopupConfirm(choice) {
+  const q = state.quota;
+  const opt = safeArr(q?.topupOptions).find((o) => Number(o.extraDramas) === Number(choice));
+  if (!q || !opt) {
+    toast('当前额度数据不可用', 'error');
+    return;
+  }
+  if (!opt.available) {
+    toast(safeArr(opt.blockers).map((b) => b.message || b.code).join('；') || '该方案不可用', 'error');
+    return;
+  }
+  openModal(`<div class="modal-head"><div><div class="modal-title">确认加发 ${esc(opt.extraDramas)} 部（仅用今日未使用存量）</div><div class="modal-subtitle">${esc(langLabel(q.language))} · ${esc(q.date)} · 不会移动/覆盖已有计划</div></div><button type="button" class="modal-close" data-close>×</button></div>
+    <div class="modal-body">
+      <dl class="kv">
+        <dt>加发方案</dt><dd>${esc(opt.label || `每账号加发 ${opt.extraDramas} 部`)}</dd>
+        <dt>新增任务</dt><dd>${esc(opt.totalExtraTasks ?? 0)} 个（${esc(opt.totalExtraClips ?? 0)} 条）</dd>
+        <dt>加发后今日</dt><dd>${esc(opt.afterTotals?.tasks ?? 0)} 任务 / ${esc(opt.afterTotals?.occupiedClips ?? 0)} 条</dd>
+        <dt>存量来源</dt><dd>${safeArr(q.stock?.dramas).slice(0, opt.extraDramas).map((d) => `${esc(d.dramaKey || d.title || d)}（${esc(d.clips ?? d.clipCount ?? '')} 条）`).join('、') || '今日未使用存量剧'}</dd>
+        <dt>optionHash</dt><dd class="mono">${esc(opt.optionHash || '（旧数据无 hash）')}</dd>
+      </dl>
+      <div class="warn-item" style="margin-top:10px">加发会写入真实计划/任务并占据今日剩余时段；如与当前额度变化冲突，后端将返回 E_PREVIEW_STALE 并拒绝。</div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn btn-ghost" data-close>取消</button>
+      <button type="button" class="btn btn-primary" data-action="confirm-topup" data-choice="${esc(opt.extraDramas)}" data-hash="${esc(opt.optionHash || '')}">确认加发</button>
+    </div>`, true);
+}
+
+async function confirmTopup(choice, optionHash) {
+  const q = state.quota;
+  if (!q || state.topupBusy) return;
+  closeModal();
+  state.topupBusy = true;
+  try {
+    const idempotencyKey = `topup-${q.date}-${q.language}-${choice}-${(crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`)}`;
+    const data = await api('/api/quota/today/topup', {
+      method: 'POST',
+      body: {
+        date: q.date,
+        language: q.language,
+        languages: [q.language],
+        extraDramas: Number(choice),
+        choice: Number(choice),
+        previewHash: optionHash,
+        idempotencyKey,
+      },
+    });
+    state.lastTopup = {
+      at: new Date().toISOString(),
+      date: q.date,
+      language: q.language,
+      choice: Number(choice),
+      result: data,
+      idempotent: Boolean(data.idempotent),
+    };
+    toast(data.idempotent ? '幂等命中：本次未重复加发' : `已加发 ${choice} 部`, 'success');
+    await loadQuota();
+  } catch (error) {
+    toast(error.message || '加发失败', 'error');
+    if (String(error.code || '').includes('STALE')) {
+      await loadQuota().catch(() => undefined);
+    }
+  } finally {
+    state.topupBusy = false;
+  }
+}
+
+/* ================= 素材导入 ================= */
+async function importMaterialKeys(lang, dramaKey, label) {
+  const keys = pendingAssetKeysForLang(lang, dramaKey);
+  if (!keys.length) {
+    toast('没有待导入的可用分集文件', '');
+    return;
+  }
+  if (!state.localHealth) {
+    toast('本机助手未连接，无法导入', 'error');
+    return;
+  }
+  try {
+    toast(`正在导入 ${label || langLabel(lang)} ${keys.length} 个文件…`, '');
+    const res = await agentFetch('/local/apex/import', { method: 'POST', body: { assetKeys: keys } }, 120000);
+    const count = safeArr(res.imported).length || safeArr(res.items).length || keys.length;
+    toast(`导入完成：${count} 个文件（仅备料，未发布）`, 'success');
+    await loadMaterials();
+  } catch (error) {
+    toast(error.message || '导入失败', 'error');
+  }
+}
+
+/* ================= 会话 / 任务详情 / 重绑指引 ================= */
+function renderSessionDetailModal(detail, schedule) {
+  const session = detail?.session || {};
+  const report = detail?.report || session.report || {};
+  const events = safeArr(detail?.events);
+  const accounts = safeArr(schedule?.accounts);
+  const plans = safeArr(detail?.plans);
+  const inFlight = safeArr(detail?.inFlight);
+  const active = ['PREVIEWED', 'APPROVED', 'PAUSED', 'RUNNING'].includes(String(session.status || ''));
+  const res = session.result || {};
+  return `<div class="modal-head">
+      <div><div class="modal-title">会话详情 · ${esc(session.name || session.id || '')}</div><div class="modal-subtitle"><span class="mono">${esc(session.id || '')}</span> · ${esc(session.timezone || '')}</div></div>
+      <button type="button" class="modal-close" data-close>×</button>
+    </div>
+    <div class="modal-body">
+      <dl class="kv">
+        <dt>状态</dt><dd>${badge(session.status)}</dd>
+        <dt>计划</dt><dd>${esc(session.request?.planDays ?? session.days ?? session.plan_days ?? '-')} 天 × 每天 ${esc(session.request?.dramasPerDay ?? session.dramas_per_day ?? '-')} 部 · 补发 ${esc(session.makeupChoice ?? session.makeup_choice ?? 0)} 部</dd>
+        <dt>创建/启动</dt><dd>${fmtTime(session.createdAt || session.created_at)} / ${fmtTime(session.startedAt || session.started_at)}</dd>
+        <dt>预演哈希</dt><dd class="mono">${esc(session.preview?.previewHash || session.preview_hash || session.previewHash || '-')}</dd>
+        <dt>物化任务</dt><dd>${esc(res.materializedJobs ?? session.totals?.matrixTasksScheduled ?? session.materialized_jobs ?? '-')}${session.stopReason || session.stop_reason ? ` · 停止原因 ${esc(session.stopReason || session.stop_reason)}` : ''}</dd>
+        <dt>错误</dt><dd>${session.error?.code || session.error?.message || session.error_code || session.error_message ? `<span style="color:#fecaca">${esc(session.error?.code || session.error_code || '')} ${esc(session.error?.message || session.error_message || '')}</span>` : '-'}</dd>
+      </dl>
+      ${plans.length ? `<div class="hint" style="margin-top:8px">关联计划记录：${plans.map((p) => `<span class="mono">${esc(p.id || p)}</span>`).join('、')}</div>` : ''}
+      ${inFlight.length ? `<div class="warn-item" style="margin-top:10px"><strong>停止中 / 上传中任务 ${inFlight.length} 条</strong><div class="hint">正在上传的任务会完成当前上传后停止后续，不会中途打断提交。</div>${inFlight.map((j) => `<div class="small"><span class="mono">${esc(j.id)}</span> · ${esc(j.accountLabel || j.accountId || '')} · ${esc(j.status)} · ${esc(j.step || '')}${j.cancelRequested ? ' · 已标记停止' : ''}</div>`).join('')}</div>` : ''}
+      <h3 style="margin:14px 0 6px">报告摘要（真实数据）</h3>
+      <pre class="mono" style="max-height:180px;overflow:auto;background:rgba(7,11,20,0.55);padding:10px;border-radius:10px">${esc(JSON.stringify({ totals: session.report?.totals, reportTotals: report.totals, byLanguage: session.report?.byLanguage || report.byLanguage, byDate: session.report?.byDate || report.byDate, byAccount: session.report?.byAccount || report.byAccount }, null, 1))}</pre>
+      <h3 style="margin:14px 0 6px">排期时间线（${accounts.length} 账号）</h3>
+      ${
+        accounts.length
+          ? `<div class="scroll-x" style="max-height:280px;overflow:auto"><table class="queue-table"><thead><tr><th>账号</th><th>平台/矩阵</th><th>日期</th><th>时段/北京</th><th>状态</th><th>素材</th><th>任务</th></tr></thead><tbody>
+              ${accounts
+                .flatMap((acc) =>
+                  Object.entries(acc.byDate || {}).flatMap(([date, slots]) =>
+                    safeArr(slots).slice(0, 40).map((slot) => `<tr>
+                      <td class="small">${esc(acc.accountLabel || acc.accountId)}</td>
+                      <td class="small">${esc(platformLabel(acc.platform))}<div class="hint">${esc(slot.matrixLabel || '')}</div></td>
+                      <td class="small">${esc(date)}</td>
+                      <td class="small">${esc(slot.slotTime || fmtInTz(slot.publishAt, session.timezone || 'Asia/Shanghai'))} → 北京 ${fmtInTz(slot.publishAt, 'Asia/Shanghai')}</td>
+                      <td>${badge(slot.status)}</td>
+                      <td class="small">${esc(slot.contentTitle || slot.contentId || '-')}</td>
+                      <td class="mono small">${esc(slot.jobId || '-')}</td>
+                    </tr>`)
+                  )
+                )
+                .join('')}
+            </tbody></table></div>`
+          : `<div class="empty">无排期记录。</div>`
+      }
+      <h3 style="margin:14px 0 6px">事件（${events.length}）</h3>
+      ${
+        events.length
+          ? `<div class="scroll-x" style="max-height:160px;overflow:auto"><table class="queue-table"><thead><tr><th>时间</th><th>级别</th><th>步骤</th><th>消息</th></tr></thead><tbody>
+              ${events.slice(-60).map((ev) => `<tr><td class="small">${fmtTime(ev.created_at || ev.createdAt)}</td><td>${esc(ev.level || '')}</td><td>${esc(ev.step || '')}</td><td class="small">${esc(ev.message || '')}</td></tr>`).join('')}
+            </tbody></table></div>`
+          : `<div class="empty">暂无事件。</div>`
+      }
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn btn-ghost" data-close>关闭</button>
+      ${active && session.id ? `<button type="button" class="btn btn-ghost" data-action="stop-session" data-id="${esc(session.id)}">停止会话</button>` : ''}
+      <button type="button" class="btn btn-primary" data-goto="reports">去检查报告</button>
+    </div>`;
+}
+
+function openStopConfirm(sessionId) {
+  if (!sessionId) return;
+  openModal(`<div class="modal-head"><div><div class="modal-title">确认停止会话</div><div class="modal-subtitle mono">${esc(sessionId)}</div></div><button type="button" class="modal-close" data-close>×</button></div>
+    <div class="modal-body">
+      <div class="warn-item">停止后：<strong>等待中</strong>任务将立即取消；<strong>正在上传</strong>的任务会完成当前上传后停止后续，不会中途打断已开始的提交。</div>
+      <div class="hint" style="margin-top:8px">停止不会删除历史记录与检查报告；如需重新发布请重新预演并创建会话。</div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn btn-ghost" data-close>取消</button>
+      <button type="button" class="btn btn-primary" data-action="confirm-stop" data-id="${esc(sessionId)}">确认停止</button>
+    </div>`, true);
+}
+
+async function stopSessionFlow(sessionId) {
+  if (!sessionId) return;
+  closeModal();
+  toast('正在请求停止会话…', '');
+  try {
+    const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}/stop`, { method: 'POST', body: {}, timeout: 60000 });
+    state.lastStopResult = { sessionId, stopSummary: data.stopSummary || {}, detail: data, at: new Date().toISOString() };
+    if (state.lastStartResult && state.lastStartResult.sessionId === sessionId) {
+      state.lastStartResult = { ...state.lastStartResult, detail: data };
+    } else {
+      state.lastStartResult = { sessionId, materializedJobs: state.lastStartResult?.materializedJobs ?? 0, detail: data, at: new Date().toISOString() };
+    }
+    if (state.activeSessionId === sessionId) state.activeSessionId = null;
+    const s = data.stopSummary || {};
+    toast(`已停止：等待中取消 ${s.pendingCancelled ?? 0} 条，上传中标记停止 ${s.inFlightMarked ?? 0} 条`, 'success');
+    if (state.tab === 'plan') {
+      try {
+        await loadPlanSessionExtras(sessionId);
+      } catch {
+        /* ignore */
+      }
+      renderPlanPreviewArea();
+      const box = $('#plan-session');
+      if (box) box.innerHTML = renderPlanSessionHtml();
+      await loadPlan().catch(() => undefined);
+    } else if (state.tab === 'reports') {
+      await loadReports();
+    } else {
+      await refreshActive(false);
+    }
+  } catch (error) {
+    toast(error.message || '停止会话失败', 'error');
+  }
+}
+
+async function openSessionDetail(sessionId) {
+  openModal(`<div class="modal-head"><div><div class="modal-title">会话详情</div><div class="modal-subtitle">加载中…</div></div><button type="button" class="modal-close" data-close>×</button></div><div class="modal-body"><div class="empty">正在读取 /api/sessions/${esc(sessionId)}…</div></div>`, true);
+  try {
+    const [detail, schedule] = await Promise.all([
+      api(`/api/sessions/${encodeURIComponent(sessionId)}`),
+      api(`/api/sessions/${encodeURIComponent(sessionId)}/schedule`).catch(() => null),
+    ]);
+    openModal(renderSessionDetailModal(detail, schedule), true);
+  } catch (error) {
+    openModal(`<div class="modal-head"><div><div class="modal-title">会话详情</div></div><button type="button" class="modal-close" data-close>×</button></div><div class="modal-body"><div class="empty">加载失败：${esc(error.message || '未知错误')}</div></div><div class="modal-foot"><button type="button" class="btn btn-ghost" data-close>关闭</button></div>`, true);
   }
 }
 
 async function openJobDetail(jobId) {
+  openModal(`<div class="modal-head"><div><div class="modal-title">任务详情</div><div class="modal-subtitle mono">${esc(jobId)}</div></div><button type="button" class="modal-close" data-close>×</button></div><div class="modal-body"><div class="empty">正在读取任务与事件…</div></div>`, true);
   try {
     const data = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
-    const job = data.job;
-    const events = data.events || [];
-    const evidence = data.evidence || [];
-    const localEvidence = await fetchLocalEvidence(jobId);
-    const evidenceTotal = localEvidence.length + evidence.length;
-    const evidenceHtml = [
-      ...localEvidence.map(
-        (ev) =>
-          `<a href="${esc(state.agentBase + ev.url)}" target="_blank" rel="noreferrer"><img src="${esc(
-            state.agentBase + ev.url
-          )}" alt="${esc(ev.type || 'evidence')}" loading="lazy" /></a>`
-      ),
-      ...evidence.map(
-        (ev) =>
-          `<a href="/api/evidence/${encodeURIComponent(ev.id)}" target="_blank" rel="noreferrer"><img src="/api/evidence/${encodeURIComponent(
-            ev.id
-          )}" alt="${esc(ev.type || 'evidence')}" loading="lazy" /></a>`
-      ),
-    ].join('');
-    const canRetry = ['FAILED', 'NEEDS_MANUAL', 'NEEDS_LOGIN', 'UNVERIFIED'].includes(job.status);
-    const canCancel = job.status === 'PENDING';
-    openModal(
-      `
-      <h2>任务详情 ${badge(job.status, JOB_STATUS_LABELS)}</h2>
-      <p class="modal-sub mono">${esc(job.id)}</p>
-      <div class="kv">
-        <dt>平台 / 账号</dt><dd>${esc(platformLabel(job.platform))} · ${esc(job.accountLabel || job.accountTargetId || job.accountId)}</dd>
-        <dt>视频内容</dt><dd>${esc(job.contentTitle || job.contentId)}</dd>
-        <dt>进度</dt><dd>${Number(job.progress) || 0}% · ${esc(job.step || '-')}</dd>
-        ${job.message ? `<dt>信息</dt><dd>${esc(job.message)}</dd>` : ''}
+    const j = data.job || {};
+    const events = safeArr(data.events);
+    const evidence = safeArr(data.evidence);
+    openModal(`<div class="modal-head">
+        <div><div class="modal-title">任务详情 · ${esc(j.id)}</div><div class="modal-subtitle">${esc(j.accountLabel || j.accountId || '')} · ${esc(platformLabel(j.platform))} · ${badge(j.status)}</div></div>
+        <button type="button" class="modal-close" data-close>×</button>
+      </div>
+      <div class="modal-body">
+        <dl class="kv">
+          <dt>状态/步骤</dt><dd>${badge(j.status)} ${esc(j.step || '')} ${j.progress ? `· ${j.progress}%` : ''}</dd>
+          <dt>素材</dt><dd>${esc(j.dramaKey || '-')} · EP${esc(j.contentEpisode ?? '?')} · ${esc(j.contentTitle || j.contentId || '-')}</dd>
+          <dt>账号/目标</dt><dd>${esc(j.accountLabel || j.accountId || '-')} ${j.accountTargetId ? `<span class="hint">(${esc(j.accountTargetId)})</span>` : ''}</dd>
+          <dt>会话/计划</dt><dd><span class="mono">${esc(j.sessionId || '-')}</span> / <span class="mono">${esc(j.planId || '-')}</span></dd>
+          <dt>可见性/排程</dt><dd>${esc(j.visibility || '-')} · 原生排程 ${j.nativeSchedule ? '是' : '否'} · 时段 ${esc(j.slotTime || '-')}</dd>
+          <dt>时间</dt><dd>创建 ${fmtTime(j.createdAt)} · 开始 ${fmtTime(j.startedAt)} · 完成 ${fmtTime(j.finishedAt)} · 发布时刻 ${fmtTime(j.publishAt)}</dd>
+          <dt>重试/结果</dt><dd>attempt ${esc(j.attempt ?? 0)} · ${j.resultUrl ? `<a href="${esc(j.resultUrl)}" target="_blank" rel="noopener noreferrer">${esc(j.resultUrl)}</a>` : '无结果链接'}</dd>
+          <dt>失败原因</dt><dd>${j.errorCode || j.errorMessage ? `<span style="color:#fecaca">${esc(j.errorCode || '')}：${esc(j.errorMessage || '')}</span>` : '-'}</dd>
+          <dt>消息</dt><dd class="small">${esc(j.message || '-')}</dd>
+        </dl>
+        <h3 style="margin:14px 0 6px">事件记录（${events.length}）</h3>
         ${
-          job.errorCode || job.errorMessage
-            ? `<dt>错误</dt><dd><strong>${esc(job.errorCode || '')}</strong> ${esc(job.errorMessage || '')}</dd>`
-            : ''
+          events.length
+            ? `<div class="scroll-x" style="max-height:200px;overflow:auto"><table class="queue-table"><thead><tr><th>时间</th><th>级别</th><th>步骤</th><th>消息</th></tr></thead><tbody>
+                ${events.map((ev) => `<tr><td class="small">${fmtTime(ev.created_at || ev.createdAt)}</td><td>${esc(ev.level || '')}</td><td>${esc(ev.step || '')}</td><td class="small">${esc(ev.message || '')}</td></tr>`).join('')}
+              </tbody></table></div>`
+            : `<div class="empty">暂无事件。</div>`
         }
-        ${job.resultUrl ? `<dt>结果链接</dt><dd><a href="${esc(job.resultUrl)}" target="_blank" rel="noreferrer">${esc(job.resultUrl)}</a></dd>` : ''}
-        <dt>尝试次数</dt><dd>${Number(job.attempt) || 0}</dd>
-        <dt>创建时间</dt><dd>${fmtTime(job.createdAt)}</dd>
-        <dt>更新时间</dt><dd>${fmtTime(job.updatedAt)}</dd>
+        <h3 style="margin:14px 0 6px">证据（${evidence.length}）</h3>
+        ${evidence.length ? `<div class="small">${evidence.map((e) => `<span class="ep-chip">${esc(e.type || '')} ${fmtSize(e.size)} ${fmtTime(e.created_at || e.createdAt)}</span>`).join('')}</div>` : `<div class="hint">暂无证据文件。</div>`}
       </div>
-      <div style="margin-top: 18px">
-        <div class="panel-head"><h3>执行日志（${events.length}）</h3></div>
-        <div class="event-list">
-          ${
-            events.length
-              ? events
-                  .map(
-                    (ev) =>
-                      `<div class="event-row"><span class="t">${fmtTime(ev.created_at)}</span><span class="lv ${esc(
-                        ev.level || ''
-                      )}">${esc(ev.level || 'info')}</span><span>${esc(ev.step ? `[${ev.step}] ` : '')}${esc(
-                        ev.message || ''
-                      )}</span></div>`
-                  )
-                  .join('')
-              : '<div class="hint">暂无日志</div>'
-          }
-        </div>
-      </div>
-      ${
-        evidenceTotal
-          ? `<div style="margin-top: 18px">
-              <div class="panel-head"><h3>截图证据（${evidenceTotal}）</h3><span class="hint">截图保存在执行任务的电脑上</span></div>
-              <div class="evidence-grid">${evidenceHtml}</div>
-            </div>`
-          : `<div style="margin-top: 18px">
-              <div class="panel-head"><h3>截图证据</h3></div>
-              <div class="hint">截图保存在执行任务的电脑上；当前未连接到该电脑或暂无截图。</div>
-            </div>`
-      }
-      <div class="modal-actions">
-        ${
-          canRetry
-            ? `<button type="button" class="btn btn-primary btn-sm" data-action="job-retry" data-id="${esc(job.id)}" data-status="${esc(
-                job.status
-              )}">重试任务</button>`
-            : ''
-        }
-        ${canCancel ? `<button type="button" class="btn btn-danger btn-sm" data-action="job-cancel" data-id="${esc(job.id)}">取消任务</button>` : ''}
-        <button type="button" class="btn btn-ghost btn-sm" data-close>关闭</button>
-      </div>`,
-      true
-    );
+      <div class="modal-foot"><button type="button" class="btn btn-ghost" data-close>关闭</button></div>`, true);
   } catch (error) {
-    toast(error.message || '加载任务详情失败', 'error');
+    openModal(`<div class="modal-head"><div><div class="modal-title">任务详情</div><div class="modal-subtitle mono">${esc(jobId)}</div></div><button type="button" class="modal-close" data-close>×</button></div><div class="modal-body"><div class="empty">加载失败：${esc(error.message || '未知错误')}</div></div><div class="modal-foot"><button type="button" class="btn btn-ghost" data-close>关闭</button></div>`, true);
   }
 }
 
-async function retryJob(jobId, status) {
-  const body = {};
-  if (status === 'NEEDS_MANUAL' || status === 'UNVERIFIED') {
-    const ok = window.confirm(
-      '该任务可能已提交到平台。请先到平台人工确认未发布，避免重复发布。\n\n确认已核对并重新排队执行该任务吗？'
-    );
-    if (!ok) return;
-    body.confirm = true;
-  } else if (!window.confirm('确定重新排队执行该任务吗？')) {
-    return;
-  }
-  try {
-    await api(`/api/jobs/${encodeURIComponent(jobId)}/retry`, { method: 'POST', body });
-    toast('任务已重新排队', 'success');
-    closeModal();
-    refreshCurrent(true);
-  } catch (error) {
-    toast(error.message || '重试失败', 'error');
-  }
-}
-
-async function cancelJob(jobId) {
-  if (!window.confirm('确定取消该等待中的任务吗？')) return;
-  try {
-    await api(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' });
-    toast('任务已取消', 'success');
-    closeModal();
-    refreshCurrent(true);
-  } catch (error) {
-    toast(error.message || '取消失败', 'error');
-  }
-}
-
-/* ================= 发布计划 ================= */
-function defaultPlanForm() {
-  const now = new Date();
-  const pad = (n) => String(n).padStart(2, '0');
-  const today = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-  return {
-    name: '',
-    language: 'ja',
-    mode: 'full_matrix',
-    startDate: today,
-    days: '',
-    minPerDay: 3,
-    maxPerDay: 5,
-    minGapMinutes: 90,
-    startTime: '09:00',
-    endTime: '22:30',
-    leadMinutes: 90,
-    dailyDramas: 2,
-    assetsPerDrama: 5,
-    copiesPerContent: 2,
-    autoContent: true,
-    accountIds: [],
-    contentIds: [],
-  };
-}
-
-function accountCompatible(account, language) {
-  const langs = Array.isArray(account.languages) ? account.languages : [];
-  return langs.includes(language);
-}
-
-async function loadPlans() {
-  const [plansRes, capRes] = await Promise.all([api('/api/plans'), api('/api/plans/capabilities')]);
-  state.plans = plansRes.plans || [];
-  state.planCapabilities = capRes;
-  const nativePlatforms = (capRes.nativePlatforms || []).map((p) => platformLabel(p)).join('、') || '无';
-  contentEl.innerHTML = `
-    <div class="panel">
-      <div class="panel-head">
-        <div>
-          <h2>发布计划（${state.plans.length}）</h2>
-          <span class="hint">按语言归类账号，自动生成跨平台、交叉分散的发布时间表；同账号最小间隔 90 分钟、每日 3–5 条、标题与封面微调。</span>
-        </div>
-        <button type="button" class="btn btn-primary btn-sm" data-action="plan-wizard-open">新建发布计划</button>
-      </div>
-      <div class="hint" style="margin-bottom: 12px">
-        原生定时支持：${esc(nativePlatforms)}（可提前上传并设置平台排期，之后可关机）；其余平台按计划发布时间执行（需要电脑在线）。
-        语言优先级：日语 &gt; 泰语 &gt; 阿拉伯语 &gt; 西班牙语；泰语保持现有筛选，不做配音实测要求。
-      </div>
-      ${
-        state.plans.length
-          ? `<div class="stack">${state.plans.map(renderPlanCard).join('')}</div>`
-          : `<div class="empty">还没有发布计划。点击右上角「新建发布计划」按语言与账号生成排期。</div>`
-      }
-    </div>`;
-}
-
-function planCountChips(counts) {
-  const entries = Object.entries(counts || {}).filter(([, n]) => Number(n) > 0);
-  if (!entries.length) return '<span class="hint">暂无任务</span>';
-  return entries
-    .map(([status, n]) => `<span class="badge ${esc(status)}"><i></i>${esc(PLAN_ITEM_STATUS_LABELS[status] || status)} ${Number(n)}</span>`)
-    .join(' ');
-}
-
-function renderPlanCard(plan) {
-  const st = plan.stats || {};
-  const modeLabel = plan.mode === 'cross' ? '交叉分发' : '全矩阵';
-  return `
-    <div class="item-card">
-      <div>
-        <div class="title">
-          ${esc(plan.name)}
-          <span class="lang-chip">${esc(plan.languageLabel || plan.language)}</span>
-          <span class="lang-chip">${esc(modeLabel)}</span>
-          ${badge(plan.status, PLAN_STATUS_LABELS)}
-        </div>
-        <div class="meta">
-          ${esc(plan.startDate)} 起 · ${plan.days} 天 ·
-          素材 ${st.contentCount ?? '-'} 条 × 账号 ${st.accountCount ?? '-'} 个 = 任务 ${st.taskCount ?? '-'} 条
-          ${st.nativeTasks ? ` · 原生定时 ${st.nativeTasks} 条` : ''}
-          ${st.atTimeTasks ? ` · 按点执行 ${st.atTimeTasks} 条` : ''}
-          <br />${planCountChips(plan.counts)}
-        </div>
-      </div>
-      <div class="actions">
-        <button type="button" class="btn btn-primary btn-sm" data-action="plan-open" data-id="${esc(plan.id)}">查看计划</button>
-        ${
-          plan.status === 'ACTIVE'
-            ? `<button type="button" class="btn btn-ghost btn-sm" data-action="plan-materialize" data-id="${esc(plan.id)}">立即生成任务</button>
-               <button type="button" class="btn btn-danger btn-sm" data-action="plan-cancel" data-id="${esc(plan.id)}">取消计划</button>`
-            : ''
-        }
-      </div>
-    </div>`;
-}
-
-async function openPlanDetail(planId) {
-  try {
-    const data = await api(`/api/plans/${encodeURIComponent(planId)}`);
-    const plan = data.plan;
-    const items = data.items || [];
-    const st = plan.stats || {};
-    const perDay = (st.perDay || [])
-      .map((d) => `<span class="lang-chip">${esc(d.date)} · ${d.count} 条</span>`)
-      .join(' ');
-    const itemRows = items
-      .slice(0, 300)
-      .map(
-        (it) => `
-        <tr>
-          <td>${fmtTime(it.publishAt)}${it.nativeSchedule ? '<span class="cell-sub">原生定时</span>' : '<span class="cell-sub">按点执行</span>'}</td>
-          <td>${esc(platformLabel(it.platform))} · ${esc(it.accountLabel || it.accountId)}</td>
-          <td>${esc(it.contentTitle || it.contentId)}${it.title ? `<span class="cell-sub">${esc(it.title)}</span>` : ''}</td>
-          <td>${badge(it.status, PLAN_ITEM_STATUS_LABELS)}${it.errorMessage ? `<span class="cell-sub" style="color:#fca5a5">${esc(it.errorMessage)}</span>` : ''}</td>
-          <td>${it.jobId ? `<button type="button" class="btn btn-ghost btn-sm" data-action="job-detail" data-id="${esc(it.jobId)}">任务详情</button>` : '-'}</td>
-        </tr>`
-      )
-      .join('');
-    openModal(
-      `<h2>${esc(plan.name)}</h2>
-       <p class="modal-sub">
-         ${esc(plan.languageLabel || plan.language)} · ${plan.mode === 'cross' ? '交叉分发' : '全矩阵'} ·
-         ${esc(plan.startDate)} 起 ${plan.days} 天 · ${badge(plan.status, PLAN_STATUS_LABELS)}
-       </p>
-       <div class="kv" style="margin-bottom: 10px">
-         <span><strong>任务总数：</strong>${st.taskCount ?? items.length}</span>
-         <span><strong>素材：</strong>${st.contentCount ?? '-'}</span>
-         <span><strong>账号：</strong>${st.accountCount ?? '-'}</span>
-         <span><strong>最小间隔：</strong>${st.minGapMinutes ?? '-'} 分钟</span>
-         <span><strong>每账号每日：</strong>${st.minPerDay ?? '-'}–${st.maxPerDay ?? '-'} 条</span>
-         <span><strong>时区：</strong>${esc(st.timezone || '')}</span>
-       </div>
-       <div style="margin-bottom: 10px"><strong style="font-size:12px;color:var(--muted)">每日任务量：</strong> ${perDay || '-'}</div>
-       <div style="margin-bottom: 10px">${planCountChips(plan.counts)}</div>
-       <div class="table-wrap" style="max-height: 360px; overflow: auto">
-         <table>
-           <thead><tr><th>计划发布时间</th><th>账号</th><th>素材 / 标题</th><th>状态</th><th>任务</th></tr></thead>
-           <tbody>${itemRows || '<tr><td colspan="5" class="hint">暂无排期项</td></tr>'}</tbody>
-         </table>
-       </div>
-       <div class="modal-actions">
-         ${plan.status === 'ACTIVE' ? `<button type="button" class="btn btn-ghost btn-sm" data-action="plan-materialize" data-id="${esc(plan.id)}">立即生成任务</button>
-         <button type="button" class="btn btn-danger btn-sm" data-action="plan-cancel" data-id="${esc(plan.id)}">取消计划</button>` : ''}
-         <button type="button" class="btn btn-primary btn-sm" data-close>关闭</button>
-       </div>`,
-      true
-    );
-  } catch (error) {
-    toast(error.message || '加载计划详情失败', 'error');
-  }
-}
-
-async function openPlanWizard() {
-  try {
-    const [accRes, contentRes] = await Promise.all([api('/api/accounts'), api('/api/contents')]);
-    state.accounts = accRes.accounts || [];
-    state.contents = contentRes.contents || [];
-    if (!state.planCapabilities) state.planCapabilities = await api('/api/plans/capabilities');
-  } catch (error) {
-    toast(error.message || '加载账号与素材失败', 'error');
-    return;
-  }
-  state.planForm = state.planForm || defaultPlanForm();
-  state.planPreview = null;
-  state.planIdem = `plan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  // 若从素材库跳转带 ?drama=source:base_id，优先勾选该剧相关素材
-  if (state.planPrefillDrama) {
-    const matched = state.contents.filter((c) => c.dramaKey === state.planPrefillDrama).map((c) => c.id);
-    if (matched.length) {
-      state.planForm.autoContent = false;
-      state.planForm.contentIds = matched;
-    }
-    state.planPrefillDrama = '';
-  }
-  renderPlanWizard();
-}
-
-function capturePlanForm() {
-  const f = state.planForm || defaultPlanForm();
-  const val = (id, fallback = '') => ($(id) ? $(id).value : fallback);
-  f.name = val('#plan-name', f.name).trim();
-  f.language = val('#plan-language', f.language);
-  f.mode = val('#plan-mode', f.mode);
-  f.startDate = val('#plan-start-date', f.startDate);
-  f.days = val('#plan-days', f.days);
-  f.minPerDay = Number(val('#plan-min-per-day', f.minPerDay)) || f.minPerDay;
-  f.maxPerDay = Number(val('#plan-max-per-day', f.maxPerDay)) || f.maxPerDay;
-  f.minGapMinutes = Number(val('#plan-min-gap', f.minGapMinutes)) || f.minGapMinutes;
-  f.startTime = val('#plan-start-time', f.startTime);
-  f.endTime = val('#plan-end-time', f.endTime);
-  f.leadMinutes = Number(val('#plan-lead', f.leadMinutes));
-  f.dailyDramas = Number(val('#plan-daily-dramas', f.dailyDramas)) || f.dailyDramas;
-  f.assetsPerDrama = Number(val('#plan-assets-per-drama', f.assetsPerDrama)) || f.assetsPerDrama;
-  f.copiesPerContent = Number(val('#plan-copies', f.copiesPerContent)) || f.copiesPerContent;
-  f.autoContent = Boolean($('#plan-auto-content')?.checked);
-  f.accountIds = $$('input[name="plan-account"]:checked').map((el) => el.value);
-  f.contentIds = $$('input[name="plan-content"]:checked').map((el) => el.value);
-  state.planForm = f;
-  return f;
-}
-
-function renderPlanWizard() {
-  const f = state.planForm;
-  const langOptions = LANGUAGES.map(
-    (l) => `<option value="${l.code}" ${f.language === l.code ? 'selected' : ''}>${esc(l.label)}</option>`
-  ).join('');
-  const sortedAccounts = [...state.accounts].sort((a, b) => {
-    const ka = `${PLATFORMS.indexOf(a.platform)}:${a.label || a.targetName || ''}`;
-    const kb = `${PLATFORMS.indexOf(b.platform)}:${b.label || b.targetName || ''}`;
-    return ka.localeCompare(kb);
-  });
-  const accountRows = sortedAccounts
-    .map((acc) => {
-      const online = acc.status === 'ONLINE' && acc.enabled;
-      const compat = accountCompatible(acc, f.language);
-      const disabled = !online || !compat;
-      const checked = f.accountIds.includes(acc.id) && !disabled;
-      const reason = !online
-        ? `状态：${ACCOUNT_STATUS_LABELS[acc.status] || acc.status}${acc.enabled ? '' : '（停用）'}`
-        : !compat
-          ? `未标记「${LANGUAGE_LABELS[f.language] || f.language}」`
-          : '可选';
-      return `<label class="lang-option" style="display:flex; gap:8px; padding:4px 0; ${disabled ? 'opacity:.55' : ''}">
-        <input type="checkbox" name="plan-account" value="${esc(acc.id)}" ${checked ? 'checked' : ''} ${disabled ? 'disabled' : ''} />
-        <span><strong>${esc(platformLabel(acc.platform))}</strong> · ${esc(acc.label || acc.targetName || acc.id)}
-          ${languagesHtml(acc.languages)} <span class="hint">${esc(reason)}</span></span>
-      </label>`;
-    })
-    .join('');
-  const contentList = state.contents
-    .map((c) => {
-      const checked = f.contentIds.includes(c.id);
-      const lang = c.language || '';
-      const promoBad = c.attributionReady === false;
-      return `<label class="lang-option ${promoBad ? 'text-danger' : ''}" style="display:flex; gap:8px; padding:4px 0">
-        <input type="checkbox" name="plan-content" value="${esc(c.id)}" ${checked ? 'checked' : ''} />
-        <span>${esc(c.title || c.filename || c.id)}
-          ${lang ? `<span class="lang-chip">${esc(LANGUAGE_LABELS[lang] || lang)}</span>` : ''}
-          ${c.dramaKey ? `<span class="hint">${esc(c.dramaKey)}</span>` : ''}
-          ${promoBad ? '<span class="lang-chip danger">缺推广链接</span>' : ''}
-        </span>
-      </label>`;
-    })
-    .join('');
-  openModal(
-    `<h2>新建发布计划</h2>
-     <p class="modal-sub">选择语言与账号，系统按规则自动生成跨平台、交叉分散的排期；生成前可先预览确认任务数量与时间分布。</p>
-     <div class="form-grid">
-       <label class="field">计划名称
-         <input type="text" id="plan-name" value="${esc(f.name)}" placeholder="例如：日语 2 部 × 5 素材 × (TK3+IG2+FB2)" maxlength="120" />
-       </label>
-       <label class="field">内容语言（优先级 日语 &gt; 泰语 &gt; 阿拉伯语 &gt; 西班牙语）
-         <select id="plan-language">${langOptions}</select>
-       </label>
-       <label class="field">分发模式
-         <select id="plan-mode">
-           <option value="full_matrix" ${f.mode === 'full_matrix' ? 'selected' : ''}>全矩阵（每个账号都发每条素材，超过每日上限自动跨天）</option>
-           <option value="cross" ${f.mode === 'cross' ? 'selected' : ''}>交叉分发（同一素材由多平台多账号错开分散发布）</option>
-         </select>
-       </label>
-       <label class="field">开始日期
-         <input type="date" id="plan-start-date" value="${esc(f.startDate)}" />
-       </label>
-       <label class="field">天数（留空自动计算）
-         <input type="number" id="plan-days" min="1" max="31" value="${esc(f.days)}" placeholder="自动" />
-       </label>
-       <label class="field">每账号每日最少条数
-         <input type="number" id="plan-min-per-day" min="1" max="9" value="${esc(f.minPerDay)}" />
-       </label>
-       <label class="field">每账号每日最多条数
-         <input type="number" id="plan-max-per-day" min="1" max="12" value="${esc(f.maxPerDay)}" />
-       </label>
-       <label class="field">同账号最小间隔（分钟）
-         <input type="number" id="plan-min-gap" min="30" max="720" value="${esc(f.minGapMinutes)}" />
-       </label>
-       <label class="field">每日发布时间窗口（开始）
-         <input type="time" id="plan-start-time" value="${esc(f.startTime)}" />
-       </label>
-       <label class="field">每日发布时间窗口（结束）
-         <input type="time" id="plan-end-time" value="${esc(f.endTime)}" />
-       </label>
-       <label class="field">原生定时提前上传（分钟）
-         <input type="number" id="plan-lead" min="0" max="720" value="${esc(f.leadMinutes)}" />
-       </label>
-       <label class="field">每日剧数（自动选素材用）
-         <input type="number" id="plan-daily-dramas" min="1" max="6" value="${esc(f.dailyDramas)}" />
-       </label>
-       <label class="field">每剧素材数（自动选素材用）
-         <input type="number" id="plan-assets-per-drama" min="1" max="12" value="${esc(f.assetsPerDrama)}" />
-       </label>
-       <label class="field">每条素材发布账号数（交叉模式）
-         <input type="number" id="plan-copies" min="1" max="12" value="${esc(f.copiesPerContent)}" />
-       </label>
-     </div>
-     <div class="field" style="margin-top: 10px">
-       <div class="toolbar" style="margin: 0 0 6px">
-         <strong style="font-size:13px">发布账号（可复选；仅在线且已标记当前语言的账号可选）</strong>
-         <button type="button" class="btn btn-ghost btn-sm" data-action="plan-pick-accounts">选中本语言在线账号</button>
-       </div>
-       <div style="max-height: 170px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px">
-         ${accountRows || '<div class="hint">还没有绑定账号，请先到「账号」页绑定。</div>'}
-       </div>
-     </div>
-     <div class="field" style="margin-top: 10px">
-       <div class="toolbar" style="margin: 0 0 6px">
-         <label class="lang-option"><input type="checkbox" id="plan-auto-content" ${f.autoContent ? 'checked' : ''} /> 自动按语言挑选素材（每日剧数 × 每剧素材数）</label>
-         <span class="hint">共 ${state.contents.length} 条素材</span>
-       </div>
-       <div style="max-height: 150px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; ${f.autoContent ? 'display:none' : ''}" id="plan-content-list">
-         ${contentList || '<div class="hint">还没有素材，请先上传或从素材库导入。</div>'}
-       </div>
-     </div>
-     <div id="plan-preview" style="margin-top: 12px"></div>
-     <div class="modal-actions">
-       <button type="button" class="btn btn-ghost btn-sm" data-action="plan-example">示例：日语 2 部 × 5 素材 × (TK3+IG2+FB2)</button>
-       <button type="button" class="btn btn-ghost btn-sm" data-close>取消</button>
-       <button type="button" class="btn btn-ghost btn-sm" data-action="plan-preview">预览排期</button>
-       <button type="button" class="btn btn-primary btn-sm" data-action="plan-create">生成计划</button>
-     </div>`,
-    true
-  );
-}
-
-function planPayloadFromForm(f) {
-  return {
-    name: String(f.name || '').trim() || `${LANGUAGE_LABELS[f.language] || f.language}发布计划 ${f.startDate}`,
-    language: f.language,
-    mode: f.mode,
-    startDate: f.startDate,
-    days: f.days ? Number(f.days) : undefined,
-    minPerDay: Number(f.minPerDay),
-    maxPerDay: Number(f.maxPerDay),
-    minGapMinutes: Number(f.minGapMinutes),
-    startTime: f.startTime,
-    endTime: f.endTime,
-    leadMinutes: Number.isFinite(Number(f.leadMinutes)) ? Number(f.leadMinutes) : 90,
-    dailyDramas: Number(f.dailyDramas),
-    assetsPerDrama: Number(f.assetsPerDrama),
-    copiesPerContent: Number(f.copiesPerContent),
-    timezone: 'Asia/Shanghai',
-    accountIds: f.accountIds || [],
-    contentIds: f.autoContent ? [] : f.contentIds || [],
-    autoSelect: Boolean(f.autoContent),
-    allowMissingPromo: false,
-  };
-}
-
-function renderPlanPreviewHtml(preview) {
-  const s = preview.summary || {};
-  const items = preview.items || [];
-  const perAcc = s.perAccountDay || {};
-  const accSummary = Object.entries(perAcc)
-    .map(([accId, days]) => {
-      const acc = state.accounts.find((a) => a.id === accId);
-      const counts = Object.values(days || {});
-      const min = Math.min(...counts);
-      const max = Math.max(...counts);
-      return `${esc(acc ? acc.label || acc.targetName : accId)}：每日 ${min === max ? min : `${min}–${max}`} 条`;
-    })
-    .join('；');
-  const sampleRows = items
-    .slice(0, 60)
-    .map(
-      (it) => `<tr>
-        <td>${fmtTime(it.publishAt)}</td>
-        <td>${esc(platformLabel(it.platform))} · ${esc(it.accountLabel)}</td>
-        <td>${esc(it.contentTitle)}${it.title && it.title !== it.contentTitle ? `<span class="cell-sub">${esc(it.title)}</span>` : ''}</td>
-        <td>${it.nativeSchedule ? '<span class="lang-chip">原生定时</span>' : '<span class="lang-chip">按点执行</span>'}</td>
-      </tr>`
-    )
-    .join('');
-  return `
-    <div class="panel" style="padding: 12px 14px; margin-bottom: 8px">
-      <div class="kv" style="margin-bottom: 8px">
-        <span><strong>任务总数：</strong>${s.taskCount ?? items.length}</span>
-        <span><strong>素材：</strong>${s.contentCount ?? '-'}</span>
-        <span><strong>账号：</strong>${s.accountCount ?? '-'}</span>
-        <span><strong>天数：</strong>${s.days ?? '-'}（${esc(s.startDate || '')} → ${esc(s.endDate || '')}）</span>
-        <span><strong>原生定时：</strong>${s.nativeTasks ?? 0}</span>
-        <span><strong>按点执行：</strong>${s.atTimeTasks ?? 0}</span>
-      </div>
-      <div class="hint" style="margin-bottom: 6px">每日分布：${(s.perDay || []).map((d) => `${esc(d.date)} · ${d.count} 条`).join('；')}</div>
-      <div class="hint" style="margin-bottom: 6px">各账号每日：${esc(accSummary || '-')}</div>
-      ${(preview.warnings || []).length ? `<div class="hint" style="color: var(--warning, #f59e0b)">提示：${esc(preview.warnings.join('；'))}</div>` : ''}
+function openRebindGuide() {
+  openModal(`<div class="modal-head"><div><div class="modal-title">矩阵告警重绑指引（PENDING_REVIEW / UNBOUND / FB 目标非法）</div><div class="modal-subtitle">操作后由云端 reconcile 重新判定席位状态</div></div><button type="button" class="modal-close" data-close>×</button></div>
+    <div class="modal-body">
+      <ol class="small" style="margin:0;padding-left:18px;line-height:2">
+        <li><strong>PENDING_REVIEW / UNBOUND</strong>：在本机 Chrome 打开对应平台账号，通过扩展重新登录/绑定目标账号。</li>
+        <li><strong>FB 非法目标</strong>：Facebook 席位必须绑定公共主页 <span class="mono">page/&lt;数字ID&gt;</span>，不能是个人号、me、photo、reel 等保留路径。扩展 v2.2.10 已强制页面 ID 读取。</li>
+        <li><strong>X / Instagram 改名</strong>：X 席位 LIKEUdrama 与账号名一致；Instagram 为 LIKEU_es 同一账号。</li>
+        <li>绑定完成后，在「系统 → 账号与矩阵」点击 <strong>矩阵对账（reconcile）</strong>，确认 ACTIVE 席位 = 总席位、UNBOUND / PENDING_REVIEW / CHECK_FAILED 均为 0。</li>
+        <li>扩展要求版本 ≥ 2.2.10；本机 17892 /local/health 可查看实际版本。</li>
+      </ol>
     </div>
-    <div class="table-wrap" style="max-height: 220px; overflow: auto">
-      <table>
-        <thead><tr><th>计划发布时间</th><th>账号</th><th>素材 / 标题</th><th>发布模式</th></tr></thead>
-        <tbody>${sampleRows}</tbody>
-      </table>
-    </div>
-    <div class="hint" style="margin-top: 4px">仅展示前 ${Math.min(60, items.length)} 条，共 ${s.taskCount ?? items.length} 条任务。</div>`;
+    <div class="modal-foot"><button type="button" class="btn btn-ghost" data-close>关闭</button><button type="button" class="btn btn-primary" data-goto="system">去账号与矩阵</button></div>`, true);
 }
 
-async function previewPlan() {
-  const f = capturePlanForm();
-  const payload = planPayloadFromForm(f);
-  const host = $('#plan-preview');
-  if (host) host.innerHTML = '<div class="hint">正在计算排期…</div>';
+async function reconcileMatrix() {
   try {
-    const data = await api('/api/plans/preview', { method: 'POST', body: payload });
-    state.planPreview = { payload, preview: data.preview };
-    if (host) host.innerHTML = renderPlanPreviewHtml(data.preview);
+    toast('正在对账…', '');
+    const data = await api('/api/account-matrix/reconcile', { method: 'POST', body: {} });
+    state.reconcileResult = data.result || data.reconcile || data || {};
+    toast(`对账完成：ACTIVE ${state.reconcileResult.states?.ACTIVE ?? state.reconcileResult.ACTIVE ?? '-'}`, 'success');
+    await loadSystem();
   } catch (error) {
-    state.planPreview = null;
-    if (host) host.innerHTML = `<div class="hint" style="color: #fca5a5">预检未通过：${esc(error.message || '未知错误')}</div>`;
-    toast(error.message || '预览失败', 'error');
+    toast(error.message || '对账失败', 'error');
   }
 }
 
-async function createPlanFromWizard() {
-  const f = capturePlanForm();
-  const payload = planPayloadFromForm(f);
-  const host = $('#plan-preview');
+async function refreshLocalOnly() {
+  const [lh, st] = await Promise.all([safeAgent('/local/health'), safeAgent('/local/storage/status')]);
+  state.localHealth = lh;
+  state.storage = st;
+  if (state.tab === 'materials') state.catalog = await safeAgent('/local/apex/catalog', 8000);
+  if (state.tab === 'workbench') renderWorkbench();
+  else if (state.tab === 'system') renderSystem();
+  else if (state.tab === 'materials') renderMaterials();
+  toast(lh ? '本机数据已刷新' : '本机助手未连接', lh ? 'success' : 'error');
+}
+
+/* ================= 动作与事件 ================= */
+async function handleAction(action, ds, el) {
   try {
-    if (!state.planPreview || JSON.stringify(state.planPreview.payload) !== JSON.stringify(payload)) {
-      if (host) host.innerHTML = '<div class="hint">正在生成计划…</div>';
-    } else if (host) {
-      host.insertAdjacentHTML('afterbegin', '<div class="hint">正在生成计划…</div>');
+    switch (action) {
+      case 'refresh':
+        if (el && el.tagName === 'BUTTON') el.disabled = true;
+        await refreshActive(false);
+        return;
+      case 'refresh-local':
+        await refreshLocalOnly();
+        return;
+      case 'preview-plan':
+        onPlanFormMutated();
+        await runPlanPreview(false);
+        return;
+      case 'reset-plan':
+        state.planPreview = null;
+        state.planPreviewBody = null;
+        state.makeupChoice = 0;
+        state.planSeq = (state.planSeq || 0) + 1;
+        renderPlanPreviewArea();
+        return;
+      case 'start-plan':
+        openStartPlanConfirm();
+        return;
+      case 'confirm-start':
+        await confirmStartPlan();
+        return;
+      case 'quota-lang':
+        state.quotaLang = ds.lang || 'th';
+        state.topupChoice = 0;
+        state.lastTopup = null;
+        const contentQ = $('#content');
+        if (contentQ) contentQ.innerHTML = '<div class="empty">正在加载今日额度…</div>';
+        await loadQuota();
+        return;
+      case 'apply-topup':
+        openTopupConfirm(Number(ds.choice));
+        return;
+      case 'confirm-topup':
+        await confirmTopup(Number(ds.choice), ds.hash || '');
+        return;
+      case 'materials-import-lang':
+        await importMaterialKeys(ds.lang, '', langLabel(ds.lang));
+        return;
+      case 'materials-import-drama':
+        await importMaterialKeys(ds.lang, ds.drama, `${langLabel(ds.lang)} ${ds.drama}`);
+        return;
+      case 'open-session':
+        await openSessionDetail(ds.id);
+        return;
+      case 'stop-session':
+        openStopConfirm(ds.id);
+        return;
+      case 'confirm-stop':
+        await stopSessionFlow(ds.id);
+        return;
+      case 'open-job':
+        await openJobDetail(ds.job);
+        return;
+      case 'report-tab':
+        state.reportTab = ds.reportTab || 'jobs';
+        renderReports();
+        return;
+      case 'report-reset':
+        state.reportFilter = { sessionId: '', date: '', language: '', platform: '', account: '', status: '' };
+        await loadReports();
+        return;
+      case 'system-section':
+        state.systemSection = ds.section || 'devices';
+        renderSystem();
+        return;
+      case 'system-reconcile':
+        await reconcileMatrix();
+        return;
+      case 'rebind-guide':
+        openRebindGuide();
+        return;
+      default:
+        return;
     }
-    const data = await api('/api/plans', {
-      method: 'POST',
-      body: { ...payload, idempotencyKey: state.planIdem || `plan-${Date.now()}` },
-    });
-    closeModal();
-    state.planPreview = null;
-    state.planForm = null;
-    if (state.tab !== 'plans') switchTab('plans');
-    else refreshCurrent();
-    toast(data.duplicate ? '计划已存在（幂等返回）' : `计划已生成：共 ${data.plan?.stats?.taskCount ?? data.items?.length ?? 0} 条任务`, 'success');
-  } catch (error) {
-    if (host) host.innerHTML = `<div class="hint" style="color: #fca5a5">生成失败：${esc(error.message || '未知错误')}</div>`;
-    toast(error.message || '生成计划失败', 'error');
-  }
-}
-
-function fillPlanExample() {
-  const f = capturePlanForm();
-  f.language = 'ja';
-  f.mode = 'full_matrix';
-  f.name = '日语 2 部 × 5 素材 × (TK3+IG2+FB2)';
-  f.days = '';
-  f.minPerDay = 3;
-  f.maxPerDay = 5;
-  f.minGapMinutes = 90;
-  f.startTime = '09:00';
-  f.endTime = '22:30';
-  f.leadMinutes = 90;
-  f.dailyDramas = 2;
-  f.assetsPerDrama = 5;
-  f.copiesPerContent = 2;
-  f.autoContent = true;
-  const targetPlatforms = ['tiktok', 'instagram', 'facebook'];
-  f.accountIds = state.accounts
-    .filter(
-      (a) =>
-        a.status === 'ONLINE' &&
-        a.enabled &&
-        accountCompatible(a, 'ja') &&
-        targetPlatforms.includes(a.platform)
-    )
-    .map((a) => a.id);
-  state.planForm = f;
-  state.planPreview = null;
-  renderPlanWizard();
-  if (!f.accountIds.length) {
-    toast('已填入示例参数；当前没有在线且标记「日语」的账号，请先在账号页登录并勾选语言', 'error');
-  } else {
-    toast('已填入示例参数，请点击「预览排期」查看任务数量');
-  }
-}
-
-async function materializePlan(planId) {
-  try {
-    const data = await api(`/api/plans/${encodeURIComponent(planId)}/materialize`, { method: 'POST' });
-    toast(`已生成 ${data.materialized || 0} 条任务（需账号在线）`, 'success');
-    closeModal();
-    if (state.tab === 'plans') refreshCurrent();
-  } catch (error) {
-    toast(error.message || '生成任务失败', 'error');
-  }
-}
-
-async function cancelPlan(planId) {
-  if (!window.confirm('确定取消该发布计划吗？计划中尚未执行的排期项与等待任务会一并取消。')) return;
-  try {
-    await api(`/api/plans/${encodeURIComponent(planId)}/cancel`, { method: 'POST' });
-    closeModal();
-    toast('计划已取消', 'success');
-    if (state.tab === 'plans') refreshCurrent();
-  } catch (error) {
-    toast(error.message || '取消计划失败', 'error');
-  }
-}
-
-/* ================= Bind / Account / Device / Content actions ================= */
-async function createBind() {
-  if (state.bindCreating) return;
-  const deviceId = $('#bind-device')?.value || state.accountsUi.deviceId || '';
-  const platform = $('#bind-platform')?.value || state.accountsUi.platform || '';
-  const label = ($('#bind-label')?.value || '').trim();
-  if (!deviceId) {
-    toast('请先在「设备」页配对设备', 'error');
-    return;
-  }
-  if (!platform) {
-    toast('请选择要绑定的平台', 'error');
-    return;
-  }
-  state.bindCreating = true;
-  state.accountsUi.platform = platform;
-  state.accountsFingerprint = '';
-  refreshCurrent();
-  try {
-    const res = await api('/api/accounts/bind', { method: 'POST', body: { deviceId, platform, kind: 'BIND', label } });
-    state.accountsUi.label = '';
-    toast(`已创建 ${platformLabel(res?.bindSession?.platform || platform)} 绑定会话，请在弹出的浏览器窗口完成登录`, 'success');
-  } catch (error) {
-    toast(error.message || '创建绑定会话失败', 'error');
-  } finally {
-    state.bindCreating = false;
-    state.accountsFingerprint = '';
-    refreshCurrent();
-  }
-}
-
-async function confirmBind(sessionId) {
-  const session = state.bindSessions.find((b) => b.id === sessionId);
-  const select = $(`#bind-target-${sessionId}`);
-  let targetId = '';
-  let targetName = '';
-  let targetType = '';
-  if (select) {
-    targetId = select.value || '';
-    targetName = select.selectedOptions?.[0]?.dataset?.name || '';
-    targetType = select.selectedOptions?.[0]?.dataset?.type || '';
-  }
-  const sessionTargets = Array.isArray(session?.targets) ? session.targets : [];
-  const matchedTarget = sessionTargets.find(
-    (t) => String(t?.id || '') === targetId && (targetId || String(t?.name || '') === targetName)
-  );
-  if (!targetId && !targetName) {
-    targetId = session?.detectedId || sessionTargets[0]?.id || '';
-    targetName = session?.detectedName || sessionTargets[0]?.name || '';
-  }
-  if (!targetType) targetType = matchedTarget?.type || sessionTargets[0]?.type || '';
-  // 公共主页必须有唯一 ID；任何身份 ID 都不允许是显示名/带空格文本
-  if (String(targetType).toLowerCase() === 'page' && !targetId) {
-    toast('公共主页缺少唯一 ID，请重新检测账号后选择带唯一 ID 的公共主页', 'error');
-    return;
-  }
-  if (targetId && !/^(profile\.php\?id=\d+|\d+|[A-Za-z0-9._-]{2,80})$/.test(targetId)) {
-    toast('目标身份 ID 不合法，请重新检测账号后再选择', 'error');
-    return;
-  }
-  const label = ($(`#bind-confirm-label-${sessionId}`)?.value || '').trim();
-  const languages = $$(`input[name="bind-lang-${sessionId}"]:checked`).map((el) => el.value);
-  try {
-    await api(`/api/bind-sessions/${encodeURIComponent(sessionId)}/confirm`, {
-      method: 'POST',
-      body: { targetId, targetName, targetType, label, languages },
-    });
-    delete state.accountsUi.confirmLabel[sessionId];
-    delete state.accountsUi.confirmLangs[sessionId];
-    delete state.accountsUi.confirmTarget[sessionId];
-    state.accountsFingerprint = '';
-    toast('账号已确认绑定并上线', 'success');
-    refreshCurrent(true);
-  } catch (error) {
-    toast(error.message || '确认绑定失败', 'error');
-  }
-}
-
-async function cancelBind(sessionId) {
-  if (!window.confirm('确定取消该绑定 / 重登会话吗？')) return;
-  try {
-    await api(`/api/bind-sessions/${encodeURIComponent(sessionId)}/cancel`, { method: 'POST' });
-    delete state.accountsUi.confirmLabel[sessionId];
-    delete state.accountsUi.confirmLangs[sessionId];
-    delete state.accountsUi.confirmTarget[sessionId];
-    state.accountsFingerprint = '';
-    toast('会话已取消', 'success');
-    refreshCurrent(true);
-  } catch (error) {
-    toast(error.message || '取消失败', 'error');
-  }
-}
-
-async function saveDeviceSettings(deviceId) {
-  const name = ($('#dev-name')?.value || '').trim();
-  const maxConcurrent = Number($('#dev-max-concurrent')?.value) || 2;
-  const intervalMin = Number($('#dev-interval-min')?.value) || 60;
-  const intervalMax = Number($('#dev-interval-max')?.value) || 180;
-  try {
-    await api(`/api/devices/${encodeURIComponent(deviceId)}`, {
-      method: 'PATCH',
-      body: { name, settings: { maxConcurrent, intervalMin, intervalMax } },
-    });
-    closeModal();
-    toast('设备参数已保存', 'success');
-    refreshCurrent(true);
-  } catch (error) {
-    toast(error.message || '保存设备参数失败', 'error');
-  }
-}
-
-async function deleteDevice(deviceId) {
-  const device = state.devices.find((d) => d.id === deviceId);
-  if (!window.confirm(`确定移除设备「${device?.name || deviceId}」吗？该设备上的账号绑定也会一并删除。`)) return;
-  try {
-    await api(`/api/devices/${encodeURIComponent(deviceId)}`, { method: 'DELETE' });
-    toast('设备已移除', 'success');
-    refreshCurrent(true);
-  } catch (error) {
-    toast(error.message || '移除设备失败', 'error');
-  }
-}
-
-async function checkAccount(accountId) {
-  try {
-    await api(`/api/accounts/${encodeURIComponent(accountId)}/check`, { method: 'POST' });
-    toast('已下发账号检测任务，稍后查看状态', 'success');
-    refreshCurrent(true);
-  } catch (error) {
-    toast(error.message || '发起检测失败', 'error');
-  }
-}
-
-async function reloginAccount(accountId) {
-  try {
-    await api(`/api/accounts/${encodeURIComponent(accountId)}/relogin`, { method: 'POST' });
-    toast('已创建重新登录会话，请在弹出的浏览器窗口重新登录', 'success');
-    refreshCurrent(true);
-  } catch (error) {
-    toast(error.message || '创建重新登录会话失败', 'error');
-  }
-}
-
-async function saveAccountEdit(accountId) {
-  const label = ($('#acc-edit-label')?.value || '').trim();
-  const targetType = $('#acc-edit-target-type')?.value || '';
-  const targetId = ($('#acc-edit-target-id')?.value || '').trim();
-  const targetName = ($('#acc-edit-target-name')?.value || '').trim();
-  const languages = $$('input[name="acc-edit-lang"]:checked').map((el) => el.value);
-  try {
-    await api(`/api/accounts/${encodeURIComponent(accountId)}`, {
-      method: 'PATCH',
-      body: { label, targetType, targetId, targetName, languages },
-    });
-    closeModal();
-    toast('账号已更新', 'success');
-    refreshCurrent(true);
-  } catch (error) {
-    toast(error.message || '更新账号失败', 'error');
-  }
-}
-
-async function toggleAccount(accountId) {
-  const acc = state.accounts.find((a) => a.id === accountId);
-  if (!acc) return;
-  try {
-    await api(`/api/accounts/${encodeURIComponent(accountId)}`, { method: 'PATCH', body: { enabled: !acc.enabled } });
-    toast(acc.enabled ? '账号已停用' : '账号已启用', 'success');
-    refreshCurrent(true);
   } catch (error) {
     toast(error.message || '操作失败', 'error');
+  } finally {
+    if (el && el.tagName === 'BUTTON' && action === 'refresh') el.disabled = false;
   }
 }
 
-async function deleteAccount(accountId) {
-  const acc = state.accounts.find((a) => a.id === accountId);
-  if (!window.confirm(`确定删除账号「${acc?.label || acc?.targetName || accountId}」吗？`)) return;
-  try {
-    await api(`/api/accounts/${encodeURIComponent(accountId)}`, { method: 'DELETE' });
-    toast('账号已删除', 'success');
-    refreshCurrent(true);
-  } catch (error) {
-    toast(error.message || '删除账号失败', 'error');
+async function onReportFilterChange() {
+  const f = {
+    sessionId: $('#rf-session')?.value || '',
+    date: $('#rf-date')?.value || '',
+    language: $('#rf-language')?.value || '',
+    platform: $('#rf-platform')?.value || '',
+    account: $('#rf-account')?.value || '',
+    status: $('#rf-status')?.value || '',
+  };
+  const sessionChanged = (state.reportFilter?.sessionId || '') !== f.sessionId;
+  state.reportFilter = f;
+  if (sessionChanged) {
+    await loadReports();
+  } else {
+    renderReports();
   }
 }
 
-/* ================= 发布台账 ================= */
-async function loadRecords() {
-  const data = await api('/api/publish-records?limit=150');
-  state.records = data.records || [];
-  const rows = state.records;
-  contentEl.innerHTML = `
-    <div class="panel">
-      <div class="panel-head">
-        <h2>发布台账（最近 ${rows.length} 条）</h2>
-        <span class="hint">保留发布时的文案快照（恰好两条链接）、封面与结果链接；本地视频清理后仍可查看</span>
-      </div>
-      ${
-        rows.length
-          ? `<div class="stack">${rows.map(renderRecordCard).join('')}</div>`
-          : `<div class="empty">暂无发布记录。完成一次发布任务后，这里会保存发布文案、两条链接、封面与结果链接。</div>`
-      }
-    </div>`;
+function bindContentEvents() {
+  const content = $('#content');
+  if (!content) return;
+  const onPlanMutate = (e) => {
+    if (e.target.closest('#pl-name,#pl-start,#pl-days,#pl-perday,#plan-langs')) onPlanFormMutated();
+  };
+  content.addEventListener('input', onPlanMutate);
+  content.addEventListener('change', async (e) => {
+    if (e.target.matches('input[name="pl-makeup"]')) {
+      if (e.target.disabled) return;
+      state.makeupChoice = Number(e.target.value) || 0;
+      state.planSeq = (state.planSeq || 0) + 1;
+      await runPlanPreview(true);
+      return;
+    }
+    if (e.target.closest('#pl-name,#pl-start,#pl-days,#pl-perday,#plan-langs')) {
+      onPlanFormMutated();
+      return;
+    }
+    if (e.target.id && ['rf-session', 'rf-date', 'rf-language', 'rf-platform', 'rf-account', 'rf-status'].includes(e.target.id)) {
+      await onReportFilterChange();
+    }
+  });
 }
 
-function renderRecordCard(r) {
-  const cover = localCoverUrl(r.coverKey || r.contentId);
-  const links = [];
-  if (r.promoGoUrl) links.push(`<a href="${esc(r.promoGoUrl)}" target="_blank" rel="noreferrer">${esc(r.promoGoUrl)}</a>`);
-  if (r.promoLandingUrl) links.push(`<a href="${esc(r.promoLandingUrl)}" target="_blank" rel="noreferrer">${esc(r.promoLandingUrl)}</a>`);
-  return `<div class="item-card">
-    <div style="display:flex;gap:12px;align-items:flex-start;width:100%">
-      <img src="${esc(cover)}" alt="封面" style="width:64px;height:86px;object-fit:cover;border-radius:8px;background:rgba(148,163,184,.2);flex:0 0 auto" onerror="this.style.display='none'" />
-      <div style="min-width:0;flex:1">
-        <div class="title">
-          ${esc(r.title || r.contentId || '未命名内容')}
-          ${badge(r.status, { SUCCESS: '成功', FAILED: '失败', NEEDS_MANUAL: '需人工', NEEDS_LOGIN: '需登录', UNVERIFIED: '待确认' })}
-          <span class="badge">${esc(platformLabel(r.platform))}</span>
-          ${r.language ? `<span class="lang-chip">${esc(LANGUAGE_LABELS[r.language] || r.language)}</span>` : ''}
-        </div>
-        <div class="meta">
-          账号：${esc(r.accountLabel || r.accountId || '-')} · 完成时间：${fmtTime(r.finishedAt)}
-          ${r.resultUrl ? ` · <a href="${esc(r.resultUrl)}" target="_blank" rel="noreferrer">查看发布结果</a>` : ''}
-          ${r.errorMessage ? ` · <span style="color:#ef4444">${esc(r.errorCode || '')} ${esc(r.errorMessage)}</span>` : ''}
-        </div>
-        ${r.copyText ? `<pre style="white-space:pre-wrap;word-break:break-word;background:rgba(15,23,42,.35);border-radius:8px;padding:8px 10px;margin:8px 0;font-size:12px;line-height:1.55">${esc(r.copyText)}</pre>` : ''}
-        ${links.length ? `<div class="meta">链接（${links.length} 条）：${links.map((x, i) => `${i + 1}. ${x}`).join(' &nbsp; ')}</div>` : ''}
-      </div>
-    </div>
-  </div>`;
-}
-
-/* ================= Action dispatch ================= */
-async function handleAction(action, el) {
-  const id = el.dataset.id || '';
-  const status = el.dataset.status || '';
-  switch (action) {
-    case 'goto-batches':
-      switchTab('batches');
-      break;
-    case 'goto-records':
-      switchTab('records');
-      break;
-    case 'storage-cleanup':
-      await handleStorageCleanup();
-      break;
-    case 'storage-selfcheck':
-      await handleStorageSelfCheck();
-      break;
-    case 'rolling-plan':
-      await handleRollingPlan();
-      break;
-    case 'rolling-prepare-day':
-      await handleRollingPrepareDay(el.dataset.date || '');
-      break;
-    case 'rolling-reset':
-      await handleRollingReset();
-      break;
-    case 'batch-pick-new':
-      await openBatchModal();
-      break;
-    case 'batch-new':
-      await openBatchModal(id);
-      break;
-    case 'batch-submit':
-      await submitBatch();
-      break;
-    case 'batch-open':
-      state.batchDetailId = id;
-      switchTab('batches');
-      break;
-    case 'batch-back':
-      state.batchDetailId = null;
-      state.batchDetail = null;
-      await loadBatches();
-      break;
-    case 'batch-cancel':
-      await cancelBatch(id);
-      break;
-    case 'bind-create':
-      await createBind();
-      break;
-    case 'bind-confirm':
-      await confirmBind(id);
-      break;
-    case 'bind-cancel':
-      await cancelBind(id);
-      break;
-    case 'pair-code':
-      await openPairingModal();
-      break;
-    case 'copy-pair-code': {
-      const code = state.pairCode || '';
-      const ok = await copyText(code);
-      if (ok) {
-        toast('已复制到剪贴板，可直接粘贴到本机助手页面', 'success');
-        el.textContent = '已复制 ✓';
-        el.disabled = true;
-        setTimeout(() => {
-          if (el.isConnected) {
-            el.disabled = false;
-            el.textContent = '复制配对码';
-          }
-        }, 2000);
-      } else {
-        const codeEl = document.getElementById('pair-code-value');
-        if (codeEl) {
-          const range = document.createRange();
-          range.selectNodeContents(codeEl);
-          const sel = window.getSelection();
-          sel?.removeAllRanges();
-          sel?.addRange(range);
-        }
-        toast('浏览器未允许自动复制，已选中配对码，请按 Ctrl+C 手动复制', 'error');
-      }
-      break;
-    }
-    case 'device-settings':
-      openDeviceSettingsModal(id);
-      break;
-    case 'device-settings-save':
-      await saveDeviceSettings(id);
-      break;
-    case 'device-delete':
-      await deleteDevice(id);
-      break;
-    case 'account-check':
-      await checkAccount(id);
-      break;
-    case 'account-relogin':
-      await reloginAccount(id);
-      break;
-    case 'account-edit':
-      openAccountEditModal(id);
-      break;
-    case 'account-edit-save':
-      await saveAccountEdit(id);
-      break;
-    case 'account-toggle':
-      await toggleAccount(id);
-      break;
-    case 'account-delete':
-      await deleteAccount(id);
-      break;
-    case 'upload-content':
-      uploadContent();
-      break;
-    case 'content-delete':
-      await deleteContent(id);
-      break;
-    case 'apex-open':
-      await openApexImportModal();
-      break;
-    case 'apex-import':
-      await importSelectedApex();
-      break;
-    case 'plan-wizard-open':
-      await openPlanWizard();
-      break;
-    case 'plan-new': {
-      const content = state.contents.find((c) => c.id === id);
-      state.planForm = {
-        ...defaultPlanForm(),
-        language: content?.language && LANGUAGE_LABELS[content.language] ? content.language : 'ja',
-        autoContent: false,
-        contentIds: content ? [content.id] : [],
-      };
-      await openPlanWizard();
-      break;
-    }
-    case 'plan-example':
-      fillPlanExample();
-      break;
-    case 'plan-pick-accounts': {
-      const f = capturePlanForm();
-      f.accountIds = state.accounts
-        .filter((a) => a.status === 'ONLINE' && a.enabled && accountCompatible(a, f.language))
-        .map((a) => a.id);
-      state.planForm = f;
-      renderPlanWizard();
-      break;
-    }
-    case 'plan-preview':
-      await previewPlan();
-      break;
-    case 'plan-create':
-      await createPlanFromWizard();
-      break;
-    case 'plan-open':
-      await openPlanDetail(id);
-      break;
-    case 'plan-materialize':
-      await materializePlan(id);
-      break;
-    case 'plan-cancel':
-      await cancelPlan(id);
-      break;
-    case 'job-detail':
-      await openJobDetail(id);
-      break;
-    case 'job-retry':
-      await retryJob(id, status);
-      break;
-    case 'job-cancel':
-      await cancelJob(id);
-      break;
-    default:
-      break;
-  }
-}
-
-document.addEventListener('click', async (event) => {
-  if (!(event.target instanceof Element)) return;
-  const el = event.target.closest('[data-action]');
-  if (!el || el.disabled) return;
+async function doLogin(event) {
   event.preventDefault();
+  const username = $('#login-username')?.value?.trim() || '';
+  const password = $('#login-password')?.value || '';
+  const errBox = $('#login-error');
+  const btn = $('#login-submit');
+  if (errBox) {
+    errBox.textContent = '';
+    errBox.classList.add('hidden');
+  }
+  if (!username || !password) {
+    if (errBox) {
+      errBox.textContent = '请输入用户名和密码';
+      errBox.classList.remove('hidden');
+    }
+    return;
+  }
+  if (btn) btn.disabled = true;
   try {
-    await handleAction(el.dataset.action || '', el);
+    const data = await api('/api/auth/login', { method: 'POST', body: { username, password } });
+    state.me = data.user || { username };
+    if ($('#login-password')) $('#login-password').value = '';
+    showApp();
   } catch (error) {
-    if (error.status !== 401) toast(error.message || '操作失败', 'error');
+    if (errBox) {
+      errBox.textContent = error.message || '登录失败';
+      errBox.classList.remove('hidden');
+    }
+  } finally {
+    if (btn) btn.disabled = false;
   }
-});
+}
 
-contentEl.addEventListener('change', (event) => {
-  const target = event.target;
-  if (target instanceof HTMLElement && target.id === 'job-filter') {
-    state.jobFilter = target.value;
-    loadJobs().catch((error) => toast(error.message || '加载失败', 'error'));
+async function doLogout() {
+  try {
+    await api('/api/auth/logout', { method: 'POST', body: {} });
+  } catch {
+    /* 忽略注销网络错误 */
   }
-});
+  state.me = null;
+  stopPolling();
+  closeModal();
+  showLogin();
+}
+
+function bindGlobalEvents() {
+  document.addEventListener('click', async (e) => {
+    const nav = e.target.closest('#side-nav .nav-item');
+    if (nav) {
+      await setTab(nav.dataset.tab);
+      return;
+    }
+    const goto = e.target.closest('[data-goto]');
+    if (goto) {
+      const host = $('#modal-host');
+      if (host && !host.classList.contains('hidden')) closeModal();
+      await setTab(goto.dataset.goto);
+      return;
+    }
+    if (e.target.closest('[data-close]')) {
+      closeModal();
+      return;
+    }
+    const act = e.target.closest('[data-action]');
+    if (act) {
+      if (act.tagName === 'BUTTON' && act.disabled) return;
+      await handleAction(act.dataset.action, act.dataset, act);
+      return;
+    }
+    if (e.target.id === 'modal-host') closeModal();
+  });
+  const loginForm = $('#login-form');
+  if (loginForm) loginForm.addEventListener('submit', doLogin);
+  const logout = $('#logout-btn');
+  if (logout) logout.addEventListener('click', doLogout);
+  const help = $('#help-btn');
+  if (help) {
+    help.addEventListener('click', () => {
+      openModal(`<div class="modal-head"><div><div class="modal-title">操作流程（v1.4）</div><div class="modal-subtitle">素材准备 → 发布计划预演/启动 → 今日额度 → 检查报告</div></div><button type="button" class="modal-close" data-close>×</button></div>
+        <div class="modal-body"><ol class="small" style="margin:0;padding-left:18px;line-height:2">
+          <li>素材准备：只做导入/下载与 READY 检查，不设每日剧数/每剧素材数。</li>
+          <li>发布计划：设置开始日期、天数、每天每语种剧数、语种 → 只读预演 → 查看阻断/日计划/任务数 → 确认启动。</li>
+          <li>今日额度：实时查看每账号已占/剩余/空闲时段；加发 1/2 部仅使用今日未使用存量。</li>
+          <li>检查报告：筛选会话/日期/语种/平台/账号/状态，查看回读字段与失败原因。</li>
+          <li>系统：设备、账号矩阵（31 席位）对账、FB 目标校验、平台策略与 cron/扩展健康。</li>
+        </ol></div>
+        <div class="modal-foot"><button type="button" class="btn btn-primary" data-close>知道了</button></div>`, true);
+    });
+  }
+}
 
 async function init() {
+  bindGlobalEvents();
+  bindContentEvents();
   await checkAuth();
-  if (state.me) updateBadges();
 }
 
-init();
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', init);
+} else {
+  init();
+}

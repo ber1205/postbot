@@ -152,9 +152,10 @@ function readManifest(dir) {
 export function resolveExtensionDir(store) {
   const candidates = [];
   if (process.env.STREAMX_EXTENSION_DIR) candidates.push(process.env.STREAMX_EXTENSION_DIR);
+  // v1.4 FIX-03：优先使用已安装到数据目录的扩展，避免被旧的内置/仓库构建目录覆盖
+  candidates.push(path.join(store.extensionDir));
   candidates.push(path.join(AGENT_ROOT, 'resources', 'extension'));
   candidates.push(path.join(AGENT_ROOT, '..', 'extension', 'build', 'chrome-mv3-prod'));
-  candidates.push(path.join(store.extensionDir));
   for (const dir of candidates) {
     const manifest = readManifest(dir);
     if (manifest) return { dir: path.resolve(dir), manifest };

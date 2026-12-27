@@ -43,7 +43,10 @@ export async function planRolling(agent, body = {}) {
     .map((x) => String(x).toLowerCase())
     .filter((x) => ['ja', 'th', 'ar', 'es'].includes(x));
   const dailyDramas = Math.min(5, Math.max(1, Number(body.dailyDramas) || 2));
-  const assetsPerDrama = Math.min(10, Math.max(1, Number(body.assetsPerDrama) || 5));
+  // v1.4 FIX-09：不再设定“每剧素材数”，下载/导入该剧全部可用集数（有几条用几条）
+  if (body.assetsPerDrama !== undefined || body.clipsPerDrama !== undefined) {
+    // 兼容旧调用：忽略参数并提示
+  }
   const mode = body.mode === 'copy' ? 'copy' : 'hardlink';
   const prepareToday = body.prepareToday !== false;
 
@@ -55,7 +58,7 @@ export async function planRolling(agent, body = {}) {
 
   const used = new Set(Object.keys(agent.store.state.usedAssets || {}));
   const reserved = new Set();
-  const rules = { days, startDate, languages, dailyDramas, assetsPerDrama, mode, prepareToday };
+  const rules = { days, startDate, languages, dailyDramas, mode, prepareToday, fullAssets: true };
   const selections = {};
   const warnings = [];
   for (const lang of languages) {
@@ -79,12 +82,11 @@ export async function planRolling(agent, body = {}) {
       const pickedDramas = [];
       const assetKeys = [];
       let scan = 0;
-      while (pickedDramas.length < dailyDramas && scan < dramas.length && assetKeys.length < 15) {
+      while (pickedDramas.length < dailyDramas && scan < dramas.length) {
         const drama = dramas[(cursor + scan) % dramas.length];
         scan += 1;
         const eps = [];
         for (const ep of drama.episodes) {
-          if (eps.length >= assetsPerDrama) break;
           if (!ep.exists || !ep.assetKey) continue;
           if (used.has(ep.assetKey) || reserved.has(ep.assetKey)) continue;
           eps.push(ep.assetKey);

@@ -93,6 +93,10 @@ export class CloudClient {
     return this.request('POST', `/api/agent/jobs/${encodeURIComponent(jobId)}/status`, { body: payload, timeoutMs: 20000 });
   }
 
+  jobState(jobId) {
+    return this.request('GET', `/api/agent/jobs/${encodeURIComponent(jobId)}/state`, { timeoutMs: 15000 });
+  }
+
   jobLog(jobId, payload) {
     return this.request('POST', `/api/agent/jobs/${encodeURIComponent(jobId)}/log`, { body: payload, timeoutMs: 15000 });
   }

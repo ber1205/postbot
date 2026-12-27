@@ -240,9 +240,9 @@ export async function youtubePublish(ctx: any): Promise<any> {
         const timer = setTimeout(
           () =>
             finish(() =>
-              reject(Object.assign(new Error('E_VIDEO_FETCH:TIMEOUT'), { code: 'E_VIDEO_FETCH' }))
+              reject(Object.assign(new Error('E_MEDIA_TIMEOUT'), { code: 'E_MEDIA_TIMEOUT' }))
             ),
-          180000
+          300000
         );
         port.onMessage.addListener((msg: any) => {
           if (settled || !msg) return;
@@ -276,7 +276,7 @@ export async function youtubePublish(ctx: any): Promise<any> {
             reject(Object.assign(new Error('E_VIDEO_FETCH:PORT_CLOSED'), { code: 'E_VIDEO_FETCH' }))
           )
         );
-        port.postMessage({ type: 'FETCH', url });
+        port.postMessage({ type: 'FETCH', url, timeoutMs: 300000, retries: 1 });
       });
     }
     const response = await fetch(url);
@@ -311,10 +311,10 @@ export async function youtubePublish(ctx: any): Promise<any> {
   const detectUploadLimit = (): string | null => {
     const raw = (document.body?.innerText || '').replace(/\s+/g, ' ');
     const lower = raw.toLowerCase();
-    if (/每日上传数上限|已达到每日上传|达到每日上传上限/.test(raw)) {
+    if (/每日上传数上限|已达到每日上传|达到每日上传上限|上传额度已用完|上传数量已达上限/.test(raw)) {
       return 'YouTube 已提示：已达到每日上传数上限，需完成一次性验证或等待 24 小时后再上传';
     }
-    if (/daily upload limit|upload limit reached|reached your daily upload/.test(lower)) {
+    if (/daily upload limit|upload limit reached|reached your daily upload|upload limit has been reached/.test(lower)) {
       return 'YouTube 已提示：已达到每日上传数上限（daily upload limit），需完成验证或等待 24 小时后再上传';
     }
     return null;
@@ -557,6 +557,13 @@ export async function youtubePublish(ctx: any): Promise<any> {
       'fileInput'
     );
 
+    // 上传限额预检：注入文件前再确认一次 Studio 是否已弹出每日上限提示/额度横幅，命中则立即终止，不拉取、不上传
+    await sleep(1200);
+    const limitBeforeUpload = detectUploadLimit();
+    if (limitBeforeUpload) {
+      log(`上传前额度预检命中：${limitBeforeUpload}`);
+      return result('FAILED', { errorCode: 'E_UPLOAD_LIMIT', errorMessage: limitBeforeUpload });
+    }
     log('找到文件输入框，开始拉取本地视频');
     const videoFile = await toFile(ctx.videoUrl, `${ctx.title || 'video'}.mp4`, 'video/mp4');
     log(`视频已获取，大小 ${(videoFile.size / 1024 / 1024).toFixed(1)} MB`);
@@ -807,6 +814,9 @@ export async function youtubeVerify(ctx: any): Promise<any> {
   };
   const isDraftRow = (el: HTMLElement): boolean =>
     /草稿|draft|正在上传|上传已中断|待处理|uploading|即将开始检查/.test(normalize(el.innerText || ''));
+  const isScheduledRow = (el: HTMLElement): boolean =>
+    /scheduled|已排期|定时发布/.test(normalize(el.innerText || ''));
+  const nativeRequested = Boolean(ctx.nativeSchedule);
   const findRow = (): HTMLElement | null => {
     const rows = Array.from(
       document.querySelectorAll('ytcp-video-row, tr, [role="row"]')
@@ -817,7 +827,16 @@ export async function youtubeVerify(ctx: any): Promise<any> {
     });
     if (!matched.length) return null;
     // 同名旧草稿/上传中断的条目可能排在新发布的视频前面，优先选择已发布/已排期的行
-    return matched.find((r) => !isDraftRow(r)) || matched[0];
+    const ready = matched.filter((r) => !isDraftRow(r));
+    const pool = ready.length ? ready : matched;
+    if (nativeRequested) {
+      // 原生排期：优先匹配“已排期”行，避免把同名旧公开视频误当成排期结果
+      return pool.find((r) => isScheduledRow(r)) || pool[0];
+    }
+    if (isScheduledRow(pool[0]) && pool.some((r) => !isScheduledRow(r))) {
+      return pool.find((r) => !isScheduledRow(r)) as HTMLElement;
+    }
+    return pool[0];
   };
 
   try {
@@ -889,6 +908,15 @@ export async function youtubeVerify(ctx: any): Promise<any> {
         message: `视频已上传但仍在处理中（可见性：${visibility}）`,
       });
     }
+    if (nativeRequested && visibility !== '已排期') {
+      log(`原生排期未回读确认：可见性=${visibility}`);
+      return out('NEEDS_MANUAL', {
+        errorCode: 'E_SCHEDULE_NOT_VERIFIED',
+        errorMessage: `原生排期未回读确认（平台状态：${visibility}），视频可能未按排期设置，请人工核对`,
+        resultUrl,
+        visibility,
+      });
+    }
     if (visibility === '私享' || visibility === '草稿' || visibility === '未知') {
       log(`视频未公开发布：可见性=${visibility}`);
       return out('NEEDS_MANUAL', {
@@ -902,6 +930,7 @@ export async function youtubeVerify(ctx: any): Promise<any> {
       resultUrl,
       message: `已在内容管理找到视频（可见性：${visibility}）`,
       visibility,
+      scheduleVerified: nativeRequested && visibility === '已排期',
     });
   } catch (error: any) {
     log(`核验失败：${error?.message || error}`);

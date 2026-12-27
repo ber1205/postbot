@@ -30,7 +30,7 @@ new_sqlite_classes = ["Room"]
 
 # 定时清理：过期会话/证据/租约/R2 中转
 [triggers]
-crons = ["*/5 * * * *"]
+crons = ["* * * * *"]
 
 [vars]
 PUBLIC_ORIGIN = "https://streamx.cc.cd"

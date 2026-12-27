@@ -108,29 +108,45 @@ export function startAgent() {
         if (msg?.type !== 'FETCH') return;
         const url = String(msg.url || '');
         if (!/^https?:\/\//i.test(url)) {
-          port.postMessage({ type: 'ERROR', message: 'E_VIDEO_FETCH:invalid-url' });
+          port.postMessage({ type: 'ERROR', message: 'E_MEDIA_FETCH:invalid-url' });
           return;
         }
+        const timeoutMs = Math.max(5000, Math.min(900000, Number(msg.timeoutMs) || 300000));
+        const retryRaw = Number(msg.retries);
+        const retries = Number.isFinite(retryRaw) ? Math.max(0, Math.min(3, Math.floor(retryRaw))) : 1;
         void (async () => {
-          try {
-            const res = await fetch(url, { cache: 'no-store' });
-            if (!res.ok) throw new Error(`E_VIDEO_FETCH:${res.status}`);
-            const buf = new Uint8Array(await res.arrayBuffer());
-            const chunk = 1024 * 1024;
-            for (let off = 0; off < buf.length; off += chunk) {
-              if (aborted) return;
-              const part = buf.subarray(off, Math.min(buf.length, off + chunk));
-              let binary = '';
-              for (let i = 0; i < part.length; i += 0x8000) {
-                binary += String.fromCharCode(...part.subarray(i, i + 0x8000));
+          let lastError: any = null;
+          for (let attempt = 0; attempt <= retries; attempt += 1) {
+            if (aborted) return;
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), timeoutMs);
+            try {
+              const res = await fetch(url, { cache: 'no-store', signal: controller.signal });
+              if (!res.ok) throw new Error(`E_MEDIA_FETCH:${res.status}`);
+              const buf = new Uint8Array(await res.arrayBuffer());
+              clearTimeout(timer);
+              const chunk = 1024 * 1024;
+              for (let off = 0; off < buf.length; off += chunk) {
+                if (aborted) return;
+                const part = buf.subarray(off, Math.min(buf.length, off + chunk));
+                let binary = '';
+                for (let i = 0; i < part.length; i += 0x8000) {
+                  binary += String.fromCharCode(...part.subarray(i, i + 0x8000));
+                }
+                port.postMessage({ type: 'CHUNK', data: btoa(binary) });
+                await new Promise((resolve) => setTimeout(resolve, 0));
               }
-              port.postMessage({ type: 'CHUNK', data: btoa(binary) });
-              await new Promise((resolve) => setTimeout(resolve, 0));
+              if (!aborted) port.postMessage({ type: 'DONE', size: buf.length });
+              return;
+            } catch (error: any) {
+              clearTimeout(timer);
+              lastError = error?.name === 'AbortError' ? new Error('E_MEDIA_TIMEOUT') : error;
+              if (attempt < retries && !aborted) {
+                await new Promise((resolve) => setTimeout(resolve, 800 * (attempt + 1)));
+              }
             }
-            if (!aborted) port.postMessage({ type: 'DONE', size: buf.length });
-          } catch (error: any) {
-            if (!aborted) port.postMessage({ type: 'ERROR', message: String(error?.message || error) });
           }
+          if (!aborted) port.postMessage({ type: 'ERROR', message: String(lastError?.message || lastError || 'E_MEDIA_FETCH') });
         })();
       });
     });

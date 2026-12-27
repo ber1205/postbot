@@ -206,7 +206,7 @@ async function readApexOrphanHealth(agent) {
   return result;
 }
 
-function autoPauseReasonOf(status, health) {
+export function autoPauseReasonOf(status, health, now = Date.now()) {
   const reasons = [];
   const memory = health.memory || {};
   if (Number(memory.wudfHostBytes || 0) > 4 * GB) {
@@ -241,7 +241,7 @@ function autoPauseReasonOf(status, health) {
   return {
     paused: reasons.length > 0,
     reasons,
-    at: new Date().toISOString(),
+    at: new Date(now).toISOString(),
   };
 }
 
@@ -365,7 +365,7 @@ export async function storageStatus(agent, { bypassCache = false } = {}) {
     contentsCount: Object.keys(agent.store.state.contents || {}).length,
     updatedAt: new Date(now).toISOString(),
   };
-  value.autoPause = autoPauseReasonOf(value, health);
+  value.autoPause = autoPauseReasonOf(value, health, now);
   const prevPause = JSON.stringify(agent.store.state.autoPause || null);
   const nextPause = JSON.stringify({ paused: value.autoPause.paused, codes: value.autoPause.reasons.map((r) => r.code) });
   if (JSON.stringify({ paused: (agent.store.state.autoPause || {}).paused || false, codes: (agent.store.state.autoPause || { reasons: [] }).reasons?.map((r) => r.code) || [] }) !== nextPause) {

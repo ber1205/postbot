@@ -125,10 +125,23 @@ export async function facebookPublish(ctx: any): Promise<any> {
     log(`已填写正文，长度 ${value.length}`);
   };
   const toFile = async (url: string, name: string, type: string) => {
-    const res = await fetch(url);
-    if (!res.ok) throw Object.assign(new Error(`E_VIDEO_FETCH:${res.status}`), { code: 'E_VIDEO_FETCH' });
-    const blob = await res.blob();
-    return new File([blob], name, { type: blob.type || type });
+    let lastError: any = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 300000);
+      try {
+        const res = await fetch(url, { signal: controller.signal });
+        if (!res.ok) throw Object.assign(new Error(`E_VIDEO_FETCH:${res.status}`), { code: 'E_VIDEO_FETCH' });
+        const blob = await res.blob();
+        clearTimeout(timer);
+        return new File([blob], name, { type: blob.type || type });
+      } catch (error: any) {
+        clearTimeout(timer);
+        lastError = error?.name === 'AbortError' ? Object.assign(new Error('E_MEDIA_TIMEOUT'), { code: 'E_MEDIA_TIMEOUT' }) : error;
+        if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 800));
+      }
+    }
+    throw lastError;
   };
   const assign = (input: HTMLInputElement, file: File) => {
     const dt = new DataTransfer();
@@ -353,6 +366,59 @@ export async function facebookPublish(ctx: any): Promise<any> {
     return out(code === 'E_SELECTOR' ? 'NEEDS_MANUAL' : 'FAILED', {
       errorCode: code,
       errorMessage: String(error?.message || error),
+    });
+  }
+}
+
+/** 发布后回读：在账号主页/时间线确认刚发布的帖子真实存在（标题匹配），回读一致才算成功 */
+export async function facebookVerify(ctx: any): Promise<any> {
+  const logs: string[] = [];
+  const log = (m: string) => logs.push(`${new Date().toISOString()} ${m}`);
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const out = (status: string, extra: Record<string, any> = {}) => ({ status, logs, ...extra });
+  const norm = (s: any) => String(s || '').replace(/\s+/g, '');
+  const needles = [norm(ctx?.title).slice(0, 12)].filter((s) => s.length >= 4);
+  try {
+    log(`开始回读 Facebook 页面：${location.href}`);
+    const start = Date.now();
+    let sawFeed = false;
+    while (Date.now() < start + 45000) {
+      if (/\/login|checkpoint|recover/i.test(location.pathname) || document.querySelector('input[name="email"], input[name="pass"], #login_form')) {
+        log('回读时发现登录页/会话失效');
+        return out('NEEDS_LOGIN', { errorCode: 'E_ACCOUNT_OFFLINE', errorMessage: 'Facebook 未登录或会话已失效，无法回读确认' });
+      }
+      const posts = Array.from(document.querySelectorAll('div[role="article"], [data-pagelet*="Timeline"] div[role="article"], [data-pagelet*="Profile"] div[role="article"]'))
+        .filter((el) => {
+          const r = (el as HTMLElement).getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+      if (posts.length) sawFeed = true;
+      for (const el of posts) {
+        const text = norm((el as HTMLElement).innerText);
+        if (!text || !needles.some((n) => text.includes(n))) continue;
+        const link = el.querySelector('a[href*="/videos/"], a[href*="/reel/"], a[href*="/posts/"], a[href*="/permalink/"]') as HTMLAnchorElement | null;
+        const url = link ? link.href.split('?')[0] : location.href.split('?')[0];
+        log(`回读匹配到已发布帖子：${url}`);
+        return out('SUCCESS', { resultUrl: url, message: '发布成功，回读确认 Facebook 页面已出现该帖子' });
+      }
+      await sleep(1200);
+    }
+    if (sawFeed) {
+      return out('NEEDS_MANUAL', {
+        errorCode: 'E_READBACK_MISMATCH',
+        errorMessage: 'Facebook 回读未在页面找到匹配帖子，未确认发布成功，请人工核对（素材未清理）',
+        message: '回读未匹配',
+      });
+    }
+    return out('UNVERIFIED', {
+      errorCode: 'E_READBACK_UNCONFIRMED',
+      errorMessage: 'Facebook 回读页面未加载出帖子列表，请人工核对',
+      message: '回读页面未就绪',
+    });
+  } catch (error: any) {
+    return out('UNVERIFIED', {
+      errorCode: 'E_READBACK_ERROR',
+      errorMessage: `Facebook 回读异常：${String(error?.message || error).slice(0, 160)}`,
     });
   }
 }

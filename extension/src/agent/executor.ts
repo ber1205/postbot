@@ -20,9 +20,9 @@ import xSelectors from '~media/publisher/selectors/x.json';
 
 import { youtubePublish, youtubeVerify } from '~media/publisher/platform/en/youtube.publisher';
 import { tiktokPublish, tiktokVerify } from '~media/publisher/platform/en/tiktok.publisher';
-import { facebookPublish } from '~media/publisher/platform/en/facebook.publisher';
-import { instagramPublish } from '~media/publisher/platform/en/instagram.publisher';
-import { xPublish } from '~media/publisher/platform/en/x.publisher';
+import { facebookPublish, facebookVerify } from '~media/publisher/platform/en/facebook.publisher';
+import { instagramPublish, instagramVerify } from '~media/publisher/platform/en/instagram.publisher';
+import { xPublish, xVerify } from '~media/publisher/platform/en/x.publisher';
 
 import { youtubeMeta } from '~media/meta/en/youtube.meta';
 import { tiktokMeta } from '~media/meta/en/tiktok.meta';
@@ -42,10 +42,13 @@ interface Adapter {
 const ADAPTERS: Record<string, Adapter> = {
   youtube: { selectors: youtubeSelectors, publish: youtubePublish, meta: youtubeMeta, verify: youtubeVerify },
   tiktok: { selectors: tiktokSelectors, publish: tiktokPublish, meta: tiktokMeta, verify: tiktokVerify },
-  facebook: { selectors: facebookSelectors, publish: facebookPublish, meta: facebookMeta },
-  instagram: { selectors: instagramSelectors, publish: instagramPublish, meta: instagramMeta },
-  x: { selectors: xSelectors, publish: xPublish, meta: xMeta },
+  facebook: { selectors: facebookSelectors, publish: facebookPublish, meta: facebookMeta, verify: facebookVerify },
+  instagram: { selectors: instagramSelectors, publish: instagramPublish, meta: instagramMeta, verify: instagramVerify },
+  x: { selectors: xSelectors, publish: xPublish, meta: xMeta, verify: xVerify },
 };
+
+/** 发布成功后仍需回读内容页确认的平台（回读一致才算成功、才允许清理素材） */
+const READBACK_PLATFORMS = new Set(['facebook', 'instagram', 'x']);
 
 function hostOf(url: string): string {
   try {
@@ -237,6 +240,7 @@ function buildJobContext(cmd: JobCommand, adapter: Adapter) {
     traceId: job.traceId,
     timeoutMs: job.timeoutMs,
     videoUrl: cmd.mediaUrl,
+    coverUrl: content.coverUrl || '',
     content,
     fileName: content.filename,
     mediaType: content.mime,
@@ -390,22 +394,28 @@ export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void>
     let errorCode: string | undefined = output?.errorCode;
     let errorMessage: string | undefined = output?.errorMessage || output?.message;
     let message: string | undefined = output?.message;
+    let visibility: string | undefined = output?.visibility ? String(output.visibility) : undefined;
+    let scheduleVerified = output?.scheduleVerified === true;
+    let scheduledAt: string | undefined;
     if (!message) {
       if (status === 'UNVERIFIED') message = '发布脚本未返回明确结果，等待人工核对';
       else if (status === 'SUCCESS') message = '发布成功';
       else message = status;
     }
 
-    // R6：提交后在平台内容管理页按标题核验视频是否真实存在（YouTube / TikTok）
+    // R6 + Phase 3：提交后在平台内容管理页/主页回读，按标题核验内容是否真实存在
+    // - YouTube / TikTok：UNVERIFIED 时进入 Studio 内容列表核验
+    // - Facebook / Instagram / X：发布成功后也必须回读主页/内容页，回读一致才算成功（才允许清理素材）
+    const needsReadback = READBACK_PLATFORMS.has(job.platform);
     const skipVerify =
       !adapter.verify ||
-      status === 'SUCCESS' ||
+      (status === 'SUCCESS' && !needsReadback) ||
       status === 'FAILED' ||
       status === 'NEEDS_LOGIN' ||
       (status === 'NEEDS_MANUAL' && !!output?.errorCode);
     if (adapter.verify && !skipVerify) {
       try {
-        await sleep(6000);
+        await sleep(needsReadback ? 4000 : 6000);
         const targetId = String(ctx.target?.id || '').trim();
         let verifyUrl: string;
         if (job.platform === 'tiktok') {
@@ -414,6 +424,16 @@ export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void>
               (adapter.selectors as any)?.urls?.check ||
               'https://www.tiktok.com/tiktokstudio/content'
           );
+        } else if (job.platform === 'facebook') {
+          verifyUrl = publishUrlFor(job, adapter) || 'https://www.facebook.com/';
+        } else if (job.platform === 'instagram') {
+          verifyUrl = targetId && /^[A-Za-z0-9._]{1,60}$/.test(targetId)
+            ? `https://www.instagram.com/${encodeURIComponent(targetId)}/`
+            : 'https://www.instagram.com/';
+        } else if (job.platform === 'x') {
+          verifyUrl = targetId && /^[A-Za-z0-9_]{1,30}$/.test(targetId)
+            ? `https://x.com/${encodeURIComponent(targetId)}`
+            : 'https://x.com/home';
         } else {
           verifyUrl = targetId
             ? `https://studio.youtube.com/channel/${encodeURIComponent(targetId)}/videos/upload`
@@ -431,6 +451,8 @@ export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void>
         if (Array.isArray(verified?.logs)) {
           logs = logs.concat(verified.logs.slice(0, 100)).slice(0, 300);
         }
+        if (verified?.visibility) visibility = String(verified.visibility);
+        if (verified?.scheduleVerified === true) scheduleVerified = true;
         if (verified?.status === 'SUCCESS') {
           status = 'SUCCESS';
           resultUrl = verified.resultUrl || resultUrl;
@@ -442,12 +464,26 @@ export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void>
           errorCode = verified.errorCode || 'E_ACCOUNT_OFFLINE';
           errorMessage = verified.errorMessage || verified.message || '核验时未登录';
           message = errorMessage;
+        } else if (verified?.status === 'NEEDS_MANUAL' && verified?.errorCode) {
+          status = 'NEEDS_MANUAL';
+          errorCode = verified.errorCode;
+          errorMessage = verified.errorMessage || verified.message || '核验需人工确认';
+          message = errorMessage;
+          resultUrl = verified.resultUrl || resultUrl;
         } else {
           status = 'UNVERIFIED';
           resultUrl = verified?.resultUrl || resultUrl;
-          message =
-            verified?.message ||
-            `发布后核验未确认成功，请人工查看 ${job.platform === 'tiktok' ? 'TikTok Studio' : 'YouTube Studio'}`;
+          const where =
+            job.platform === 'facebook'
+              ? 'Facebook 主页/内容页'
+              : job.platform === 'instagram'
+                ? 'Instagram 主页'
+                : job.platform === 'x'
+                  ? 'X 主页'
+                  : job.platform === 'tiktok'
+                    ? 'TikTok Studio'
+                    : 'YouTube Studio';
+          message = verified?.message || `发布后回读未确认成功，请人工查看 ${where}`;
           errorCode = verified?.errorCode;
           errorMessage = verified?.errorMessage || message;
         }
@@ -457,6 +493,28 @@ export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void>
         status = 'UNVERIFIED';
         message = `发布后核验失败：${reason}，请人工确认`;
         errorMessage = message;
+      }
+    }
+
+    // Phase 2：原生排期必须回读确认“已排期”才算成功；未确认不标成功、不占额度（不伪造）
+    const nativeRequested = Boolean(ctx.nativeSchedule);
+    if (nativeRequested) {
+      const visText = String(visibility || '').toLowerCase();
+      const scheduledOk =
+        scheduleVerified || visText.includes('已排期') || visText.includes('scheduled') || visText.includes('定时发布');
+      if (status === 'SUCCESS') {
+        if (scheduledOk) {
+          scheduleVerified = true;
+          scheduledAt = ctx.publishAt || undefined;
+        } else {
+          status = 'NEEDS_MANUAL';
+          errorCode = 'E_SCHEDULE_NOT_VERIFIED';
+          errorMessage = `原生排期未回读确认（平台状态：${visibility || '未知'}），未计入已排期与额度，请人工核对`;
+          message = errorMessage;
+          scheduleVerified = false;
+        }
+      } else {
+        scheduleVerified = false;
       }
     }
 
@@ -473,11 +531,14 @@ export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void>
     await reportStatus(env, jobId, {
       status,
       progress: status === 'SUCCESS' ? 100 : 90,
-      step: status === 'SUCCESS' ? '发布成功' : '等待处理',
+      step: status === 'SUCCESS' ? (nativeRequested ? '已排期确认' : '发布成功') : '等待处理',
       resultUrl,
       errorCode,
       errorMessage,
       message,
+      visibility,
+      scheduledAt,
+      scheduleVerified,
       leaseId,
     }).catch(() => undefined);
 

@@ -182,8 +182,8 @@ interface PlanTaskItem {
 function normalizeConfig(body: any, now: Date): PlanConfig {
   const timezone = isValidTimeZone(String(body.timezone || '')) ? String(body.timezone) : 'Asia/Shanghai';
   const language = String(body.language || '').trim().toLowerCase();
-  const minPerDay = clampInt(body.minPerDay, 1, 9, 3);
-  const maxPerDay = clampInt(body.maxPerDay, minPerDay, 12, Math.max(minPerDay, 5));
+  const minPerDay = clampInt(body.minPerDay, 1, 9, 2);
+  const maxPerDay = clampInt(body.maxPerDay, minPerDay, 12, Math.max(minPerDay, 4));
   const startDate = /^\d{4}-\d{2}-\d{2}$/.test(String(body.startDate || ''))
     ? String(body.startDate)
     : todayInTz(timezone);
@@ -195,10 +195,10 @@ function normalizeConfig(body: any, now: Date): PlanConfig {
     days: body.days === undefined || body.days === null || body.days === '' ? 0 : clampInt(body.days, 1, 31, 0),
     minPerDay,
     maxPerDay,
-    minGapMinutes: clampInt(body.minGapMinutes, 30, 720, 90),
+    minGapMinutes: clampInt(body.minGapMinutes, 30, 720, 120),
     startTime: /^\d{1,2}:\d{2}$/.test(String(body.startTime || '')) ? String(body.startTime) : '09:00',
-    endTime: /^\d{1,2}:\d{2}$/.test(String(body.endTime || '')) ? String(body.endTime) : '22:30',
-    leadMinutes: clampInt(body.leadMinutes, 0, 720, 90),
+    endTime: /^\d{1,2}:\d{2}$/.test(String(body.endTime || '')) ? String(body.endTime) : '23:30',
+    leadMinutes: clampInt(body.leadMinutes, 0, 720, 10),
     dailyDramas: clampInt(body.dailyDramas, 1, 6, 2),
     assetsPerDrama: clampInt(body.assetsPerDrama, 1, 12, 5),
     copiesPerContent: clampInt(body.copiesPerContent, 1, 12, 2),
@@ -333,7 +333,8 @@ export async function buildPlan(env: Env, ownerId: string, rawBody: any, planIdH
       errors.push({ status: 400, code: 'E_VALIDATION', message: '包含不存在或无权访问的素材' });
     }
   } else {
-    const all = (await env.DB.prepare(`SELECT * FROM contents WHERE owner_id = ? ORDER BY updated_at DESC LIMIT 500`).bind(ownerId).all<any>()).results || [];
+    const allRaw = (await env.DB.prepare(`SELECT * FROM contents WHERE owner_id = ? ORDER BY updated_at DESC LIMIT 500`).bind(ownerId).all<any>()).results || [];
+    const all = allRaw.filter((c: any) => String(c.storage_state || '').toUpperCase() !== 'PURGED' && !c.purged_at);
     let pool = all;
     if (config.language) {
       const matched = all.filter((c) => String(c.language || '').toLowerCase() === config.language);
@@ -740,97 +741,9 @@ export async function handlePlans(
     return json({ ok: true, plans: rows.map((r) => planView(r, counts[r.id] || {})) });
   }
 
-  // POST /api/plans
+  // POST /api/plans —— v1.4：旧向导写接口归档，不再创建计划/任务
   if (parts.length === 2 && method === 'POST') {
-    const body = await readJson<any>(req);
-    const rawIdem = String(body.idempotencyKey || '').trim();
-    const idem = /^[A-Za-z0-9_-]{1,64}$/.test(rawIdem) ? rawIdem : '';
-    const planId = idem ? `plan_${(await sha256Hex(`${ownerId}:idem:${idem}`)).slice(0, 20)}` : newIdSafe('plan');
-    if (idem) {
-      const existing = await env.DB.prepare(`SELECT * FROM plans WHERE id = ? AND owner_id = ?`).bind(planId, ownerId).first<any>();
-      if (existing) {
-        const detail = await planDetail(env, ownerId, existing.id);
-        return json({ ok: true, duplicate: true, ...detail });
-      }
-    }
-    const built = await buildPlan(env, ownerId, body, planId);
-    if (built.errors.length) {
-      const e = built.errors[0];
-      return fail(e.status, e.code, e.message, { errors: built.errors });
-    }
-    const name = String(body.name || '').trim().slice(0, 120) || `${built.summary?.languageLabel || ''}发布计划 ${built.config.startDate}`;
-    const now = nowIso();
-    const configStored = {
-      ...built.config,
-      endDate: built.summary?.endDate,
-      contentIds: built.contents.map((c) => c.id),
-      accountIds: built.accounts.map((a) => a.id),
-    };
-    const statsStored = built.summary || {};
-    await env.DB.prepare(
-      `INSERT INTO plans (id, owner_id, name, language, mode, status, start_date, days, config_json, stats_json, idempotency_key, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?)`
-    )
-      .bind(
-        planId,
-        ownerId,
-        name,
-        built.config.language,
-        built.config.mode,
-        built.config.startDate,
-        Number(built.summary?.days) || 1,
-        JSON.stringify(configStored).slice(0, 20000),
-        JSON.stringify(statsStored).slice(0, 20000),
-        idem || null,
-        now,
-        now
-      )
-      .run();
-
-    // 生成计划项（request_id 幂等键：plan_id|asset_key|account_id|publish_at_utc）
-    const contentById = new Map(built.contents.map((c) => [c.id, c]));
-    const statements: any[] = [];
-    for (const item of built.items) {
-      const content = contentById.get(item.contentId);
-      const assetKey = String(content?.source_ref || content?.id || item.contentId);
-      const requestId = (await sha256Hex(`${planId}|${assetKey}|${item.accountId}|${item.publishAt}`)).slice(0, 24);
-      const itemId = `pi_${requestId.slice(0, 20)}`;
-      const options = { ...item.options, planId, planItemId: itemId, requestId };
-      statements.push(
-        env.DB.prepare(
-          `INSERT OR IGNORE INTO plan_items (id, plan_id, owner_id, content_id, account_id, device_id, platform, language, drama_key,
-           slot_date, publish_at, upload_at, mode, native_schedule, title, options_json, request_id, status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SCHEDULED', ?, ?)`
-        ).bind(
-          itemId,
-          planId,
-          ownerId,
-          item.contentId,
-          item.accountId,
-          item.deviceId,
-          item.platform,
-          item.language || null,
-          item.dramaKey || null,
-          item.slotDate,
-          item.publishAt,
-          item.uploadAt,
-          item.nativeSchedule ? 'native' : 'at_time',
-          item.nativeSchedule ? 1 : 0,
-          item.title,
-          JSON.stringify(options).slice(0, 8000),
-          requestId,
-          now,
-          now
-        )
-      );
-      if (statements.length >= 40) {
-        await env.DB.batch(statements.splice(0, statements.length));
-      }
-    }
-    if (statements.length) await env.DB.batch(statements);
-
-    const detail = await planDetail(env, ownerId, planId);
-    return json({ ok: true, ...detail }, 201);
+    return fail(410, 'E_DEPRECATED', '旧计划创建接口已归档（v1.4），请使用发布会话 /api/sessions 流程');
   }
 
   // 其余需要 planId
@@ -844,44 +757,14 @@ export async function handlePlans(
     return json({ ok: true, ...detail });
   }
 
-  // POST /api/plans/:id/materialize
+  // POST /api/plans/:id/materialize —— v1.4：旧物化写接口归档
   if (parts.length === 4 && parts[3] === 'materialize' && method === 'POST') {
-    const plan = await env.DB.prepare(`SELECT * FROM plans WHERE id = ? AND owner_id = ?`).bind(planId, ownerId).first<any>();
-    if (!plan) return fail(404, 'E_NOT_FOUND', '计划不存在');
-    const res = await materializePlans(env, ownerId);
-    const detail = await planDetail(env, ownerId, planId);
-    return json({ ok: true, materialized: res.materialized, ...detail });
+    return fail(410, 'E_DEPRECATED', '旧计划物化接口已归档（v1.4），请在发布会话中确认并启动');
   }
 
-  // POST /api/plans/:id/cancel
+  // POST /api/plans/:id/cancel —— v1.4：旧取消写接口归档
   if (parts.length === 4 && parts[3] === 'cancel' && method === 'POST') {
-    const plan = await env.DB.prepare(`SELECT * FROM plans WHERE id = ? AND owner_id = ?`).bind(planId, ownerId).first<any>();
-    if (!plan) return fail(404, 'E_NOT_FOUND', '计划不存在');
-    const now = nowIso();
-    const pendingJobs = (await env.DB.prepare(
-      `SELECT id, batch_id FROM jobs WHERE plan_id = ? AND owner_id = ? AND status = 'PENDING'`
-    )
-      .bind(planId, ownerId)
-      .all<any>()).results || [];
-    await env.DB.prepare(
-      `UPDATE jobs SET status = 'CANCELLED', step = '已取消', message = '计划已取消', finished_at = ?, updated_at = ?
-       WHERE plan_id = ? AND owner_id = ? AND status = 'PENDING'`
-    )
-      .bind(now, now, planId, ownerId)
-      .run();
-    await env.DB.prepare(
-      `UPDATE plan_items SET status = 'CANCELLED', updated_at = ? WHERE plan_id = ? AND owner_id = ? AND status IN ('SCHEDULED','MATERIALIZED')`
-    )
-      .bind(now, planId, ownerId)
-      .run();
-    await env.DB.prepare(`UPDATE plans SET status = 'CANCELLED', updated_at = ? WHERE id = ? AND owner_id = ?`)
-      .bind(now, planId, ownerId)
-      .run();
-    for (const batchId of [...new Set(pendingJobs.map((j) => j.batch_id))]) {
-      await refreshBatch(env, batchId);
-    }
-    const detail = await planDetail(env, ownerId, planId);
-    return json({ ok: true, ...detail });
+    return fail(410, 'E_DEPRECATED', '旧计划取消接口已归档（v1.4），请使用 POST /api/sessions/:id/stop');
   }
 
   return fail(404, 'E_NOT_FOUND', '接口不存在');
@@ -889,19 +772,35 @@ export async function handlePlans(
 
 /* ---------- Cron 滚动物化 ---------- */
 
-export async function materializePlans(env: Env, ownerId?: string, horizonMs = 24 * 60 * 60 * 1000): Promise<{ materialized: number; skipped: number }> {
+export async function materializePlans(
+  env: Env,
+  ownerId?: string,
+  horizonMs = 24 * 60 * 60 * 1000,
+  opts: { manual?: boolean } = {}
+): Promise<{ materialized: number; skipped: number; missed: number }> {
   const now = nowIso();
+  const nowMs = Date.now();
   const horizon = addMs(horizonMs);
+  // v1.4 FIX-02：SQL 占位顺序为 upload_at(horizon) → manualFlag → ownerSql（可选），binds 必须同序
   const binds: any[] = [horizon];
   let ownerSql = '';
+  // v1.6：只有 RUNNING 会话的计划可物化；旧版无会话的手工计划仅在 manual 模式下物化；cron 不自动启动任何会话
+  const manualFlag = opts.manual ? 1 : 0;
+  binds.push(manualFlag);
   if (ownerId) {
     ownerSql = 'AND pi.owner_id = ?';
     binds.push(ownerId);
   }
   const items = (await env.DB.prepare(
-    `SELECT pi.*, p.name AS plan_name
+    `SELECT pi.*, p.name AS plan_name, p.session_id AS session_id
      FROM plan_items pi JOIN plans p ON p.id = pi.plan_id
-     WHERE pi.status = 'SCHEDULED' AND p.status = 'ACTIVE' AND pi.upload_at <= ? ${ownerSql}
+     LEFT JOIN publish_sessions ps ON ps.id = p.session_id
+     WHERE pi.status = 'SCHEDULED' AND p.status = 'ACTIVE' AND pi.upload_at <= ?
+       AND (
+         (p.session_id IS NOT NULL AND ps.status = 'RUNNING')
+         OR (p.session_id IS NULL AND ? = 1)
+       )
+       ${ownerSql}
      ORDER BY pi.upload_at ASC, pi.publish_at ASC LIMIT 150`
   )
     .bind(...binds)
@@ -909,17 +808,37 @@ export async function materializePlans(env: Env, ownerId?: string, horizonMs = 2
 
   let materialized = 0;
   let skipped = 0;
+  let missed = 0;
   const touchedBatches = new Set<string>();
   for (const item of items) {
     try {
+      // v1.6：过期超过 15 分钟的任务不补发，标记 MISSED（不再自动补跑）
+      if (!opts.manual && item.session_id && item.publish_at && Date.parse(item.publish_at) < nowMs - 15 * 60 * 1000) {
+        await env.DB.prepare(`UPDATE plan_items SET status = 'MISSED', updated_at = ? WHERE id = ? AND status = 'SCHEDULED'`).bind(now, item.id).run();
+        await env.DB.prepare(
+          `UPDATE schedule_slots SET status = 'RELEASED', error = 'MISSED', updated_at = ? WHERE owner_id = ? AND plan_item_id = ? AND status IN ('PLANNED','RESERVED')`
+        )
+          .bind(now, item.owner_id, item.id)
+          .run()
+          .catch(() => undefined);
+        missed += 1;
+        skipped += 1;
+        continue;
+      }
       const account = await env.DB.prepare(`SELECT * FROM accounts WHERE id = ? AND owner_id = ?`).bind(item.account_id, item.owner_id).first<any>();
       if (!account || !Number(account.enabled) || account.status !== 'ONLINE') {
         skipped += 1;
         continue;
       }
-      const content = await env.DB.prepare(`SELECT id, title FROM contents WHERE id = ? AND owner_id = ?`).bind(item.content_id, item.owner_id).first<any>();
-      if (!content) {
+      const content = await env.DB.prepare(`SELECT id, title, storage_state, purged_at FROM contents WHERE id = ? AND owner_id = ?`).bind(item.content_id, item.owner_id).first<any>();
+      if (!content || String(content.storage_state || '').toUpperCase() === 'PURGED' || content.purged_at) {
         await env.DB.prepare(`UPDATE plan_items SET status = 'FAILED', updated_at = ? WHERE id = ?`).bind(now, item.id).run();
+        await env.DB.prepare(
+          `UPDATE schedule_slots SET status = 'FAILED', error = 'CONTENT_PURGED', updated_at = ? WHERE owner_id = ? AND plan_item_id = ? AND status IN ('PLANNED','RESERVED')`
+        )
+          .bind(now, item.owner_id, item.id)
+          .run()
+          .catch(() => undefined);
         skipped += 1;
         continue;
       }
@@ -961,9 +880,9 @@ export async function materializePlans(env: Env, ownerId?: string, horizonMs = 2
       const traceId = `trc_${(await sha256Hex(`${item.plan_id}:${item.content_id}`)).slice(0, 18)}`;
       await env.DB.prepare(
         `INSERT OR IGNORE INTO jobs (id, owner_id, batch_id, content_id, account_id, device_id, platform, status, progress, step,
-         priority, attempt, max_attempts, not_before, publish_at, plan_id, expected_identity_json, options_json,
+         priority, attempt, max_attempts, not_before, publish_at, plan_id, session_id, expected_identity_json, options_json,
          idempotency_key, trace_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, '等待设备接单', 100, 0, 2, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, '等待设备接单', 100, 0, 2, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
         .bind(
           jobId,
@@ -976,6 +895,7 @@ export async function materializePlans(env: Env, ownerId?: string, horizonMs = 2
           notBefore,
           item.publish_at,
           item.plan_id,
+          item.session_id || null,
           expected,
           item.options_json,
           item.request_id,
@@ -999,5 +919,5 @@ export async function materializePlans(env: Env, ownerId?: string, horizonMs = 2
   for (const batchId of touchedBatches) {
     await refreshBatch(env, batchId).catch(() => undefined);
   }
-  return { materialized, skipped };
+  return { materialized, skipped, missed };
 }

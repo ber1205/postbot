@@ -161,9 +161,9 @@ export async function tiktokPublish(ctx: any): Promise<any> {
         const timer = setTimeout(
           () =>
             finish(() =>
-              reject(Object.assign(new Error('E_VIDEO_FETCH:TIMEOUT'), { code: 'E_VIDEO_FETCH' }))
+              reject(Object.assign(new Error('E_MEDIA_TIMEOUT'), { code: 'E_MEDIA_TIMEOUT' }))
             ),
-          180000
+          300000
         );
         port.onMessage.addListener((msg: any) => {
           if (settled || !msg) return;
@@ -197,7 +197,7 @@ export async function tiktokPublish(ctx: any): Promise<any> {
             reject(Object.assign(new Error('E_VIDEO_FETCH:PORT_CLOSED'), { code: 'E_VIDEO_FETCH' }))
           )
         );
-        port.postMessage({ type: 'FETCH', url });
+        port.postMessage({ type: 'FETCH', url, timeoutMs: 300000, retries: 1 });
       });
     }
     const res = await fetch(url);
