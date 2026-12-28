@@ -569,6 +569,11 @@ export async function runApexPrep(agent, opts = {}) {
     );
     const available = manifestAvailableDramas(catalog, language, category).filter((d) => !usedDramas.has(dramaKeyOf(d.source, d.baseId)));
     const availableKeys = new Set(available.map((d) => dramaKeyOf(d.source, d.baseId)));
+    const promoBlockedKeys = new Set(
+      (Array.isArray(catalog?.dramas) ? catalog.dramas : [])
+        .filter((d) => d.promoOk === false)
+        .map((d) => dramaKeyOf(d.source, d.baseId))
+    );
     const need = Math.max(0, targetDramas - available.length);
     trace[1].ok = true;
     trace[1].skipped = false;
@@ -587,7 +592,7 @@ export async function runApexPrep(agent, opts = {}) {
     const seenBase = new Set();
     for (const item of candidates) {
       const key = dramaKeyOf(item.source, item.base_id);
-      if (availableKeys.has(key) || usedDramas.has(key) || seenBase.has(key)) continue;
+      if (availableKeys.has(key) || usedDramas.has(key) || promoBlockedKeys.has(key) || seenBase.has(key)) continue;
       seenBase.add(key);
       freshCandidates.push(item);
       if (freshCandidates.length >= need) break;
@@ -739,7 +744,7 @@ export async function supplyOverview(agent) {
   for (const code of ['ja', 'ar', 'es', 'th']) {
     const t = themeByKey.get(`${code}-dub`) || {};
     const localDramas = dramas.filter((d) => String(d.lang || '').toLowerCase() === code);
-    const complete = localDramas.filter((d) => Number(d.seriesTotal || d.episodeCount || 0) <= Number(d.episodeCount || 0) && Number(d.missingFiles || 0) === 0);
+    const complete = localDramas.filter((d) => Number(d.seriesTotal || d.episodeCount || 0) <= Number(d.episodeCount || 0) && Number(d.missingFiles || 0) === 0 && d.promoOk !== false);
     out.categories.push({
       code,
       label: labels[code],
