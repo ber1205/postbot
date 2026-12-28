@@ -366,6 +366,10 @@ async function runStepLink(cfg, claimed, allowClaimNew, sessionId, trace, opts, 
         if (claim.link_status === 'error' || claim.link_status === 'no_sub_id') break;
       }
     }
+    if (claim.link_error === 'generic_app_link') {
+      needsUser.push({ dramaKey: entry.key, code: 'E_LINK_GENERIC_APP', message: '仅取得 App/通用链接，不是单剧专属链接；按当前策略不自动下载' });
+      continue;
+    }
     if (claim.link_status === 'ok' && claim.drama_url) {
       entry.claim = claim;
       ready.push(entry);
