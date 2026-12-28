@@ -120,7 +120,7 @@ async function apexApi(cfg, method, pathname, { body, sessionId, timeoutMs = 200
         timeoutMs,
       });
       if (res.status < 500 || attempt === 2) break;
-      await delay(700 * (attempt + 1));
+      await delay(2000 * (attempt + 1));
     }
     if (res.status === 401 && cfg.username && cfg.password) {
       cfg.cookie = '';
@@ -352,8 +352,10 @@ async function runStepClaim(cfg, candidates, existingClaims, allowClaimNew, sess
   return claimed;
 }
 
-async function refreshClaims(cfg, sessionId) {
-  const data = await apexApi(cfg, 'GET', '/api/claims?scope=mine', { sessionId });
+async function refreshClaims(cfg, sessionId, candidates = []) {
+  const baseIds = [...new Set(candidates.map((c) => String(c.base_id || '')).filter(Boolean))].slice(0, 50);
+  const q = baseIds.length ? `&base_ids=${encodeURIComponent(baseIds.join(','))}` : '';
+  const data = await apexApi(cfg, 'GET', `/api/claims?scope=mine${q}`, { sessionId });
   return new Map((Array.isArray(data.items) ? data.items : []).map((c) => [dramaKeyOf(c.source, c.base_id), c]));
 }
 
@@ -372,7 +374,7 @@ async function runStepLink(cfg, claimed, allowClaimNew, sessionId, trace, opts, 
       }
       while (Date.now() < deadline) {
         await delay(Math.max(200, Number(opts.pollMs) || 5000));
-        const fresh = await refreshClaims(cfg, sessionId);
+        const fresh = await refreshClaims(cfg, sessionId, claimed.map((c) => c.item));
         claim = fresh.get(entry.key) || claim;
         if (claim.link_status === 'ok' && claim.drama_url) break;
         if (claim.link_status === 'error' || claim.link_status === 'no_sub_id') break;
@@ -590,6 +592,12 @@ export async function runApexPrep(agent, opts = {}) {
         .filter((d) => d.promoOk === false)
         .map((d) => dramaKeyOf(d.source, d.baseId))
     );
+    const releasedKeys = new Set(Object.keys((agent.store.state && agent.store.state.releasedAssets) || {}));
+    const releasedDramas = new Set(
+      (Array.isArray(catalog?.dramas) ? catalog.dramas : [])
+        .filter((d) => (Array.isArray(d.episodes) ? d.episodes : []).some((ep) => releasedKeys.has(String(ep.assetKey || ep.asset_key || ''))))
+        .map((d) => dramaKeyOf(d.source, d.baseId))
+    );
     const need = Math.max(0, targetDramas - available.length);
     trace[1].ok = true;
     trace[1].skipped = false;
@@ -608,7 +616,7 @@ export async function runApexPrep(agent, opts = {}) {
     const seenBase = new Set();
     for (const item of candidates) {
       const key = dramaKeyOf(item.source, item.base_id);
-      if (availableKeys.has(key) || usedDramas.has(key) || promoBlockedKeys.has(key) || seenBase.has(key)) continue;
+      if (availableKeys.has(key) || usedDramas.has(key) || promoBlockedKeys.has(key) || releasedDramas.has(key) || seenBase.has(key)) continue;
       seenBase.add(key);
       freshCandidates.push(item);
       if (freshCandidates.length >= need) break;
@@ -624,7 +632,7 @@ export async function runApexPrep(agent, opts = {}) {
       publishState(agent, baseState);
       return { ok: false, ...baseState };
     }
-    const existingClaims = await refreshClaims(cfg, sessionId);
+    const existingClaims = await refreshClaims(cfg, sessionId, freshCandidates);
     const claimed = await runStepClaim(cfg, freshCandidates, existingClaims, allowClaimNew, sessionId, trace, needsUser);
 
     // 步骤 4：领链
