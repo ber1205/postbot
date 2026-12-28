@@ -112,12 +112,16 @@ async function apexApi(cfg, method, pathname, { body, sessionId, timeoutMs = 200
   if (body !== undefined) headers['content-type'] = 'application/json';
   let res;
   try {
-    res = await request(`${cfg.baseUrl}${pathname}`, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-      timeoutMs,
-    });
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      res = await request(`${cfg.baseUrl}${pathname}`, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        timeoutMs,
+      });
+      if (res.status < 500 || attempt === 2) break;
+      await delay(700 * (attempt + 1));
+    }
     if (res.status === 401 && cfg.username && cfg.password) {
       cfg.cookie = '';
       headers.cookie = await ensureApexAuth(cfg);
@@ -267,8 +271,11 @@ async function runStepSearch(cfg, language, sessionId, trace, opts = {}) {
   let page = 1;
   while (page <= 8 && items.length < target) {
     const q = new URLSearchParams({ ...categoryQuery(language, opts.category), page: String(page) });
+    if (opts.baseId) q.set('q', String(opts.baseId));
     const data = await apexApi(cfg, 'GET', `/api/assets?${q.toString()}`, { sessionId });
-    const pageItems = Array.isArray(data.items) ? data.items : [];
+    const pageItems = (Array.isArray(data.items) ? data.items : [])
+      .filter((it) => !opts.baseId || String(it.base_id || '') === String(opts.baseId))
+      .filter((it) => !opts.source || String(it.source || '') === String(opts.source));
     if (!pageItems.length) break;
     for (const item of pageItems) {
       const key = `${item.source}:${item.base_id}`;
@@ -279,7 +286,12 @@ async function runStepSearch(cfg, language, sessionId, trace, opts = {}) {
     if (pageItems.length < 24) break;
     page += 1;
   }
-  const usable = items.filter((it) => Number(it.sections_total || 0) > 0 || Number(it.sections_ready || 0) > 0);
+  const usable = items.filter((it) => Number(it.sections_total || 0) > 0 || Number(it.sections_ready || 0) > 0)
+    .filter((it) => {
+      // 已有归属认领但链接未就绪/仅通用 App 链的，不在本轮自动下载。
+      if (!it.link_status) return true;
+      return it.link_status === 'ok' && it.link_error !== 'generic_app_link';
+    });
   usable.sort((a, b) => {
     const ar = Number(a.sections_ready || 0) > 0 ? 0 : 1;
     const br = Number(b.sections_ready || 0) > 0 ? 0 : 1;
@@ -553,7 +565,7 @@ export async function runApexPrep(agent, opts = {}) {
     const actor = await apexWhoAmI(cfg, sessionId);
     assertOwnerMatch(agent, cfg, actor);
     // 步骤 1：查素材（按四类分类筛选）
-    const candidates = await runStepSearch(cfg, language, sessionId, trace, { category, target: targetDramas + 6 });
+    const candidates = await runStepSearch(cfg, language, sessionId, trace, { category, target: targetDramas + 6, baseId: opts.baseId, source: opts.source });
 
     // 步骤 2：判缺剧（本地 handoff manifest 已可用且完整的剧不算缺；已用完/已发布的剧默认跳过）
     const catalog = safeCatalog(agent);
