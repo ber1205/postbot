@@ -5,11 +5,11 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
 const TABS = {
-  workbench: { title: '工作台', subtitle: '今日健康、额度与运行概况' },
-  materials: { title: '素材准备', subtitle: '按语言查看可用素材（READY ≤5 集）与导入' },
-  plan: { title: '发布计划', subtitle: '唯一创建入口：预演 → 确认 → 启动' },
-  quota: { title: '今日额度', subtitle: '今日已发 / 已排 / 剩余额度与加发 1-2 部（来自存量）' },
-  reports: { title: '检查报告', subtitle: '任务记录与发布回读（只读）' },
+  workbench: { title: '工作台', subtitle: '今日健康、四语种产线、额度与运行概况' },
+  materials: { title: '内容供应', subtitle: '四类配音库存 / 链接就绪 / 下载 / 导入 / 发布覆盖' },
+  plan: { title: '发布任务', subtitle: '定时 / 当天 / 余额：预演 → 确认 → 启动' },
+  quota: { title: '余额', subtitle: '历史剩余 / 今日未使用存量 / 账号容量' },
+  reports: { title: '执行', subtitle: '运行 / 待处理 / 结果 / 覆盖 / 清理' },
   system: { title: '系统', subtitle: '设备 / 账号与矩阵 / 平台策略 / 系统健康' },
 };
 
@@ -23,7 +23,9 @@ const STATUS_LABELS = {
   QUEUED: '排队中', ASSIGNED: '已分配', OPENING: '打开中', UPLOADING: '上传中', FILLING: '填写中',
   SUBMITTING: '提交中', VERIFYING: '校验中', SUCCESS: '成功', FAILED: '失败', CANCELLED: '已取消', EXPIRED: '已过期',
   PARTIAL: '部分成功', SCHEDULED: '已排期', PUBLISHED: '已发布', PUBLISHING: '发布中',
-  READY: '就绪', PURGED: '已清理', UPLOADED: '已上传', IMPORTED: '已导入', PENDING: '待处理',
+  READY: '就绪', STALE: '已失效', PURGED: '已清理', UPLOADED: '已上传', IMPORTED: '已导入', PENDING: '待处理',
+  REQUESTED: '待处理', DOWNLOADING: '下载中', LOCAL_READY: '本机可用', PLANNED: '已排期',
+  CLEANUP_PENDING: '待清理', CLEANED: '已清理', BLOCKED: '已阻断',
   OK: '正常', ERROR: '异常', UNKNOWN: '未知', DISABLED: '停用',
 };
 
@@ -51,6 +53,8 @@ const state = {
   localHealth: null,
   storage: null,
   rolling: null,
+  supply: null,
+  supplyCloud: null,
   jobs: null,
   records: null,
   reportTab: 'jobs',
@@ -526,7 +530,7 @@ function healthBannerHtml(checks, withDetails = true) {
 }
 
 function quotaCardHtml(q, compact) {
-  if (!q) return `<div class="panel"><div class="empty">今日额度数据不可用</div></div>`;
+  if (!q) return `<div class="panel"><div class="empty">余额数据不可用</div></div>`;
   const totals = q.totals || {};
   const tz = q.timezone || 'Asia/Shanghai';
   const options = safeArr(q.topupOptions);
@@ -535,12 +539,12 @@ function quotaCardHtml(q, compact) {
   return `<div class="panel">
     <div class="panel-head">
       <div>
-        <h2>今日额度 · ${esc(langLabel(q.language))} · ${esc(q.date || '-')}</h2>
+        <h2>余额 · ${esc(langLabel(q.language))} · ${esc(q.date || '-')}</h2>
         <span class="hint">时区 ${esc(tz)} · 基准 ${baseline} 任务 · 剩余 ${totals.remainingClips ?? 0} 条</span>
       </div>
-      <button type="button" class="btn btn-ghost btn-sm" data-goto="quota">${compact ? '进入今日额度' : '刷新'}</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-goto="plan">${compact ? '余额发布' : '刷新'}</button>
     </div>
-    ${baseline === 0 ? `<div class="warn-item" style="margin-bottom:10px">今天还没有已排计划（基准 0 任务）。加发 1/2 部仅在已有今日计划时可用；请先到「发布计划」创建并启动今天计划。</div>` : ''}
+    ${baseline === 0 ? `<div class="warn-item" style="margin-bottom:10px">今天还没有已排计划（基准 0 任务）。可独立使用「余额发布」消耗今日未使用存量；也可先创建定时/当天计划。</div>` : ''}
     <div class="grid grid-4" style="margin-bottom:12px">
       <div class="kpi ${baseline > 0 ? 'good' : 'warn'}"><div class="kpi-label">今日基准任务</div><div class="kpi-value">${baseline}</div><div class="kpi-sub">已发 ${totals.usedClips ?? totals.usedDramas ?? 0} · 待发 ${totals.pendingClips ?? 0}</div></div>
       <div class="kpi"><div class="kpi-label">已占条数 / 部数</div><div class="kpi-value">${totals.occupiedClips ?? 0} <span class="muted small">/ ${totals.occupiedDramas ?? 0} 部</span></div><div class="kpi-sub">失败 ${totals.failedClips ?? 0} 条</div></div>
@@ -631,7 +635,7 @@ function renderWorkbench() {
     </div>
     <div class="grid grid-3">
       <div class="panel">
-        <div class="panel-head"><div><h2>运行中的会话</h2><span class="hint">RUNNING / PAUSED · 共 ${active.length} 个</span></div><button type="button" class="btn btn-ghost btn-sm" data-goto="plan">发布计划</button></div>
+        <div class="panel-head"><div><h2>运行中的会话</h2><span class="hint">RUNNING / PAUSED · 共 ${active.length} 个</span></div><button type="button" class="btn btn-ghost btn-sm" data-goto="plan">发布任务</button></div>
         ${
           active.length
             ? active.map((s) => `<div class="day-card">
@@ -643,7 +647,7 @@ function renderWorkbench() {
         }
       </div>
       <div class="panel">
-        <div class="panel-head"><div><h2>最近发布回读</h2><span class="hint">来自 /api/publish-records</span></div><button type="button" class="btn btn-ghost btn-sm" data-goto="reports">检查报告</button></div>
+        <div class="panel-head"><div><h2>最近发布回读</h2><span class="hint">来自 /api/publish-records</span></div><button type="button" class="btn btn-ghost btn-sm" data-goto="reports">执行</button></div>
         ${
           records.length
             ? `<div class="scroll-x"><table class="queue-table"><thead><tr><th>时间</th><th>账号</th><th>平台</th><th>状态</th></tr></thead><tbody>
@@ -655,10 +659,10 @@ function renderWorkbench() {
       <div class="panel">
         <div class="panel-head"><div><h2>今日操作指引</h2><span class="hint">前端仅依赖后端真实数据</span></div></div>
         <ol class="small" style="margin:0;padding-left:18px;line-height:1.9">
-          <li><button type="button" class="link-btn" data-goto="materials">素材准备</button>：确认各语种 READY ≤5 集（泰语 5 集版），导入缺失素材。</li>
-          <li><button type="button" class="link-btn" data-goto="plan">发布计划</button>：选择天数/每天剧数/语种 → 只读预演 → 确认并启动。</li>
-          <li><button type="button" class="link-btn" data-goto="quota">今日额度</button>：查看已发/已排/剩余；需要时加发 1/2 部（仅用今日未使用存量）。</li>
-          <li><button type="button" class="link-btn" data-goto="reports">检查报告</button>：查看任务与回读（visibility、scheduleVerified、失败原因）。</li>
+          <li><button type="button" class="link-btn" data-goto="materials">内容供应</button>：看四类配音库存/链接就绪，按缺口补货；不再手工在两个站点间搬运。</li>
+          <li><button type="button" class="link-btn" data-goto="plan">发布任务</button>：定时 / 当天 / 余额三种入口；系统检查内容缺口并可自动补货。</li>
+          <li><button type="button" class="link-btn" data-goto="reports">执行</button>：查看运行、待处理、发布覆盖与清理；异常动作承接 v1.8。</li>
+          <li><button type="button" class="link-btn" data-goto="materials">生产 owner</button>：统一使用 op_001；不再手工 hardlink admin 目录。</li>
         </ol>
         <div class="hint" style="margin-top:8px">运行中会话 ${running.length} 个；扩展要求 ≥ ${esc(state.overview?.health?.minExtensionVersion || '2.2.10')}。</div>
       </div>
@@ -667,12 +671,14 @@ function renderWorkbench() {
 
 /* ================= 素材准备 ================= */
 async function loadMaterials() {
-  const [mr, lh, cat, roll, contents] = await Promise.allSettled([
+  const [mr, lh, cat, roll, contents, sup, supCloud] = await Promise.allSettled([
     api('/api/materials/readiness'),
     safeAgent('/local/health'),
     safeAgent('/local/apex/catalog', 8000),
     safeAgent('/local/rolling/status'),
     api('/api/contents'),
+    safeAgent('/local/apex/supply/overview', 8000),
+    api('/api/supply'),
   ]);
   if (mr.status === 'rejected') throw mr.reason;
   state.materials = mr.value;
@@ -680,6 +686,8 @@ async function loadMaterials() {
   state.catalog = cat.status === 'fulfilled' ? cat.value : null;
   state.rolling = roll.status === 'fulfilled' ? roll.value : null;
   state.contents = contents.status === 'fulfilled' ? contents.value.contents || [] : [];
+  state.supply = sup.status === 'fulfilled' ? sup.value : null;
+  state.supplyCloud = supCloud.status === 'fulfilled' ? supCloud.value : null;
   renderMaterials();
 }
 
@@ -774,7 +782,43 @@ function renderMaterials() {
     })
     .join('');
 
+  const sup = state.supply;
+  const supCats = safeArr(sup?.categories);
+  const cov = safeArr(state.supplyCloud?.coverage);
+  const cleanup = safeArr(state.supplyCloud?.cleanup).slice(0, 10);
+  const supplyHtml = supCats.length
+    ? `<div class="panel" style="margin-bottom:16px">
+        <div class="panel-head">
+          <div><h2>内容供应 · 四类配音</h2><span class="hint">生产 owner ${esc(sup?.productionOwner || 'op_001')} · 库存与链接就绪来自 ApexSlide · 本机/导入来自本地 Agent · 覆盖来自 StreamX</span></div>
+          <div class="chip-row"><button type="button" class="btn btn-ghost btn-sm" data-action="refresh">刷新</button></div>
+        </div>
+        <div class="grid grid-4">
+          ${supCats.map((c) => {
+            const code = String(c.code || '');
+            const coverage = cov.filter((r) => String(r.language || '').toLowerCase() === code).length;
+            const conf = c.confidence === 'platform' ? '<span class="lang-chip warn">平台标签</span>' : '<span class="lang-chip ok">实测</span>';
+            return `<div class="option-card">
+              <div class="chip-row"><strong>${esc(c.label || langLabel(code))}</strong>${conf}</div>
+              <div class="kpi-value" style="margin:6px 0 2px">${esc(c.total ?? 0)} <span class="muted small">部</span></div>
+              <div class="hint">direct ${esc(c.direct ?? 0)} · 可领 ${esc(c.claimable ?? 0)} · App ${esc(c.app ?? 0)}</div>
+              <div class="hint" style="margin-top:5px">本机 ${esc(c.localDramas ?? 0)} 部 / 完整 ${esc(c.completeDramas ?? 0)} 部 / 导入 ${esc(c.importedContents ?? 0)} 条</div>
+              <div class="hint">已发覆盖 ${coverage} 条</div>
+              <div class="chip-row" style="margin-top:7px">
+                <button type="button" class="btn btn-primary btn-sm" data-action="supply-prep" data-cat="${esc(code)}">补货</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-action="supply-catalog" data-cat="${esc(code)}">看素材</button>
+              </div>
+            </div>`;
+          }).join('')}
+        </div>
+        <div class="hint" style="margin-top:8px">“补货”只下载缺口，按整剧下载；默认使用生产 owner，不再需要手工 hardlink。App-only/平台标签是否允许由供应策略控制，当前默认允许并显示标记。</div>
+        <div class="hint" style="margin-top:4px">补货桥：${sup?.prep?.running ? '运行中' : (sup?.prep?.last?.status ? `上次 ${esc(sup.prep.last.status)} · ${esc(sup.prep.last.message || '')}` : '空闲')}${sup?.automationEnabled ? '' : ' · 未授权'}</div>
+        ${cleanup.length ? `<div style="margin-top:10px"><h3>最近清理</h3><div class="scroll-x"><table class="queue-table"><thead><tr><th>时间</th><th>内容</th><th>状态</th><th>原因</th><th>释放</th></tr></thead><tbody>
+          ${cleanup.map((r) => `<tr><td class="small nowrap">${fmtTime(r.createdAt)}</td><td>${esc(r.contentId || r.episodeKey || '-')}</td><td>${badge(r.state)}</td><td>${esc(r.reason || '-')}</td><td>${esc(fmtSize(r.diskFreedBytes))}</td></tr>`).join('')}
+        </tbody></table></div></div>` : ''}
+      </div>`
+    : '';
   content.innerHTML = `
+    ${supplyHtml}
     <div class="panel" style="margin-bottom:16px">
       <div class="panel-head">
         <div><h2>素材下载清单（仅备料，不会发布）</h2><span class="hint">本机 Agent：${lh ? `已连接 v${esc(lh.agentVersion || '-')} · 扩展 ${esc(lh.extension?.version || '未安装')}` : '未连接（导入按钮不可用）'}${cat ? ` · 素材清单 ${safeArr(cat.dramas).length} 部 / ${esc(cat.storageRoot || '')}` : ''}</span></div>
@@ -848,6 +892,15 @@ function currentPlanBody(includeMakeup = false) {
   return body;
 }
 
+function planModeCardsHtml() {
+  const today = state.quota?.date || localTodayShanghai();
+  return `<div class="grid grid-3" style="margin-bottom:14px">
+    <div class="option-card"><div class="chip-row"><strong>定时发布</strong><span class="lang-chip">未来</span></div><div class="hint" style="margin:6px 0">排未来日期/时段。YouTube 可原生；TikTok/IG/FB/X 到点需电脑在线。</div><button type="button" class="btn btn-ghost btn-sm" data-action="plan-mode" data-mode="schedule">用这张任务单</button></div>
+    <div class="option-card"><div class="chip-row"><strong>今天发布</strong><span class="lang-chip ok">尽快</span></div><div class="hint" style="margin:6px 0">使用今天最早空闲时段；不排已经过去的时段。</div><button type="button" class="btn btn-ghost btn-sm" data-action="plan-mode" data-mode="today">设为今天</button></div>
+    <div class="option-card"><div class="chip-row"><strong>余额发布</strong><span class="lang-chip warn">独立</span></div><div class="hint" style="margin:6px 0">使用历史剩余 / 今日未使用存量；不需要先创建今日基准计划。</div><button type="button" class="btn btn-primary btn-sm" data-action="balance-open">打开余额</button></div>
+  </div>`;
+}
+
 function renderPlan() {
   const content = $('#content');
   const data = state.materials;
@@ -857,9 +910,10 @@ function renderPlan() {
     .map((n) => `<option value="${n}" ${Number(f.planDays) === n ? 'selected' : ''}>${n} 天</option>`)
     .join('');
   content.innerHTML = `
+    ${planModeCardsHtml()}
     <div class="panel" style="margin-bottom:16px">
       <div class="panel-head">
-        <div><h2>发布计划参数</h2><span class="hint">唯一创建入口。修改任意参数后必须重新预演；预演只读，不写账本/矩阵/会话。</span></div>
+        <div><h2>发布任务参数</h2><span class="hint">定时 / 当天 / 余额共用一张任务单。修改任意参数后必须重新预演；预演只读。</span></div>
         <button type="button" class="btn btn-ghost btn-sm" data-action="refresh">刷新数据</button>
       </div>
       <div class="form-grid">
@@ -886,7 +940,7 @@ function renderPlan() {
                     </label>`;
                   })
                   .join('')
-              : '<span class="hint">无法读取素材就绪数据，请先到素材准备页刷新</span>'
+              : '<span class="hint">无法读取素材就绪数据，请先到内容供应页刷新</span>'
           }
         </div>
       </div>
@@ -933,7 +987,7 @@ function renderPlanPreviewHtml() {
             <div class="kpi-value">${r.enough ? '满足' : '不足'} <span class="muted small">需求 ${r.required} 部 / 可用 ${r.available} 部</span></div>
             <div class="kpi-sub">每账号每剧至少 ${r.minClipsRequired} 条；可用剧：${safeArr(r.usableDramas).map((d) => esc(d.dramaKey || d)).join('、') || '-'}</div>
             ${r.suggestion ? `<div class="small" style="margin-top:4px;color:#fde68a">${esc(r.suggestion)}</div>` : ''}
-            ${!r.enough ? `<div style="margin-top:6px"><button type="button" class="btn btn-ghost btn-sm" data-goto="${r.available <= 0 ? 'materials' : 'plan'}">${r.available <= 0 ? '去素材准备' : '调整天数/剧数'}</button></div>` : ''}
+            ${!r.enough ? `<div style="margin-top:6px"><button type="button" class="btn btn-primary btn-sm" data-action="supply-prep" data-cat="${esc(r.language || '')}" data-need="${Math.max(1, Number(r.required || 0) - Number(r.available || 0))}">立即补货</button> <button type="button" class="btn btn-ghost btn-sm" data-goto="${r.available <= 0 ? 'materials' : 'plan'}">${r.available <= 0 ? '去内容供应' : '调整天数/剧数'}</button></div>` : ''}
           </div>`
         )
         .join('')}</div>`
@@ -1088,8 +1142,8 @@ function renderPlanSessionHtml() {
       <div class="chip-row">
         ${session.status ? badge(session.status) : ''}
         ${sid && active ? `<button type="button" class="btn btn-ghost btn-sm" data-action="stop-session" data-id="${esc(sid)}">停止会话</button>` : ''}
-        <button type="button" class="btn btn-ghost btn-sm" data-goto="quota">今日额度</button>
-        <button type="button" class="btn btn-ghost btn-sm" data-goto="reports">检查报告</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-goto="plan">余额发布</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-goto="reports">执行</button>
       </div>
     </div>
     ${r.error ? `<div class="blocker" style="margin-bottom:8px"><span class="blocker-code">${esc(r.error.code || 'ERROR')}</span>${esc(r.error.message || '启动失败')}</div>` : ''}
@@ -1145,7 +1199,7 @@ async function loadQuota() {
 function renderQuota(loadError = null) {
   const content = $('#content');
   if (loadError) {
-    content.innerHTML = `<div class="panel"><div class="empty">加载今日额度失败：${esc(loadError.message || '未知错误')}<br/><button type="button" class="btn btn-ghost btn-sm" data-action="refresh" style="margin-top:10px">重试</button></div></div>`;
+    content.innerHTML = `<div class="panel"><div class="empty">加载余额失败：${esc(loadError.message || '未知错误')}<br/><button type="button" class="btn btn-ghost btn-sm" data-action="refresh" style="margin-top:10px">重试</button></div></div>`;
     return;
   }
   const q = state.quota;
@@ -1154,7 +1208,7 @@ function renderQuota(loadError = null) {
   content.innerHTML = `
     <div class="panel" style="margin-bottom:16px">
       <div class="panel-head">
-        <div><h2>今日额度（只读实时计算）</h2><span class="hint">数据来源：GET /api/quota/today?language=…（实时读取 jobs/plan_items/schedule_slots/contents，不依赖旧投影）；运营日 ${esc(q?.date || localTodayShanghai())}（Asia/Shanghai）</span></div>
+        <div><h2>余额（实时计算）</h2><span class="hint">数据来源：GET /api/quota/today?language=…（实时读取 jobs/plan_items/schedule_slots/contents，不依赖旧投影）；运营日 ${esc(q?.date || localTodayShanghai())}（Asia/Shanghai）</span></div>
         <div class="chip-row">
           ${['th', 'ja', 'es', 'ar']
             .map((code) => `<button type="button" class="section-tab ${state.quotaLang === code ? 'active' : ''}" data-action="quota-lang" data-lang="${code}">${esc(langLabel(code))}</button>`)
@@ -1166,7 +1220,7 @@ function renderQuota(loadError = null) {
       ${
         sessions.length
           ? `<div class="ok-note" style="margin-top:8px">当前运行中会话：${sessions.map((s) => `<span class="mono">${esc(s.id)}</span>（${esc(s.name || '')}）`).join('、')} <button type="button" class="link-btn" data-goto="plan">查看计划</button></div>`
-          : `<div class="warn-item" style="margin-top:8px">当前没有运行中的发布会话；今日基准 0 时加发不可用。请先到「发布计划」预演并启动今日计划。</div>`
+          : `<div class="warn-item" style="margin-top:8px">当前没有运行中的发布会话；仍可使用「余额发布」消耗今日未使用存量，无需先创建基准计划。</div>`
       }
     </div>
     ${quotaCardHtml(q, false)}
@@ -1189,13 +1243,15 @@ async function loadReports() {
     api(`/api/publish-records?limit=200${qs}`),
     api('/api/sessions?limit=50'),
     api('/api/batches?limit=20'),
+    api('/api/supply'),
   ]);
-  const [jb, rc, ss, bs] = results;
+  const [jb, rc, ss, bs, sup] = results;
   if (jb.status === 'rejected' && rc.status === 'rejected') throw jb.reason;
   state.jobs = jb.status === 'fulfilled' ? jb.value.jobs || [] : [];
   state.records = rc.status === 'fulfilled' ? rc.value.records || [] : [];
   state.sessions = ss.status === 'fulfilled' ? ss.value.sessions || [] : state.sessions || [];
   state.batches = bs.status === 'fulfilled' ? bs.value.batches || [] : [];
+  state.supplyCloud = sup.status === 'fulfilled' ? sup.value : state.supplyCloud;
   renderReports();
 }
 
@@ -1271,11 +1327,20 @@ function renderReports() {
         .join('')
     : '';
   const batches = safeArr(state.batches);
+  const coverage = safeArr(state.supplyCloud?.coverage).slice(0, 30);
 
   content.innerHTML = `
     <div class="panel" style="margin-bottom:16px">
       <div class="panel-head">
-        <div><h2>检查报告（只读归档）</h2><span class="hint">数据来源：GET /api/jobs、GET /api/publish-records、GET /api/sessions、GET /api/batches；旧批次/旧向导仅保留只读归档，不可再创建。</span></div>
+        <div><h2>发布覆盖</h2><span class="hint">episode × account 的已发布账本；同一集不同账号是覆盖，不是重复。</span></div>
+      </div>
+      ${coverage.length ? `<div class="scroll-x"><table class="queue-table"><thead><tr><th>时间</th><th>内容</th><th>账号</th><th>平台</th><th>状态</th></tr></thead><tbody>
+        ${coverage.map((r) => `<tr><td class="small nowrap">${fmtTime(r.publishedAt)}</td><td>${esc(r.title || r.episodeKey || '-')}<div class="hint mono">${esc(r.episodeKey || '')}</div></td><td>${esc(r.accountLabel || r.accountId || '-')}</td><td>${esc(platformLabel(r.platform))}</td><td>${badge(r.status)}</td></tr>`).join('')}
+      </tbody></table></div>` : '<div class="empty">暂无发布覆盖；完成一次发布后自动记录。</div>'}
+    </div>
+    <div class="panel" style="margin-bottom:16px">
+      <div class="panel-head">
+        <div><h2>执行（运行 / 待处理 / 覆盖）</h2><span class="hint">数据来源：GET /api/jobs、GET /api/publish-records、GET /api/sessions、GET /api/batches；旧批次/旧向导仅保留只读归档，不可再创建。</span></div>
         <div class="chip-row">
           <button type="button" class="section-tab ${tab === 'jobs' ? 'active' : ''}" data-action="report-tab" data-report-tab="jobs">任务记录（${jobs.length}/${safeArr(state.jobs).length}）</button>
           <button type="button" class="section-tab ${tab === 'records' ? 'active' : ''}" data-action="report-tab" data-report-tab="records">发布回读（${records.length}/${safeArr(state.records).length}）</button>
@@ -1620,7 +1685,7 @@ function openStartPlanConfirm() {
     return;
   }
   const f = state.planForm;
-  openModal(`<div class="modal-head"><div><div class="modal-title">确认启动发布计划</div><div class="modal-subtitle">将写入真实计划/任务；启动后按排期自动发布，请确认无误。</div></div><button type="button" class="modal-close" data-close>×</button></div>
+  openModal(`<div class="modal-head"><div><div class="modal-title">确认启动发布任务</div><div class="modal-subtitle">将写入真实计划/任务；启动后按排期自动发布，请确认无误。</div></div><button type="button" class="modal-close" data-close>×</button></div>
     <div class="modal-body">
       <dl class="kv">
         <dt>开始日期</dt><dd>${esc(f.startDate)}</dd>
@@ -1700,6 +1765,30 @@ async function confirmStartPlan() {
   }
 }
 
+/* ================= 余额发布 ================= */
+function openBalanceChooser() {
+  const q = state.quota;
+  if (!q) {
+    toast('余额数据尚未加载，请先刷新发布任务页', 'error');
+    return;
+  }
+  const options = safeArr(q.topupOptions);
+  openModal(`<div class="modal-head"><div><div class="modal-title">余额发布 · ${esc(langLabel(q.language))}</div><div class="modal-subtitle">历史剩余 / 今日未使用存量 / 账号容量；不要求今日基准计划</div></div><button type="button" class="modal-close" data-close>×</button></div>
+    <div class="modal-body">
+      <div class="hint" style="margin-bottom:8px">账号 ${esc(q.accounts?.length ?? 0)} 个 · 可用存量 ${esc(q.stock?.dramaCount ?? 0)} 部 · 今日已占 ${esc(q.totals?.occupiedClips ?? 0)} 条</div>
+      <div class="grid grid-2">
+        ${options.map((opt) => `<div class="option-card ${opt.available ? '' : 'disabled'}">
+          <div class="chip-row"><strong>${esc(opt.label || `每账号加发 ${opt.extraDramas} 部`)}</strong>${opt.available ? '<span class="lang-chip ok">可执行</span>' : '<span class="lang-chip danger">不可用</span>'}</div>
+          <div class="hint" style="margin:5px 0">新增任务 ${esc(opt.totalExtraTasks ?? 0)} 个 / ${esc(opt.totalExtraClips ?? 0)} 条</div>
+          ${safeArr(opt.blockers).length ? `<div class="warn-item">${esc(safeArr(opt.blockers).map((b) => b.message || b.code).join('；'))}</div>` : ''}
+          <button type="button" class="btn ${opt.available ? 'btn-primary' : 'btn-ghost'} btn-sm" data-action="apply-topup" data-choice="${esc(opt.extraDramas)}" ${opt.available ? '' : 'disabled'}>选择</button>
+        </div>`).join('') || '<div class="empty">暂无可用余额方案</div>'}
+      </div>
+      <div class="hint" style="margin-top:8px">余额发布是独立批次：不伪造今日基准，也不移动已有计划。</div>
+    </div>
+    <div class="modal-foot"><button type="button" class="btn btn-ghost" data-close>关闭</button></div>`, true);
+}
+
 /* ================= 今日额度加发 ================= */
 function openTopupConfirm(choice) {
   const q = state.quota;
@@ -1757,7 +1846,8 @@ async function confirmTopup(choice, optionHash) {
       idempotent: Boolean(data.idempotent),
     };
     toast(data.idempotent ? '幂等命中：本次未重复加发' : `已加发 ${choice} 部`, 'success');
-    await loadQuota();
+    if (state.tab === 'plan') await loadPlan();
+    else await loadQuota();
   } catch (error) {
     toast(error.message || '加发失败', 'error');
     if (String(error.code || '').includes('STALE')) {
@@ -1851,7 +1941,7 @@ function renderSessionDetailModal(detail, schedule) {
     <div class="modal-foot">
       <button type="button" class="btn btn-ghost" data-close>关闭</button>
       ${active && session.id ? `<button type="button" class="btn btn-ghost" data-action="stop-session" data-id="${esc(session.id)}">停止会话</button>` : ''}
-      <button type="button" class="btn btn-primary" data-goto="reports">去检查报告</button>
+      <button type="button" class="btn btn-primary" data-goto="reports">去执行</button>
     </div>`;
 }
 
@@ -1860,7 +1950,7 @@ function openStopConfirm(sessionId) {
   openModal(`<div class="modal-head"><div><div class="modal-title">确认停止会话</div><div class="modal-subtitle mono">${esc(sessionId)}</div></div><button type="button" class="modal-close" data-close>×</button></div>
     <div class="modal-body">
       <div class="warn-item">停止后：<strong>等待中</strong>任务将立即取消；<strong>正在上传</strong>的任务会完成当前上传后停止后续，不会中途打断已开始的提交。</div>
-      <div class="hint" style="margin-top:8px">停止不会删除历史记录与检查报告；如需重新发布请重新预演并创建会话。</div>
+      <div class="hint" style="margin-top:8px">停止不会删除历史记录与执行记录；如需重新发布请重新预演并创建会话。</div>
     </div>
     <div class="modal-foot">
       <button type="button" class="btn btn-ghost" data-close>取消</button>
@@ -1986,11 +2076,54 @@ async function refreshLocalOnly() {
   const [lh, st] = await Promise.all([safeAgent('/local/health'), safeAgent('/local/storage/status')]);
   state.localHealth = lh;
   state.storage = st;
-  if (state.tab === 'materials') state.catalog = await safeAgent('/local/apex/catalog', 8000);
+  if (state.tab === 'materials') {
+    state.catalog = await safeAgent('/local/apex/catalog', 8000);
+    state.supply = await safeAgent('/local/apex/supply/overview', 8000);
+    state.supplyCloud = await api('/api/supply').catch(() => state.supplyCloud);
+  }
   if (state.tab === 'workbench') renderWorkbench();
   else if (state.tab === 'system') renderSystem();
   else if (state.tab === 'materials') renderMaterials();
   toast(lh ? '本机数据已刷新' : '本机助手未连接', lh ? 'success' : 'error');
+}
+
+async function startSupplyPrep(category, defaultCount = 1) {
+  const cat = String(category || '').toLowerCase();
+  const label = langLabel(cat);
+  const raw = window.prompt(`给${label}线补多少部？（建议 1–5 部，按整剧下载，最多 50 部）`, String(Math.max(1, Number(defaultCount) || 1)));
+  if (raw === null) return;
+  const dramas = Math.max(1, Math.min(50, Math.trunc(Number(raw) || 1)));
+  toast(`正在为${label}补 ${dramas} 部（生产 owner op_001）…`, '');
+  const result = await agentFetch('/local/apex/supply/prep', {
+    method: 'POST',
+    body: {
+      category: cat,
+      language: cat,
+      dramas,
+      sectionsPerDrama: 0,
+      allowClaimNew: true,
+      maxImport: 200,
+    },
+  }, 30000);
+  toast(result.started ? `已提交补货：${label} ${dramas} 部` : (result.state?.message || '补货任务已在运行'), result.started ? 'success' : '');
+  if (state.tab === 'materials') await loadMaterials();
+  else await loadTab(state.tab);
+}
+
+async function showSupplyCatalog(category) {
+  const cat = String(category || '').toLowerCase();
+  openModal(`<div class="modal-head"><div><div class="modal-title">${esc(langLabel(cat))} · 可下载素材</div><div class="modal-subtitle">ApexSlide 目录（只读）</div></div><button type="button" class="modal-close" data-close>×</button></div><div class="modal-body"><div class="empty">正在读取…</div></div>`, true);
+  try {
+    const data = await agentFetch(`/local/apex/supply/catalog?category=${encodeURIComponent(cat)}&page=1`, {}, 20000);
+    const items = safeArr(data.items);
+    openModal(`<div class="modal-head"><div><div class="modal-title">${esc(langLabel(cat))} · 可下载素材</div><div class="modal-subtitle">共 ${esc(data.total ?? items.length)} 部 · 第 ${esc(data.page || 1)} 页</div></div><button type="button" class="modal-close" data-close>×</button></div>
+      <div class="modal-body"><div class="scroll-x"><table class="queue-table"><thead><tr><th>剧名</th><th>平台</th><th>源</th><th>分集</th></tr></thead><tbody>
+      ${items.map((it) => `<tr><td><strong>${esc(it.name || it.name_cn || it.base_id)}</strong><div class="hint">${esc(it.base_id || '')}</div></td><td>${esc(it.source || '')}</td><td>${esc(it.lang || '')}</td><td>${esc(it.sections_total ?? it.sections_ready ?? '-')}</td></tr>`).join('') || '<tr><td colspan="4"><div class="empty">暂无</div></td></tr>'}
+      </tbody></table></div></div>
+      <div class="modal-foot"><button type="button" class="btn btn-ghost" data-close>关闭</button></div>`, true);
+  } catch (error) {
+    openModal(`<div class="modal-head"><div class="modal-title">读取失败</div></div><div class="modal-body"><div class="empty">${esc(error.message || '未知错误')}</div></div>`, true);
+  }
 }
 
 /* ================= 动作与事件 ================= */
@@ -2026,9 +2159,25 @@ async function handleAction(action, ds, el) {
         state.topupChoice = 0;
         state.lastTopup = null;
         const contentQ = $('#content');
-        if (contentQ) contentQ.innerHTML = '<div class="empty">正在加载今日额度…</div>';
+        if (contentQ) contentQ.innerHTML = '<div class="empty">正在加载余额…</div>';
         await loadQuota();
         return;
+      case 'balance-open':
+        openBalanceChooser();
+        return;
+      case 'plan-mode': {
+        const mode = String(ds.mode || 'schedule');
+        if (mode === 'today') {
+          state.planForm.startDate = state.quota?.date || localTodayShanghai();
+          state.planForm.planDays = 1;
+          state.planSeq = (state.planSeq || 0) + 1;
+          renderPlan();
+          toast('已设为今天发布（使用今天最早空闲时段）', 'success');
+        } else {
+          toast('当前任务单按未来定时处理；可在参数区选择开始日期', '');
+        }
+        return;
+      }
       case 'apply-topup':
         openTopupConfirm(Number(ds.choice));
         return;
@@ -2040,6 +2189,12 @@ async function handleAction(action, ds, el) {
         return;
       case 'materials-import-drama':
         await importMaterialKeys(ds.lang, ds.drama, `${langLabel(ds.lang)} ${ds.drama}`);
+        return;
+      case 'supply-prep':
+        await startSupplyPrep(ds.cat, ds.need);
+        return;
+      case 'supply-catalog':
+        await showSupplyCatalog(ds.cat);
         return;
       case 'open-session':
         await openSessionDetail(ds.id);
@@ -2202,13 +2357,13 @@ function bindGlobalEvents() {
   const help = $('#help-btn');
   if (help) {
     help.addEventListener('click', () => {
-      openModal(`<div class="modal-head"><div><div class="modal-title">操作流程（v1.4）</div><div class="modal-subtitle">素材准备 → 发布计划预演/启动 → 今日额度 → 检查报告</div></div><button type="button" class="modal-close" data-close>×</button></div>
+      openModal(`<div class="modal-head"><div><div class="modal-title">操作流程（v1.9）</div><div class="modal-subtitle">内容供应 → 发布任务（定时/当天/余额）→ 执行 → 系统</div></div><button type="button" class="modal-close" data-close>×</button></div>
         <div class="modal-body"><ol class="small" style="margin:0;padding-left:18px;line-height:2">
-          <li>素材准备：只做导入/下载与 READY 检查，不设每日剧数/每剧素材数。</li>
-          <li>发布计划：设置开始日期、天数、每天每语种剧数、语种 → 只读预演 → 查看阻断/日计划/任务数 → 确认启动。</li>
-          <li>今日额度：实时查看每账号已占/剩余/空闲时段；加发 1/2 部仅使用今日未使用存量。</li>
-          <li>检查报告：筛选会话/日期/语种/平台/账号/状态，查看回读字段与失败原因。</li>
-          <li>系统：设备、账号矩阵（31 席位）对账、FB 目标校验、平台策略与 cron/扩展健康。</li>
+          <li>内容供应：四类配音库存/链接就绪/本机/导入/覆盖；按缺口补货，不再手工搬运。</li>
+          <li>发布任务：定时 / 当天 / 余额三种入口；预演、审阅、启动；缺口可自动补货。</li>
+          <li>执行：运行、待处理、发布覆盖、清理；异常动作由服务端动作描述符驱动。</li>
+          <li>系统：设备、账号矩阵、FB 目标、平台策略、生产 owner、存储与 cron/扩展健康。</li>
+          <li>生产 owner 统一 op_001；admin 仅内部；不再手工 hardlink。</li>
         </ol></div>
         <div class="modal-foot"><button type="button" class="btn btn-primary" data-close>知道了</button></div>`, true);
     });

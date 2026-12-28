@@ -10,6 +10,14 @@ import { computeReconcile, getMatrixView, seedMatrix } from './account-matrix';
 import { handleMaterials, handleQuota, handleSessions } from './sessions';
 import { handlePlatformPolicy } from './schedule';
 import {
+  createSupplyOrder,
+  listCleanupLedger,
+  listPublishCoverage,
+  listSupplyOrders,
+  recordCleanupLedger,
+  supplyOrderView,
+} from './supply';
+import {
   addMs,
   clampInt,
   fail,
@@ -225,6 +233,69 @@ export async function handleConsoleApi(
 
   if (resource === 'plans') {
     return handlePlans(req, env, url, parts, user);
+  }
+
+  if (resource === 'supply') {
+    if (parts.length === 2 && method === 'GET') {
+      const [orders, coverage, cleanup] = await Promise.all([
+        listSupplyOrders(env, ownerId, 50),
+        listPublishCoverage(env, ownerId, { limit: 1000 }),
+        listCleanupLedger(env, ownerId, 200),
+      ]);
+      const devices = (await env.DB.prepare(`SELECT * FROM devices WHERE owner_id = ? ORDER BY last_seen_at DESC LIMIT 1`)
+        .bind(ownerId)
+        .all<any>()).results || [];
+      return json({
+        ok: true,
+        orders,
+        coverage,
+        cleanup,
+        device: devices[0] ? deviceView(devices[0]) : null,
+        policies: {
+          productionOwner: 'op_001',
+          allowAppOnly: true,
+          allowPlatform: true,
+          cleanupGraceMs: 180000,
+          failedRetentionMs: 259200000,
+        },
+      });
+    }
+    if (parts.length === 3 && parts[2] === 'orders' && method === 'POST') {
+      const body = await readJson<any>(req).catch(() => ({}));
+      const device = await env.DB.prepare(`SELECT id FROM devices WHERE owner_id = ? ORDER BY last_seen_at DESC LIMIT 1`)
+        .bind(ownerId)
+        .first<any>()
+        .catch(() => null);
+      const res = await createSupplyOrder(env, ownerId, body, device?.id || '');
+      if (res?.error) return fail(res.error.status, res.error.code, res.error.message, res.error.details);
+      return json(res, res.idempotent ? 200 : 201);
+    }
+    if (parts.length === 4 && parts[2] === 'orders' && method === 'GET') {
+      const row = await env.DB.prepare(`SELECT * FROM supply_orders WHERE id = ? AND owner_id = ?`)
+        .bind(parts[3], ownerId)
+        .first<any>();
+      if (!row) return fail(404, 'E_NOT_FOUND', '供应订单不存在');
+      return json({ ok: true, order: supplyOrderView(row) });
+    }
+  }
+
+  if (resource === 'coverage' && method === 'GET') {
+    const language = String(url.searchParams.get('language') || '').toLowerCase();
+    const rows = await listPublishCoverage(env, ownerId, { language, limit: 2000 });
+    return json({ ok: true, coverage: rows });
+  }
+
+  if (resource === 'cleanup') {
+    if (method === 'GET') {
+      const rows = await listCleanupLedger(env, ownerId, 300);
+      return json({ ok: true, cleanup: rows });
+    }
+    if (method === 'POST' && parts.length === 2) {
+      const body = await readJson<any>(req).catch(() => ({}));
+      const res = await recordCleanupLedger(env, ownerId, body);
+      if (res?.error) return fail(res.error.status, res.error.code, res.error.message);
+      return json(res, 201);
+    }
   }
 
   if (resource === 'ws') {

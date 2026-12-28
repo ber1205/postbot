@@ -37,6 +37,8 @@ const TERMINAL_JOB_STATUSES = ['SUCCESS', 'FAILED', 'NEEDS_MANUAL', 'NEEDS_LOGIN
 const ENDED_BIND_STATUSES = ['CANCELLED', 'EXPIRED', 'FAILED'];
 const EVIDENCE_MIMES = ['image/jpeg', 'image/png', 'image/webp'];
 const EVIDENCE_MAX_BYTES = 80 * 1024;
+// 任务跟踪超过该时长仍未收到终态，视为失联（云端租约 25 分钟），强制释放并发闸门
+const JOB_TRACKER_STALE_MS = 45 * 60 * 1000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -53,6 +55,7 @@ export class Agent {
     this.stopping = false;
     this.loopsStarted = false;
     this.syncBusy = false;
+    this.inFlightDispatches = 0;
     this.logFile = path.join(this.store.logsDir, 'agent.log');
   }
 
@@ -251,6 +254,11 @@ export class Agent {
         await sleep(2000);
         continue;
       }
+      // P1 串行化：发布/检测/绑定同一时刻只处理一个，避免并发启动多个 Chrome 压垮本机内存
+      if (this.hasActiveWork()) {
+        await sleep(1500);
+        continue;
+      }
       try {
         const res = await this.cloud.sync(this.syncInfo(), 40000);
         if (this._cloudOffline) {
@@ -283,6 +291,29 @@ export class Agent {
         }
         await sleep(Math.min(30000, 5000 + this._offlineStreak * 1000));
       }
+    }
+  }
+
+  hasActiveWork() {
+    if (Number(this.inFlightDispatches || 0) > 0) return true;
+    const now = Date.now();
+    for (const tracker of this.jobTrackers.values()) {
+      if (now - Number(tracker.startedAt || 0) < JOB_TRACKER_STALE_MS) return true;
+    }
+    const envs = Object.values(this.store.state.envs || {});
+    return envs.some((e) => Boolean(e.activeBind) || Boolean(e.pendingCheck));
+  }
+
+  reapStaleTrackers() {
+    const now = Date.now();
+    for (const [jobId, tracker] of [...this.jobTrackers.entries()]) {
+      if (now - Number(tracker.startedAt || 0) <= JOB_TRACKER_STALE_MS) continue;
+      this.jobTrackers.delete(jobId);
+      const rt = this.envs.getRuntime(tracker.envId);
+      if (rt && rt.activeJobs && typeof rt.activeJobs.has === 'function' && rt.activeJobs.has(jobId)) {
+        this.envs.markJobDone(tracker.envId, jobId);
+      }
+      this.log(`清理超时的任务跟踪：${jobId}（超过 ${Math.round(JOB_TRACKER_STALE_MS / 60000)} 分钟未结束，已释放并发闸门）`);
     }
   }
 
@@ -327,6 +358,11 @@ export class Agent {
       } catch (error) {
         this.log(`每日自检异常：${error?.message || error}`);
       }
+      try {
+        this.reapStaleTrackers();
+      } catch (error) {
+        this.log(`任务跟踪清理异常：${error?.message || error}`);
+      }
     }
   }
 
@@ -354,18 +390,24 @@ export class Agent {
   dispatch(task) {
     if (!task || this.stopping) return;
     const kind = task.kind;
+    this.inFlightDispatches = Number(this.inFlightDispatches || 0) + 1;
+    const release = () => {
+      this.inFlightDispatches = Math.max(0, Number(this.inFlightDispatches || 0) - 1);
+    };
     if (kind === 'BIND') {
-      this.dispatchBind(task.bindSession).catch((error) =>
-        this.log(`处理绑定任务失败：${error?.message || error}`)
-      );
+      this.dispatchBind(task.bindSession)
+        .catch((error) => this.log(`处理绑定任务失败：${error?.message || error}`))
+        .finally(release);
     } else if (kind === 'CHECK') {
-      this.dispatchCheck(task.check).catch((error) =>
-        this.log(`处理检测任务失败：${error?.message || error}`)
-      );
+      this.dispatchCheck(task.check)
+        .catch((error) => this.log(`处理检测任务失败：${error?.message || error}`))
+        .finally(release);
     } else if (kind === 'JOB') {
-      this.dispatchJob(task.job).catch((error) =>
-        this.log(`处理发布任务失败：${error?.stack || error?.message || error}`)
-      );
+      this.dispatchJob(task.job)
+        .catch((error) => this.log(`处理发布任务失败：${error?.stack || error?.message || error}`))
+        .finally(release);
+    } else {
+      release();
     }
   }
 
@@ -880,6 +922,13 @@ export class Agent {
     } catch (error) {
       if (error instanceof CloudError && error.status >= 400 && error.status < 500) {
         this.log(`任务 ${jobId} 状态上报被拒绝（${status}）：${error.code || error.status} ${error.message}`);
+        // 云端已不认这条任务（如已判 NEEDS_MANUAL/结束）：本地必须结束跟踪并释放，避免占住并发闸门
+        if (tracker && TERMINAL_JOB_STATUSES.includes(status)) {
+          this.envs.markJobDone(tracker.envId || env.envId, jobId);
+          this.jobTrackers.delete(jobId);
+          this.store.save();
+          this.log(`任务 ${jobId} 云端已终结，本地结束跟踪并释放环境`);
+        }
         return { ok: false, code: error.code || 'E_CONFLICT', message: error.message };
       }
       throw error;
@@ -1050,6 +1099,11 @@ export class Agent {
     if (env.pendingCheck === checkId) env.pendingCheck = null;
     this.envs.touch(env);
     this.log(`账号检测结果 ${checkId}：${body.status}`);
+    // P1：检测结束立即释放该环境的 Chrome，避免批量检测时几十个 Chrome 同时驻留吃光内存
+    const rt = this.envs.getRuntime(env.envId);
+    if (!env.activeBind && (!rt || rt.activeJobs.size === 0)) {
+      this.envs.closeEnv(env.envId, 'check-done');
+    }
     return res || { ok: true };
   }
 

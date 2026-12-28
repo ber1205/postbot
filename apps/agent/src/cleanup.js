@@ -492,6 +492,7 @@ async function purgeLocalContent(agent, contentId, info) {
       writeJsonAtomicSync(releaseFile, {
         schema: 'apexslide.handoff.release.v1',
         asset_key: assetKey,
+        owner_sub_id: content.ownerSubId || '',
         content_id: contentId,
         drama_key: content.dramaKey || '',
         language: content.language || '',
@@ -549,6 +550,7 @@ export function consumeAcks(agent, nowMs = Date.now()) {
     const unlinked = Number(ack.unlinked_bytes) || 0;
     released[key] = {
       assetKey: key,
+      ownerSubId: String(ack.owner_sub_id || ''),
       contentId: String(ack.content_id || ''),
       status: String(ack.status || ''),
       releaseStatus: String(ack.release_status || ''),

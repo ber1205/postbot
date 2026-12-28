@@ -53,7 +53,7 @@ export async function buildMaterialsReadiness(env: Env, ownerId: string, opts?: 
 
   const rows =
     (await env.DB.prepare(
-      `SELECT id, title, description, filename, drama_key, source_ref, language, storage_state, purged_at, attribution_ready, created_at
+      `SELECT id, title, description, filename, drama_key, source_ref, source, language, storage_state, purged_at, attribution_ready, dub_source, owner_sub_id, created_at
        FROM contents WHERE owner_id = ? ORDER BY created_at ASC, id ASC LIMIT 6000`
     )
       .bind(ownerId)
@@ -69,12 +69,16 @@ export async function buildMaterialsReadiness(env: Env, ownerId: string, opts?: 
     const state = String(row.storage_state ?? '').toUpperCase();
     const isPurged = state === 'PURGED' || !!row.purged_at;
     const isReady = !isPurged && (!state || state === 'READY');
+    const attributionReady = row.attribution_ready !== 0 && row.attribution_ready !== false;
+    const dubOk = !['ja', 'es', 'ar'].includes(lang) || String(row.dub_source || '').toLowerCase() === 'verified';
+    const ownerOk = String(row.source || '').toLowerCase() !== 'apexslide' || !row.owner_sub_id || String(row.owner_sub_id) === 'op_001';
+    const usable = isReady && attributionReady && dubOk && ownerOk;
     if (isPurged) purgedTotal += 1;
-    else if (!isReady) nonReadyTotal += 1;
-    if (isReady) readyTotal += 1;
+    else if (!usable) nonReadyTotal += 1;
+    if (usable) readyTotal += 1;
     if (!LANGS.includes(lang)) continue;
     const hasGroup = !!row.drama_key || !!row.source_ref;
-    if (!hasGroup && isReady) {
+    if (!hasGroup && usable) {
       ungrouped.push({
         contentId: String(row.id),
         title: String(row.title || ''),
@@ -95,7 +99,7 @@ export async function buildMaterialsReadiness(env: Env, ownerId: string, opts?: 
       };
       dramasByLang[lang].set(dramaKey, drama);
     }
-    if (isReady) {
+    if (usable) {
       drama.readyContents.push({
         contentId: String(row.id),
         title: String(row.title || ''),

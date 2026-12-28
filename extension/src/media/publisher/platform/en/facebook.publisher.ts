@@ -124,15 +124,72 @@ export async function facebookPublish(ctx: any): Promise<any> {
     await sleep(400);
     log(`已填写正文，长度 ${value.length}`);
   };
+  const fetchViaBackground = (url: string): Promise<Blob> => {
+    const ext = (globalThis as any).chrome;
+    return new Promise<Blob>((resolve, reject) => {
+      const port = ext.runtime.connect({ name: 'streamx-media' });
+      const parts: Uint8Array[] = [];
+      let total = 0;
+      let settled = false;
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          port.disconnect();
+        } catch {
+          /* ignore */
+        }
+        fn();
+      };
+      const timer = setTimeout(
+        () => finish(() => reject(Object.assign(new Error('E_MEDIA_TIMEOUT'), { code: 'E_MEDIA_TIMEOUT' }))),
+        300000
+      );
+      port.onMessage.addListener((msg: any) => {
+        if (settled || !msg) return;
+        if (msg.type === 'CHUNK') {
+          const bin = atob(msg.data);
+          const arr = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i += 1) arr[i] = bin.charCodeAt(i);
+          parts.push(arr);
+          total += arr.length;
+        } else if (msg.type === 'DONE') {
+          finish(() => {
+            const out = new Uint8Array(total);
+            let off = 0;
+            for (const p of parts) {
+              out.set(p, off);
+              off += p.length;
+            }
+            resolve(new Blob([out], { type: 'video/mp4' }));
+          });
+        } else if (msg.type === 'ERROR') {
+          finish(() => reject(Object.assign(new Error(msg.message || 'E_VIDEO_FETCH'), { code: 'E_VIDEO_FETCH' })));
+        }
+      });
+      port.onDisconnect.addListener(() =>
+        finish(() => reject(Object.assign(new Error('E_VIDEO_FETCH:PORT_CLOSED'), { code: 'E_VIDEO_FETCH' })))
+      );
+      port.postMessage({ type: 'FETCH', url, timeoutMs: 300000, retries: 1 });
+    });
+  };
   const toFile = async (url: string, name: string, type: string) => {
     let lastError: any = null;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 300000);
       try {
-        const res = await fetch(url, { signal: controller.signal });
-        if (!res.ok) throw Object.assign(new Error(`E_VIDEO_FETCH:${res.status}`), { code: 'E_VIDEO_FETCH' });
-        const blob = await res.blob();
+        let blob: Blob;
+        const ext = (globalThis as any).chrome;
+        if (ext?.runtime?.connect) {
+          // 通过扩展后台代取视频，避免 Facebook 页面 CSP/混合内容阻止本地媒体请求
+          blob = await fetchViaBackground(url);
+        } else {
+          const res = await fetch(url, { signal: controller.signal });
+          if (!res.ok) throw Object.assign(new Error(`E_VIDEO_FETCH:${res.status}`), { code: 'E_VIDEO_FETCH' });
+          blob = await res.blob();
+        }
         clearTimeout(timer);
         return new File([blob], name, { type: blob.type || type });
       } catch (error: any) {

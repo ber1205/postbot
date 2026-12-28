@@ -266,23 +266,31 @@ export function allocateForSeats(state: AllocationState, seatsIn: AllocationSeat
   for (const acc of accounts) {
     const { accountId, cpa } = acc;
     const chosen: number[] = [];
+    // v1.9：同一账号已成功发布过的内容默认硬跳过，避免重复投放；
+    // 如需重发，必须走显式重发流程，而不是依赖调度器的软偏好。
+    const candidates = Array.from({ length: n }, (_, i) => i).filter(
+      (i) => !state.recentHas || !state.recentHas(accountId, state.contents[i].id)
+    );
+    const pairN = candidates.length;
     if (cpa === 1) {
-      let best = 0;
+      let best = -1;
       let bestKey: number[] | null = null;
-      for (let i = 0; i < n; i += 1) {
+      for (const i of candidates) {
         const key = [state.counts[i], allocRecent(state, accountId, i), allocRotatedRank(state, i)];
         if (!bestKey || cmpTuple(key, bestKey) < 0) {
           bestKey = key;
           best = i;
         }
       }
-      chosen.push(best);
-    } else if (cpa === 2 && n >= 2) {
-      const hasUnusedPair = state.usedPairs.size < (n * (n - 1)) / 2;
+      if (best >= 0) chosen.push(best);
+    } else if (cpa === 2 && pairN >= 2) {
+      const hasUnusedPair = state.usedPairs.size < (pairN * (pairN - 1)) / 2;
       let bestPair: [number, number] | null = null;
       let bestKey: number[] | null = null;
-      for (let i = 0; i < n; i += 1) {
-        for (let j = i + 1; j < n; j += 1) {
+      for (let ci = 0; ci < pairN; ci += 1) {
+        for (let cj = ci + 1; cj < pairN; cj += 1) {
+          const i = candidates[ci];
+          const j = candidates[cj];
           const pairKey = `${i}-${j}`;
           const used = state.usedPairs.has(pairKey);
           if (used && hasUnusedPair) continue;
@@ -302,13 +310,13 @@ export function allocateForSeats(state: AllocationState, seatsIn: AllocationSeat
       }
       if (bestPair) chosen.push(bestPair[0], bestPair[1]);
     } else {
-      // 通用 cpa（>2 或 n<cpa）：逐个选最少使用且账号内不重复
+      // 通用 cpa（>2 或候选不足）：逐个选最少使用且账号内不重复
       const taken = new Set<number>();
-      const take = Math.min(cpa, n);
+      const take = Math.min(cpa, candidates.length);
       for (let k = 0; k < take; k += 1) {
         let best = -1;
         let bestKey: number[] | null = null;
-        for (let i = 0; i < n; i += 1) {
+        for (const i of candidates) {
           if (taken.has(i)) continue;
           const key = [state.counts[i], allocRecent(state, accountId, i), allocRotatedRank(state, i)];
           if (!bestKey || cmpTuple(key, bestKey) < 0) {
@@ -471,7 +479,7 @@ export function scheduleSessionV16(input: SchedulerInput): any {
     for (const s of boundSeats) uniqueAccountIds.add(String(s.accountId));
     const perDramaMatrix = seatsAll.reduce((sum, s) => sum + (Number(s.clipsPerDrama) || 2), 0);
     const perDramaBound = boundSeats.reduce((sum, s) => sum + (Number(s.clipsPerDrama) || 2), 0);
-    const minClipsRequired = boundSeats.length ? Math.max(...boundSeats.map((s) => Number(s.clipsPerDrama) || 2)) : 1;
+    const minClipsRequired = Math.max(String(lang.code || '').toLowerCase() === 'th' ? 5 : 2, boundSeats.length ? Math.max(...boundSeats.map((s) => Number(s.clipsPerDrama) || 2)) : 1);
     const usable = (lang.dramas || []).filter((d) => Array.isArray(d.contents) && d.contents.length >= minClipsRequired);
     const take = Math.max(0, Math.min(Number(lang.requestedDramas) || 0, usable.length));
     const queue = usable.slice(0, take);

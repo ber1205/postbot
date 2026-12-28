@@ -489,6 +489,93 @@ CREATE TABLE IF NOT EXISTS cron_runs (
   duration_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_cron_runs_started ON cron_runs(started_at);
+
+CREATE TABLE IF NOT EXISTS supply_orders (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  device_id TEXT,
+  language TEXT NOT NULL,
+  category TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'auto',
+  target_count INTEGER NOT NULL DEFAULT 0,
+  target_days INTEGER NOT NULL DEFAULT 1,
+  target_accounts_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'REQUESTED',
+  budget_json TEXT NOT NULL DEFAULT '{}',
+  idempotency_key TEXT NOT NULL,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(owner_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_supply_orders_owner ON supply_orders(owner_id, created_at);
+
+CREATE TABLE IF NOT EXISTS supply_items (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  order_id TEXT NOT NULL,
+  episode_key TEXT NOT NULL,
+  asset_key TEXT,
+  drama_key TEXT,
+  series_no INTEGER,
+  status TEXT NOT NULL DEFAULT 'REQUESTED',
+  apex_job_id TEXT,
+  content_id TEXT,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(owner_id, order_id, episode_key)
+);
+CREATE INDEX IF NOT EXISTS idx_supply_items_order ON supply_items(order_id, status);
+
+CREATE TABLE IF NOT EXISTS content_cycles (
+  owner_id TEXT NOT NULL,
+  episode_key TEXT NOT NULL,
+  asset_key TEXT,
+  language TEXT,
+  category TEXT,
+  download_state TEXT NOT NULL DEFAULT 'REQUESTED',
+  local_state TEXT NOT NULL DEFAULT 'UNKNOWN',
+  content_id TEXT,
+  cleanup_state TEXT NOT NULL DEFAULT 'NONE',
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(owner_id, episode_key)
+);
+CREATE INDEX IF NOT EXISTS idx_content_cycles_content ON content_cycles(owner_id, content_id);
+
+CREATE TABLE IF NOT EXISTS publish_coverage (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  episode_key TEXT NOT NULL,
+  content_id TEXT,
+  account_id TEXT NOT NULL,
+  platform TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'PUBLISHED',
+  job_id TEXT,
+  result_url TEXT,
+  published_at TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'publisher',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(owner_id, episode_key, account_id)
+);
+CREATE INDEX IF NOT EXISTS idx_publish_coverage_owner ON publish_coverage(owner_id, episode_key);
+
+CREATE TABLE IF NOT EXISTS cleanup_ledger (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  content_id TEXT,
+  episode_key TEXT,
+  asset_key TEXT,
+  state TEXT NOT NULL DEFAULT 'PENDING',
+  reason TEXT,
+  target_accounts_json TEXT NOT NULL DEFAULT '[]',
+  ack_json TEXT,
+  disk_freed_bytes INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cleanup_ledger_owner ON cleanup_ledger(owner_id, created_at);
 `;
 
 // 注意：不能缓存跨请求的 Promise（Workers 会报“promise created by a request that has since ended”），

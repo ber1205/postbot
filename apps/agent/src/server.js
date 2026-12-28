@@ -4,8 +4,8 @@ import nodePath from 'node:path';
 import { APP_NAME, AGENT_VERSION, EXTENSION_WAIT_CAP_MS, PLATFORM_LOGIN_URLS } from './constants.js';
 import { renderBootstrapPage, renderLocalPage } from './ui.js';
 import { contentPublicView, coverFileFor, removeLocalContent, saveUploadedContent, serveMedia, uploadRelay, cleanupRelay } from './media.js';
-import { importApexAssets, listApexCatalog } from './apex.js';
-import { apexAutomationStatus, startApexPrep } from './apexClient.js';
+import { importApexAssets, listApexCatalog, syncApexContents } from './apex.js';
+import { apexAutomationStatus, startApexPrep, supplyCatalog, supplyOverview } from './apexClient.js';
 import { cleanupManual, runSelfCheck, storageStatus } from './cleanup.js';
 import { planRolling, prepareRollingDay, resetRolling, summarizeRolling } from './rolling.js';
 import { CloudError } from './cloud.js';
@@ -191,6 +191,46 @@ export function createServer(agent) {
         const body = await readJsonBody(req);
         const result = await importApexAssets(agent, body);
         sendJson(req, res, 200, result, { wildcard: true });
+        return;
+      }
+      if (method === 'POST' && path === '/local/apex/sync') {
+        if (req.headers['x-streamx-local'] !== '1') {
+          sendJson(req, res, 403, { ok: false, code: 'E_CSRF', message: '缺少本地请求校验头' });
+          return;
+        }
+        const result = await syncApexContents(agent);
+        sendJson(req, res, 200, result, { wildcard: true });
+        return;
+      }
+      // v1.9 内容供应总览（只读）：四类库存、链接就绪、本机完整度、导入数
+      if (method === 'GET' && path === '/local/apex/supply/overview') {
+        const overview = await supplyOverview(agent);
+        sendJson(req, res, 200, overview, { wildcard: true });
+        return;
+      }
+      if (method === 'GET' && path === '/local/apex/supply/catalog') {
+        const category = String(url.searchParams.get('category') || 'ja').toLowerCase();
+        const page = Number(url.searchParams.get('page') || 1) || 1;
+        const catalog = await supplyCatalog(agent, category, page);
+        sendJson(req, res, 200, catalog, { wildcard: true });
+        return;
+      }
+      if (method === 'POST' && path === '/local/apex/supply/prep') {
+        if (req.headers['x-streamx-local'] !== '1') {
+          sendJson(req, res, 403, { ok: false, code: 'E_CSRF', message: '缺少本地请求校验头' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const category = String(body.category || body.language || '').toLowerCase();
+        const result = startApexPrep(agent, {
+          ...body,
+          language: category,
+          category,
+          sectionsPerDrama: body.sectionsPerDrama === undefined ? 0 : body.sectionsPerDrama,
+          allowClaimNew: body.allowClaimNew !== false,
+          wait: false,
+        });
+        sendJson(req, res, result.started ? 202 : 200, result, { wildcard: true });
         return;
       }
       // ApexSlide 自动化备料桥（7 步）：未配置令牌时自动关闭

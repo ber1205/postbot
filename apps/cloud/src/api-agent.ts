@@ -12,6 +12,7 @@ import { ensureSchema, hashToken, issueDeviceToken, newIdSafe } from './schema';
 import { refreshBatch, resumeNeedsLoginJobs } from './api-console';
 import { AT_TIME_GRACE_MS, applyJobSlotOutcome, isScheduledVerified, markSlotsReserved } from './schedule';
 import { syncLedger } from './quota-ledger';
+import { recordCleanupLedger, recordPublishCoverage } from './supply';
 import {
   addMs,
   base64ToBytes,
@@ -624,6 +625,11 @@ async function agentJobStatus(req: Request, env: Env, device: DeviceRow, jobId: 
       finishedAt: now,
       copySnapshot: body.copySnapshot,
     }).catch((error) => console.warn('[publish_records] upsert failed', error));
+    if (statusForWrite === 'SUCCESS') {
+      await recordPublishCoverage(env, device.owner_id, job, statusForWrite, resultUrl || '').catch((error) =>
+        console.warn('[coverage] write failed', error)
+      );
+    }
     // Phase 3：YouTube 当日上传限额已用尽 → 暂停会话，不反复重试，等待次日手动恢复
     if (errorCode === 'E_UPLOAD_LIMIT' && job.session_id) {
       try {
@@ -971,6 +977,8 @@ async function agentRegisterContent(req: Request, env: Env, device: DeviceRow): 
   const apexSource = body.apexSource ? String(body.apexSource).slice(0, 40) : null;
   const apexBaseId = body.apexBaseId ? String(body.apexBaseId).slice(0, 80) : null;
   const attributionReady = body.attributionReady === false ? 0 : 1;
+  const requestedStorageState = String(body.storageState || 'READY').toUpperCase();
+  const storageState = ['READY', 'STALE'].includes(requestedStorageState) ? requestedStorageState : 'READY';
   if (!hash) return fail(400, 'E_VALIDATION', '缺少文件哈希');
   const existing = await env.DB.prepare(`SELECT * FROM contents WHERE id = ?`).bind(id).first<any>();
   const now = nowIso();
@@ -981,20 +989,20 @@ async function agentRegisterContent(req: Request, env: Env, device: DeviceRow): 
     await env.DB.prepare(
       `UPDATE contents SET title = ?, description = ?, filename = ?, mime = ?, size = ?, hash = ?, duration_ms = ?,
        source = ?, source_ref = ?, language = ?, drama_key = ?, cover_path = ?, promo_go_url = ?, promo_landing_url = ?,
-       owner_sub_id = ?, dub_source = ?, apex_source = ?, apex_base_id = ?, storage_state = 'READY', purged_at = NULL, attribution_ready = ?, updated_at = ? WHERE id = ?`
+       owner_sub_id = ?, dub_source = ?, apex_source = ?, apex_base_id = ?, storage_state = ?, purged_at = NULL, attribution_ready = ?, updated_at = ? WHERE id = ?`
     )
-      .bind(title, description, filename, mime, size, hash, durationMs, source, sourceRef, language, dramaKey, coverPath, promoGoUrl, promoLandingUrl, ownerSubId, dubSource, apexSource, apexBaseId, attributionReady, now, id)
+      .bind(title, description, filename, mime, size, hash, durationMs, source, sourceRef, language, dramaKey, coverPath, promoGoUrl, promoLandingUrl, ownerSubId, dubSource, apexSource, apexBaseId, storageState, attributionReady, now, id)
       .run();
   } else {
     await env.DB.prepare(
       `INSERT INTO contents (id, owner_id, device_id, title, description, filename, mime, size, hash, duration_ms,
        source, source_ref, language, drama_key, cover_path, promo_go_url, promo_landing_url, owner_sub_id, dub_source,
        apex_source, apex_base_id, storage_state, attribution_ready, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'READY', ?, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
       .bind(id, device.owner_id, device.id, title, description, filename, mime, size, hash, durationMs,
         source, sourceRef, language, dramaKey, coverPath, promoGoUrl, promoLandingUrl, ownerSubId, dubSource,
-        apexSource, apexBaseId, attributionReady, now, now)
+        apexSource, apexBaseId, storageState, attributionReady, now, now)
       .run();
   }
   const row = await env.DB.prepare(`SELECT * FROM contents WHERE id = ?`).bind(id).first<any>();
@@ -1173,6 +1181,14 @@ async function agentContentPurged(req: Request, env: Env, device: DeviceRow, con
     await env.RELAY.delete(`relay-cover/${contentId}`).catch(() => undefined);
   }
   await notifyOwner(env, device.owner_id, 'contents', device.id, { contentId, purged: true, reason: body.reason || '' });
+  await recordCleanupLedger(env, device.owner_id, {
+    contentId,
+    state: 'CLEANED',
+    reason: body.reason || 'all_success',
+    targetAccounts: Array.isArray(body.copies) ? body.copies.map((c: any) => c.agentAccountId || c.accountId || c.platform).filter(Boolean) : [],
+    ack: { freedBytes: Math.max(0, Math.round(Number(body.freedBytes) || 0)), copies: body.copies || [] },
+    diskFreedBytes: Math.max(0, Math.round(Number(body.freedBytes) || 0)),
+  }).catch((error) => console.warn('[cleanup_ledger] write failed', error));
   return json({ ok: true, contentId, storageState: 'PURGED', purgedAt: now, freedBytes: Math.max(0, Math.round(Number(body.freedBytes) || 0)) });
 }
 

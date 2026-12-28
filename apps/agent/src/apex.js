@@ -177,6 +177,7 @@ export function listApexCatalog(agent) {
       dub,
       episodes,
       episodeCount: episodes.length,
+      seriesTotal: Number(drama.series_total) || episodes.length,
       missingFiles: episodes.filter((e) => !e.exists).length,
       updatedAt: drama.updated_at || manifest.generated_at || '',
     };
@@ -283,6 +284,15 @@ export async function importApexAssets(agent, body = {}) {
       }
       processed += 1;
       try {
+        const released = agent.store.state.releasedAssets && agent.store.state.releasedAssets[assetKey];
+        if (released && (released.status === 'processed' || released.releaseStatus)) {
+          errors.push({
+            assetKey,
+            error: '该素材已发布完成并释放，不能自动重新导入；如需新周期，请重新下载后刷新 manifest',
+            code: 'E_ASSET_RELEASED',
+          });
+          continue;
+        }
         // 生产推广链接强校验：账号、语种、剧、结构、就绪状态任意不符都拒绝导入
         if (!pv.ok) {
           errors.push({ assetKey, error: `推广链接校验失败：${pv.errors.join('；')}`, code: 'E_PROMO_INVALID' });
@@ -310,7 +320,50 @@ export async function importApexAssets(agent, body = {}) {
         if (existingId && existingContents[existingId]) {
           const existing = existingContents[existingId];
           if (existing.localPath && fs.existsSync(existing.localPath)) {
-            results.push({ assetKey, contentId: existingId, skipped: true, title: existing.title });
+            const dubSource = lang === 'th' ? 'platform' : (dubOf(drama).verifiedLangs.includes(lang) ? 'verified' : 'platform');
+            const ownerSubId = pv.ownerSubId || pv.expectedSubId;
+            const refreshed = {
+              ...existing,
+              title: episodeTitle(drama, ep),
+              description,
+              language: lang,
+              dramaKey: dKey,
+              apexSource: String(drama.source || ''),
+              apexBaseId: String(drama.base_id || ''),
+              promoGoUrl: pv.promoGoUrl,
+              promoLandingUrl: pv.promoLandingUrl,
+              ownerSubId,
+              attributionReady: promo.attributionReady,
+              dubSource,
+              verifiedLangs: dubOf(drama).verifiedLangs,
+              platformLangs: dubOf(drama).platformLangs,
+              updatedAt: new Date().toISOString(),
+            };
+            await agent.cloud.registerContent({
+              id: existingId,
+              title: refreshed.title,
+              description: refreshed.description,
+              filename: refreshed.filename,
+              mime: refreshed.mime,
+              size: refreshed.size,
+              hash: refreshed.hash,
+              source: 'apexslide',
+              sourceRef: assetKey,
+              language: lang,
+              dramaKey: dKey,
+              apexSource: refreshed.apexSource,
+              apexBaseId: refreshed.apexBaseId,
+              coverPath: refreshed.coverPath || refreshed.coverSourcePath || '',
+              promoGoUrl: pv.promoGoUrl,
+              promoLandingUrl: pv.promoLandingUrl,
+              ownerSubId,
+              dubSource,
+              attributionReady: promo.attributionReady,
+              storageState: 'READY',
+            });
+            existingContents[existingId] = refreshed;
+            agent.store.save();
+            results.push({ assetKey, contentId: existingId, skipped: true, refreshed: true, title: refreshed.title });
             continue;
           }
         }
@@ -402,6 +455,7 @@ export async function importApexAssets(agent, body = {}) {
           ownerSubId: content.ownerSubId,
           dubSource: content.dubSource,
           attributionReady: promo.attributionReady,
+          storageState: 'READY',
         });
         existingContents[contentId] = content;
         agent.store.save();
@@ -411,6 +465,8 @@ export async function importApexAssets(agent, body = {}) {
           date: new Date().toISOString().slice(0, 10),
           language: lang,
           contentId,
+          dramaKey: dKey,
+          seriesTotal: Number(drama.series_total) || Number(drama.episodeCount) || 0,
         };
         results.push({
           assetKey,
@@ -437,4 +493,91 @@ export async function importApexAssets(agent, body = {}) {
     errors,
     items: results,
   };
+}
+
+/**
+ * 显式同步 ApexSlide manifest 到已导入内容：
+ * - 归属/promo/配音证据更新时同步；
+ * - manifest 中不存在、owner 变更或推广未就绪的内容标记 STALE，避免继续进入排期/发布；
+ * - 不删除本地文件，不改变历史素材，可再次 sync 恢复。
+ */
+export async function syncApexContents(agent) {
+  if (!agent.store.paired) throw new CloudError('请先配对设备后再同步素材', 409, 'E_NOT_PAIRED');
+  const { manifest, storageRoot } = loadManifest(agent);
+  const expectedSub = expectedSubIdOf(agent);
+  const dramas = new Map();
+  const episodes = new Map();
+  for (const drama of Array.isArray(manifest.dramas) ? manifest.dramas : []) {
+    const key = dramaKeyOf(drama);
+    dramas.set(key, drama);
+    for (const ep of Array.isArray(drama.episodes) ? drama.episodes : []) {
+      if (ep?.asset_key) episodes.set(String(ep.asset_key), { drama, ep, dramaKey: key });
+    }
+  }
+  const contents = Object.values(agent.store.state.contents || {});
+  let updated = 0;
+  let stale = 0;
+  let ready = 0;
+  for (const content of contents) {
+    if (!content || content.source !== 'apexslide') continue;
+    const assetKey = String(content.sourceRef || '');
+    const found = episodes.get(assetKey);
+    const drama = found?.drama;
+    const ep = found?.ep;
+    const lang = String(content.language || drama?.lang || '').toLowerCase();
+    const pv = drama && ep ? {
+      promo: promoOf(drama),
+      validation: promoValidation(agent, manifest, drama, promoOf(drama), lang),
+    } : null;
+    const localOk = Boolean(content.localPath && fs.existsSync(content.localPath));
+    const released = agent.store.state.releasedAssets && agent.store.state.releasedAssets[assetKey];
+    const alreadyReleased = Boolean(released && (released.status === 'processed' || released.releaseStatus));
+    const ok = Boolean(pv && pv.validation.ok && localOk && !alreadyReleased && String(pv.validation.ownerSubId || '') === expectedSub);
+    const dubSource = lang === 'th' ? 'platform' : (drama && dubOf(drama).verifiedLangs.includes(lang) ? 'verified' : 'platform');
+    const patch = {
+      ...content,
+      language: lang || content.language,
+      dramaKey: found?.dramaKey || content.dramaKey,
+      apexSource: String(drama?.source || content.apexSource || ''),
+      apexBaseId: String(drama?.base_id || content.apexBaseId || ''),
+      promoGoUrl: ok ? String(pv.validation.promoGoUrl || content.promoGoUrl || '') : '',
+      promoLandingUrl: ok ? String(pv.validation.promoLandingUrl || content.promoLandingUrl || '') : '',
+      ownerSubId: ok ? String(pv.validation.ownerSubId || expectedSub) : String(pv?.validation.ownerSubId || content.ownerSubId || ''),
+      attributionReady: ok,
+      dubSource: ok ? dubSource : content.dubSource || dubSource,
+      verifiedLangs: drama ? dubOf(drama).verifiedLangs : (content.verifiedLangs || []),
+      platformLangs: drama ? dubOf(drama).platformLangs : (content.platformLangs || []),
+      storageState: ok ? 'READY' : 'STALE',
+      staleReason: ok ? '' : (alreadyReleased ? 'already_released' : (found ? (localOk ? (pv?.validation.ok ? 'owner_mismatch' : 'promo_invalid') : 'local_file_missing') : 'not_in_manifest')),
+      updatedAt: new Date().toISOString(),
+    };
+    await agent.cloud.registerContent({
+      id: content.id,
+      title: patch.title || content.title,
+      description: patch.description || '',
+      filename: patch.filename || '',
+      mime: patch.mime || 'video/mp4',
+      size: Number(patch.size || content.size || 0),
+      hash: patch.hash || content.hash,
+      source: 'apexslide',
+      sourceRef: assetKey,
+      language: patch.language || '',
+      dramaKey: patch.dramaKey || '',
+      apexSource: patch.apexSource,
+      apexBaseId: patch.apexBaseId,
+      coverPath: patch.coverPath || patch.coverSourcePath || '',
+      promoGoUrl: patch.promoGoUrl,
+      promoLandingUrl: patch.promoLandingUrl,
+      ownerSubId: patch.ownerSubId,
+      dubSource: patch.dubSource,
+      attributionReady: patch.attributionReady,
+      storageState: patch.storageState,
+    });
+    agent.store.state.contents[content.id] = patch;
+    updated += 1;
+    if (ok) ready += 1;
+    else stale += 1;
+  }
+  agent.store.save();
+  return { ok: true, expectedSubId: expectedSub, total: updated, ready, stale, manifestPath: resolveManifestPath(agent), storageRoot };
 }

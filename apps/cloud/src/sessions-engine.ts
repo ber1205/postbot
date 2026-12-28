@@ -240,6 +240,8 @@ async function loadContext(env: any, ownerId: string) {
   let purgedFiltered = 0;
   let nonReadyFiltered = 0;
   let unattributed = 0;
+  let unverifiedFiltered = 0;
+  let ownerMismatch = 0;
   let ungrouped = 0;
   for (const row of contentRows) {
     const storageState = String(row.storage_state ?? row.storageState ?? '').toUpperCase();
@@ -255,7 +257,20 @@ async function loadContext(env: any, ownerId: string) {
     const lang = String(row.language || '').toLowerCase();
     if (!MATRIX_LANGUAGES.includes(lang)) continue;
     const attributionReady = row.attribution_ready ?? row.attributionReady;
-    if (attributionReady === 0 || attributionReady === false) unattributed += 1;
+    if (attributionReady === 0 || attributionReady === false) {
+      unattributed += 1;
+      continue;
+    }
+    const dubSource = String(row.dub_source || '').toLowerCase();
+    if (['ja', 'es', 'ar'].includes(lang) && dubSource !== 'verified') {
+      unverifiedFiltered += 1;
+      continue;
+    }
+    // 当前唯一生产 owner 为 op_001；其他 ApexSlide 账号的内容只能保留为历史，不能混入排期。
+    if (String(row.source || '').toLowerCase() === 'apexslide' && row.owner_sub_id && String(row.owner_sub_id) !== 'op_001') {
+      ownerMismatch += 1;
+      continue;
+    }
     if (!row.drama_key && !row.source_ref) ungrouped += 1;
     const dramaKey = String(row.drama_key || row.source_ref || row.id);
     if (!dramasByLang[lang]) dramasByLang[lang] = [];
@@ -277,15 +292,16 @@ async function loadContext(env: any, ownerId: string) {
     dramasByLang[lang].sort((a, b) => a.dramaKey.localeCompare(b.dramaKey));
   }
 
-  const since = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  // v1.9：发布覆盖按账号持久化，不再只回看 7 天。调度器把已成功内容视为硬跳过；
+  // 需要重发时必须走显式确认，不会因为“最近没发”自动再次选中。
   const recentRows = (await env.DB.prepare(
-    `SELECT account_id, content_id FROM jobs WHERE owner_id = ? AND status = 'SUCCESS' AND COALESCE(finished_at, updated_at, created_at) >= ?`
+    `SELECT account_id, content_id FROM jobs WHERE owner_id = ? AND status = 'SUCCESS'`
   )
-    .bind(ownerId, since)
+    .bind(ownerId)
     .all<any>()).results || [];
   const recentSuccess = new Set<string>(recentRows.map((r) => `${r.account_id}|${r.content_id}`));
 
-  return { accountsMap, seatRows, seatsByLang, dramasByLang, recentSuccess, purgedFiltered, nonReadyFiltered, unattributed, ungrouped };
+  return { accountsMap, seatRows, seatsByLang, dramasByLang, recentSuccess, purgedFiltered, nonReadyFiltered, unattributed, unverifiedFiltered, ownerMismatch, ungrouped };
 }
 
 function daysBetween(startDate: string, date: string): number {
@@ -299,7 +315,7 @@ export function computeLanguageRequirements(request: any, ctx: any): any[] {
   return request.languages.map((entry: any) => {
     const seats = (ctx.seatsByLang[entry.code] || []) as any[];
     const bound = seats.filter((s) => s.bound);
-    const minRequired = bound.length ? Math.max(...bound.map((s: any) => Number(s.clipsPerDrama) || 2)) : 2;
+    const minRequired = Math.max(entry.code === 'th' ? 5 : 2, bound.length ? Math.max(...bound.map((s: any) => Number(s.clipsPerDrama) || 2)) : 0);
     const dramas = (ctx.dramasByLang[entry.code] || []) as any[];
     const usable = dramas.filter((d: any) => (d.contents || []).length >= minRequired);
     const available = usable.length;
@@ -645,7 +661,13 @@ function buildPreview(core: any) {
     warnings.push(`${offlineAccounts.length} 个账号当前非 ONLINE（Agent 未运行），已不参与排期；会话启动后需 Agent 上线才会实际发布`);
   }
   if (ctx.unattributed > 0) {
-    warnings.push(`有 ${ctx.unattributed} 条素材缺少推广归因链接，发布前需补齐（attribution_ready=0）`);
+    warnings.push(`已过滤 ${ctx.unattributed} 条缺少推广归因链接的素材（attribution_ready=0），需先补齐`);
+  }
+  if (ctx.unverifiedFiltered > 0) {
+    warnings.push(`已过滤 ${ctx.unverifiedFiltered} 条未通过实测配音的 ja/es/ar 素材（dub_source≠verified）`);
+  }
+  if (ctx.ownerMismatch > 0) {
+    warnings.push(`已过滤 ${ctx.ownerMismatch} 条非 op_001 归属的 ApexSlide 历史素材（需同步/重新导入后使用）`);
   }
   if (ctx.purgedFiltered > 0) {
     warnings.push(`已过滤 ${ctx.purgedFiltered} 条 PURGED 素材（RC-04 修复）`);

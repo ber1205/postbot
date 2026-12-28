@@ -389,7 +389,7 @@ export type QuotaScope = {
 async function loadReadyContentsForLanguage(env: Env, ownerId: string, language: string): Promise<Array<{ dramaKey: string; contents: any[] }>> {
   const rows =
     (await env.DB.prepare(
-      `SELECT id, title, description, drama_key, source_ref, language, storage_state, purged_at, created_at
+      `SELECT id, title, description, drama_key, source_ref, source, language, storage_state, purged_at, attribution_ready, dub_source, owner_sub_id, created_at
        FROM contents WHERE owner_id = ? AND lower(COALESCE(language, '')) = ?
        ORDER BY created_at ASC, id ASC LIMIT 4000`
     )
@@ -400,6 +400,9 @@ async function loadReadyContentsForLanguage(env: Env, ownerId: string, language:
     const state = String(row.storage_state ?? '').toUpperCase();
     if (state === 'PURGED' || row.purged_at) continue;
     if (state && state !== 'READY') continue;
+    if (row.attribution_ready === 0 || row.attribution_ready === false) continue;
+    if (['ja', 'es', 'ar'].includes(language) && String(row.dub_source || '').toLowerCase() !== 'verified') continue;
+    if (String(row.source || '').toLowerCase() === 'apexslide' && row.owner_sub_id && String(row.owner_sub_id) !== 'op_001') continue;
     const dramaKey = String(row.drama_key || row.source_ref || row.id);
     let arr = grouped.get(dramaKey);
     if (!arr) {
@@ -561,7 +564,7 @@ async function computeQuotaScope(env: Env, ownerId: string, date: string, langua
     };
   });
 
-  const minClipsRequired = accounts.length ? Math.max(...accounts.map((a) => a.cpa)) : 2;
+  const minClipsRequired = Math.max(language === 'th' ? 5 : 2, accounts.length ? Math.max(...accounts.map((a) => a.cpa)) : 2);
   const allDramas = await loadReadyContentsForLanguage(env, ownerId, language);
   const stockDramas = allDramas
     .filter((d) => d.contents.length >= minClipsRequired && !todayDramaKeys.has(d.dramaKey))
@@ -600,9 +603,6 @@ export function buildTopupOptions(scope: QuotaScope): any[] {
     const blockers: Array<{ code: string; message: string; accountId?: string }> = [];
     if (!scope.accounts.length) {
       blockers.push({ code: 'E_NO_BOUND_ACCOUNT', message: `${QUOTA_LANG_LABELS[scope.language] || scope.language} 没有可用绑定账号` });
-    }
-    if (!scope.todayItems.length) {
-      blockers.push({ code: 'E_NO_BASELINE_TODAY', message: '今天还没有已排计划，请先创建并启动今天的发布计划后再加发' });
     }
     const perAccount: any[] = [];
     let totalExtraTasks = 0;

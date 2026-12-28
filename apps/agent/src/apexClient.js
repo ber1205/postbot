@@ -36,12 +36,46 @@ export function resolveApexAutomationConfig() {
   const token = String(process.env.STREAMX_APEX_AUTOMATION_TOKEN || (fileCfg && fileCfg.token) || '').trim();
   const baseUrl = String(process.env.STREAMX_APEX_BASE_URL || (fileCfg && fileCfg.baseUrl) || 'https://apexslide.cc.cd').replace(/\/+$/, '');
   return {
-    enabled: Boolean(token),
+    enabled: Boolean(token || (fileCfg && (fileCfg.cookie || (fileCfg.username && fileCfg.password)))),
     token,
     baseUrl,
     id: String((fileCfg && fileCfg.id) || 'streamx-runner'),
+    subId: String((fileCfg && fileCfg.subId) || process.env.STREAMX_APEX_SUB_ID || '').trim(),
     configFile: filePath,
+    cookie: String((fileCfg && fileCfg.cookie) || process.env.STREAMX_APEX_COOKIE || ''),
+    username: String((fileCfg && fileCfg.username) || process.env.STREAMX_APEX_USERNAME || ''),
+    password: String((fileCfg && fileCfg.password) || process.env.STREAMX_APEX_PASSWORD || ''),
   };
+}
+
+async function ensureApexAuth(cfg) {
+  if (cfg.cookie) return cfg.cookie;
+  if (!cfg.username || !cfg.password) {
+    throw Object.assign(new Error('ApexSlide 未配置 cookie 或 username/password'), { code: 'automation_disabled' });
+  }
+  const res = await request(`${cfg.baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ username: cfg.username, password: cfg.password }),
+    timeoutMs: 20000,
+  });
+  const data = res.json();
+  if (!res.ok || !data || data.ok === false) {
+    throw Object.assign(new Error((data && data.message) || `ApexSlide 登录失败 HTTP ${res.status}`), { code: 'automation_disabled' });
+  }
+  const raw = res.headers.raw || {};
+  const cookies = Array.isArray(raw['set-cookie']) ? raw['set-cookie'] : [raw['set-cookie']].filter(Boolean);
+  const session = cookies.map((v) => String(v).split(';')[0]).filter((v) => v.startsWith('dcp_session='))[0] || '';
+  if (!session) throw Object.assign(new Error('ApexSlide 登录未返回 dcp_session'), { code: 'automation_disabled' });
+  cfg.cookie = session;
+  try {
+    if (cfg.configFile && fs.existsSync(cfg.configFile)) {
+      const saved = JSON.parse(fs.readFileSync(cfg.configFile, 'utf8'));
+      saved.cookie = session;
+      fs.writeFileSync(cfg.configFile, JSON.stringify(saved, null, 2));
+    }
+  } catch { /* 会话仍可继续使用 */ }
+  return session;
 }
 
 export function apexAutomationStatus(agent) {
@@ -51,6 +85,8 @@ export function apexAutomationStatus(agent) {
     enabled: cfg.enabled,
     baseUrl: cfg.baseUrl,
     id: cfg.enabled ? cfg.id : '',
+    expectedSubId: String((agent && agent.store.state.apexSubId) || cfg.subId || 'op_001'),
+    configuredSubId: cfg.subId || '',
     message: cfg.enabled ? '自动化备料已启用（授权内免点击）' : '未配置 ApexSlide 自动化令牌，备料桥已关闭',
     running: Boolean(agent && agent._apexPrepRunning),
     last: (agent && agent._apexPrep) || (agent && agent.store.state.apexPrepLast) || null,
@@ -63,10 +99,16 @@ function delay(ms) {
 
 async function apexApi(cfg, method, pathname, { body, sessionId, timeoutMs = 20000 } = {}) {
   const headers = {
-    authorization: `Bearer ${cfg.token}`,
     'x-session-id': sessionId || 'streamx-runner',
     accept: 'application/json',
   };
+  if (cfg.cookie || (cfg.username && cfg.password)) {
+    headers.cookie = await ensureApexAuth(cfg);
+  } else if (cfg.token) {
+    headers.authorization = `Bearer ${cfg.token}`;
+  } else {
+    throw Object.assign(new Error('ApexSlide 未配置登录凭据或自动化令牌'), { code: 'automation_disabled' });
+  }
   if (body !== undefined) headers['content-type'] = 'application/json';
   let res;
   try {
@@ -76,6 +118,16 @@ async function apexApi(cfg, method, pathname, { body, sessionId, timeoutMs = 200
       body: body === undefined ? undefined : JSON.stringify(body),
       timeoutMs,
     });
+    if (res.status === 401 && cfg.username && cfg.password) {
+      cfg.cookie = '';
+      headers.cookie = await ensureApexAuth(cfg);
+      res = await request(`${cfg.baseUrl}${pathname}`, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        timeoutMs,
+      });
+    }
   } catch (error) {
     const err = new Error(`连接 ApexSlide 失败：${error?.message || error}`);
     err.code = 'E_APEX_NETWORK';
@@ -91,9 +143,51 @@ async function apexApi(cfg, method, pathname, { body, sessionId, timeoutMs = 200
     const err = new Error((data && (data.message || data.error)) || `HTTP ${res.status}`);
     err.status = res.status;
     err.code = (data && data.error) || `E_APEX_HTTP_${res.status}`;
+    err.path = pathname;
     throw err;
   }
   return data || {};
+}
+
+async function apexWhoAmI(cfg, sessionId) {
+  const data = await apexApi(cfg, 'GET', '/api/automation/whoami', { sessionId });
+  const user = data && data.user ? data.user : {};
+  const automation = data && data.automation ? data.automation : null;
+  return {
+    subId: String(user.sub_id || '').trim(),
+    userId: Number(user.id || 0),
+    username: String(user.username || ''),
+    displayName: String(user.display_name || ''),
+    automationId: automation ? String(automation.id || '') : '',
+    scopes: automation && Array.isArray(automation.scopes) ? automation.scopes : [],
+  };
+}
+
+function normalizeOwnerSubId(agent, cfg) {
+  // 运行时 state 是权威 owner；配置文件只用于初始化/展示，避免“改配置但不改状态”造成半切换。
+  return String(agent.store.state.apexSubId || cfg.subId || process.env.STREAMX_APEX_SUB_ID || 'op_001').trim();
+}
+
+function assertOwnerMatch(agent, cfg, actor) {
+  const expected = normalizeOwnerSubId(agent, cfg);
+  if (!actor.subId) {
+    const error = new Error('ApexSlide 自动化令牌没有绑定操作账号（sub_id）');
+    error.code = 'automation_actor_missing';
+    error.status = 403;
+    throw error;
+  }
+  if (expected && actor.subId !== expected) {
+    const error = new Error(`ApexSlide 自动化令牌归属 ${actor.subId}，与配置 owner ${expected} 不一致；已拒绝备料`);
+    error.code = 'E_APEX_OWNER_MISMATCH';
+    error.status = 409;
+    error.details = { expected, actorSubId: actor.subId };
+    throw error;
+  }
+  if (!agent.store.state.apexSubId && cfg.subId) {
+    agent.store.state.apexSubId = cfg.subId;
+    agent.store.save();
+  }
+  return expected;
 }
 
 function makeTrace() {
@@ -122,12 +216,25 @@ function safeCatalog(agent) {
   }
 }
 
-function manifestAvailableDramas(catalog, language) {
+function manifestAvailableDramas(catalog, language, category = '') {
   const out = [];
   if (!catalog || !Array.isArray(catalog.dramas)) return out;
+  const cat = String(category || language || '').toLowerCase();
   for (const d of catalog.dramas) {
     if (language && String(d.lang || '').toLowerCase() !== language) continue;
     if (!d.episodeCount || d.missingFiles > 0) continue;
+    if (!d.promoOk) continue;
+    const total = Number(d.seriesTotal || d.episodeCount || 0);
+    if (total > 0 && Number(d.episodeCount) < total) continue;
+    const dub = d.dub || {};
+    if (cat && cat !== 'th') {
+      const verified = Array.isArray(dub.verified_langs) ? dub.verified_langs.map((x) => String(x).toLowerCase()) : [];
+      if (!verified.includes(cat)) continue;
+    }
+    if (cat === 'th') {
+      const platform = Array.isArray(dub.platform_langs) ? dub.platform_langs.map((x) => String(x).toLowerCase()) : [];
+      if (!platform.includes('th') && String(d.lang || '').toLowerCase() !== 'th') continue;
+    }
     out.push(d);
   }
   return out;
@@ -142,13 +249,36 @@ function pickSections(detail, limit) {
     if (sa !== sb) return sa - sb;
     return Number(a.series_no || 0) - Number(b.series_no || 0);
   });
-  return rows.slice(0, Math.max(1, limit)).map((s) => String(s.section_id));
+  const take = Number(limit) > 0 ? Math.max(1, Number(limit)) : rows.length;
+  return rows.slice(0, take).map((s) => String(s.section_id));
 }
 
-async function runStepSearch(cfg, language, sessionId, trace) {
-  const q = new URLSearchParams({ lang: language, page: '1', claim: 'any' });
-  const data = await apexApi(cfg, 'GET', `/api/assets?${q.toString()}`, { sessionId });
-  const items = Array.isArray(data.items) ? data.items : [];
+function categoryQuery(language, category) {
+  const cat = String(category || language || '').toLowerCase();
+  if (cat === 'th') return { dub: 'th', page: '1', claim: 'any' };
+  const lang = String(language || cat).toLowerCase();
+  return { lang, audio: cat, verify: 'verified', dub: 'all', page: '1', claim: 'any' };
+}
+
+async function runStepSearch(cfg, language, sessionId, trace, opts = {}) {
+  const target = Math.max(1, Math.min(200, Number(opts.target) || 24));
+  const items = [];
+  const seen = new Set();
+  let page = 1;
+  while (page <= 8 && items.length < target) {
+    const q = new URLSearchParams({ ...categoryQuery(language, opts.category), page: String(page) });
+    const data = await apexApi(cfg, 'GET', `/api/assets?${q.toString()}`, { sessionId });
+    const pageItems = Array.isArray(data.items) ? data.items : [];
+    if (!pageItems.length) break;
+    for (const item of pageItems) {
+      const key = `${item.source}:${item.base_id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push(item);
+    }
+    if (pageItems.length < 24) break;
+    page += 1;
+  }
   const usable = items.filter((it) => Number(it.sections_total || 0) > 0 || Number(it.sections_ready || 0) > 0);
   usable.sort((a, b) => {
     const ar = Number(a.sections_ready || 0) > 0 ? 0 : 1;
@@ -159,8 +289,12 @@ async function runStepSearch(cfg, language, sessionId, trace) {
   trace[0].ok = true;
   trace[0].skipped = false;
   trace[0].message = `查到 ${items.length} 部素材，其中 ${usable.length} 部含分集`;
-  trace[0].data = { total: items.length, usable: usable.length };
+  trace[0].data = { total: items.length, usable: usable.length, category: catFor(opts, language), pages: page };
   return usable;
+}
+
+function catFor(opts, language) {
+  return String(opts?.category || language || '').toLowerCase();
 }
 
 async function runStepClaim(cfg, candidates, existingClaims, allowClaimNew, sessionId, trace, needsUser) {
@@ -255,7 +389,8 @@ async function runStepLink(cfg, claimed, allowClaimNew, sessionId, trace, opts, 
 
 async function runStepRequest(cfg, linked, sessionId, trace, opts, needsUser, waiting) {
   const requested = [];
-  const sectionsPerDrama = Math.max(1, Math.min(50, Number(opts.sectionsPerDrama) || 1));
+  const rawSections = Number(opts.sectionsPerDrama);
+  const sectionsPerDrama = Number.isFinite(rawSections) && rawSections > 0 ? Math.max(1, Math.min(200, rawSections)) : 0;
   for (const entry of linked) {
     const detail = await apexApi(cfg, 'GET', `/api/assets/${encodeURIComponent(entry.source)}/${encodeURIComponent(entry.baseId)}`, { sessionId });
     const sectionIds = pickSections(detail, sectionsPerDrama);
@@ -298,7 +433,9 @@ async function runStepVerify(agent, requested, trace, opts, needsUser, waiting) 
     const still = [];
     for (const entry of pending) {
       const drama = verifyDramaInManifest(catalog, entry);
-      if (drama && drama.episodeCount > 0 && drama.missingFiles === 0) {
+      const total = Number(drama?.seriesTotal || 0);
+      const full = Boolean(drama && drama.episodeCount > 0 && drama.missingFiles === 0 && (!total || Number(drama.episodeCount) >= total));
+      if (full) {
         if (!drama.promoOk) {
           needsUser.push({ dramaKey: entry.key, code: 'E_PROMO_INVALID', message: (drama.promoErrors || []).join('；') || '推广链接未就绪' });
           continue;
@@ -375,6 +512,7 @@ function publishState(agent, state) {
 export async function runApexPrep(agent, opts = {}) {
   const cfg = resolveApexAutomationConfig();
   const language = String(opts.language || '').toLowerCase();
+  const category = String(opts.category || language || '').toLowerCase();
   const sessionId = String(opts.sessionId || `apexprep-${Date.now().toString(36)}`).slice(0, 120);
   const trace = makeTrace();
   const needsUser = [];
@@ -383,6 +521,7 @@ export async function runApexPrep(agent, opts = {}) {
     at: nowIso(),
     status: 'NEEDS_USER',
     language,
+    category,
     sessionId,
     trace,
     needsUser,
@@ -403,15 +542,32 @@ export async function runApexPrep(agent, opts = {}) {
     publishState(agent, baseState);
     return { ok: false, ...baseState };
   }
-  const targetDramas = Math.max(1, Math.min(20, Number(opts.dramas) || 1));
-  const allowClaimNew = opts.allowClaimNew !== false;
+  const targetDramas = Math.max(1, Math.min(50, Number(opts.dramas) || 1));
+  const allowClaimNew = opts.allowClaimNew === true || opts.allowClaimNew === 'true';
   try {
-    // 步骤 1：查素材
-    const candidates = await runStepSearch(cfg, language, sessionId, trace);
+    // 步骤 0：确认 Bearer 令牌实际绑定的账号与本地配置一致，防止“归属写 A、令牌却是 B”。
+    const actor = await apexWhoAmI(cfg, sessionId);
+    assertOwnerMatch(agent, cfg, actor);
+    // 步骤 1：查素材（按四类分类筛选）
+    const candidates = await runStepSearch(cfg, language, sessionId, trace, { category, target: targetDramas + 6 });
 
-    // 步骤 2：判缺剧（本地 handoff manifest 已可用且完整的剧不算缺）
+    // 步骤 2：判缺剧（本地 handoff manifest 已可用且完整的剧不算缺；已用完/已发布的剧默认跳过）
     const catalog = safeCatalog(agent);
-    const available = manifestAvailableDramas(catalog, language);
+    const usedByDrama = new Map();
+    if (opts.excludeUsed !== false) {
+      for (const used of Object.values((agent.store.state && agent.store.state.usedAssets) || {})) {
+        const key = String(used?.dramaKey || '');
+        if (!key) continue;
+        const cur = usedByDrama.get(key) || { count: 0, total: 0 };
+        cur.count += 1;
+        cur.total = Math.max(cur.total, Number(used.seriesTotal) || 0);
+        usedByDrama.set(key, cur);
+      }
+    }
+    const usedDramas = new Set(
+      [...usedByDrama.entries()].filter(([, v]) => v.total > 0 && v.count >= v.total).map(([k]) => k)
+    );
+    const available = manifestAvailableDramas(catalog, language, category).filter((d) => !usedDramas.has(dramaKeyOf(d.source, d.baseId)));
     const availableKeys = new Set(available.map((d) => dramaKeyOf(d.source, d.baseId)));
     const need = Math.max(0, targetDramas - available.length);
     trace[1].ok = true;
@@ -431,7 +587,7 @@ export async function runApexPrep(agent, opts = {}) {
     const seenBase = new Set();
     for (const item of candidates) {
       const key = dramaKeyOf(item.source, item.base_id);
-      if (availableKeys.has(key) || seenBase.has(key)) continue;
+      if (availableKeys.has(key) || usedDramas.has(key) || seenBase.has(key)) continue;
       seenBase.add(key);
       freshCandidates.push(item);
       if (freshCandidates.length >= need) break;
@@ -515,10 +671,12 @@ export async function runApexPrep(agent, opts = {}) {
     return { ok: baseState.status === 'OK', ...baseState };
   } catch (error) {
     const code = error?.code || 'E_APEX_PREP';
-    const isAuth = code === 'automation_disabled' || code === 'invalid_automation_token' || code === 'insufficient_scope' || code === 'automation_actor_missing' || error?.status === 401 || error?.status === 403;
+    const isAuth = code === 'automation_disabled' || code === 'invalid_automation_token' || code === 'insufficient_scope' || code === 'automation_actor_missing' || code === 'E_APEX_OWNER_MISMATCH' || error?.status === 401 || error?.status === 403;
     needsUser.push({ code, message: error?.message || String(error) });
     baseState.status = isAuth ? 'DISABLED' : (code === 'E_APEX_NETWORK' || error?.status === 429 || error?.status >= 500 ? 'WAITING' : 'NEEDS_USER');
-    baseState.message = isAuth ? `ApexSlide 自动化授权失败：${error?.message || code}` : `备料失败：${error?.message || code}`;
+    baseState.message = isAuth
+      ? `ApexSlide 自动化授权失败：${error?.message || code}`
+      : `备料失败：${error?.message || code}${error?.path ? `（${error.path}）` : ''}${error?.status ? ` [HTTP ${error.status}]` : ''}`;
     const firstOpen = trace.find((t) => t.skipped);
     if (firstOpen) {
       firstOpen.skipped = false;
@@ -543,4 +701,79 @@ export function startApexPrep(agent, opts = {}) {
   if (wait) return p.then((state) => ({ ok: state.ok, started: true, running: false, state }));
   p.catch(() => {});
   return { ok: true, started: true, running: true, state: agent._apexPrep || null };
+}
+
+// v1.9：四类库存/链接就绪/本机状态统一视图。只读，不触发下载。
+export async function supplyOverview(agent) {
+  const cfg = resolveApexAutomationConfig();
+  const subId = String((agent.store.state && agent.store.state.apexSubId) || process.env.STREAMX_APEX_SUB_ID || 'op_001').trim();
+  const out = {
+    ok: true,
+    productionOwner: subId,
+    automationEnabled: cfg.enabled,
+    facets: null,
+    categories: [],
+    local: { dramas: 0, completeDramas: 0, episodes: 0, imported: 0 },
+    prep: apexAutomationStatus(agent),
+  };
+  let facets = null;
+  try {
+    const res = await request(`${cfg.baseUrl}/LIKEUdrama/api/${encodeURIComponent(subId)}/facets`, {
+      headers: { accept: 'application/json' },
+      timeoutMs: 20000,
+    });
+    facets = res.json();
+  } catch (error) {
+    out.facetsError = String(error?.message || error);
+  }
+  out.facets = facets;
+  const themes = Array.isArray(facets?.themes) ? facets.themes : [];
+  const themeByKey = new Map(themes.map((t) => [String(t.key || ''), t]));
+  const labels = { ja: '日语配音', ar: '阿语配音', es: '西语配音', th: '泰语配音（平台）' };
+  const conf = { ja: 'verified', ar: 'verified', es: 'verified', th: 'platform' };
+  const catalog = (() => {
+    try { return listApexCatalog(agent); } catch { return null; }
+  })();
+  const dramas = Array.isArray(catalog?.dramas) ? catalog.dramas : [];
+  const imported = Object.values((agent.store.state && agent.store.state.contents) || {});
+  for (const code of ['ja', 'ar', 'es', 'th']) {
+    const t = themeByKey.get(`${code}-dub`) || {};
+    const localDramas = dramas.filter((d) => String(d.lang || '').toLowerCase() === code);
+    const complete = localDramas.filter((d) => Number(d.seriesTotal || d.episodeCount || 0) <= Number(d.episodeCount || 0) && Number(d.missingFiles || 0) === 0);
+    out.categories.push({
+      code,
+      label: labels[code],
+      confidence: conf[code],
+      total: Number(t.total || facets?.dubbed?.[code] || facets?.dub_platform?.[code] || 0),
+      direct: Number(t.direct || 0),
+      claimable: Number(t.claimable || 0),
+      app: Number(t.app || 0),
+      localDramas: localDramas.length,
+      completeDramas: complete.length,
+      localEpisodes: localDramas.reduce((n, d) => n + Number(d.episodeCount || 0), 0),
+      importedContents: imported.filter((c) => String(c.language || '').toLowerCase() === code && String(c.ownerSubId || '') === String(subId)).length,
+    });
+    out.local.dramas += localDramas.length;
+    out.local.completeDramas += complete.length;
+    out.local.episodes += localDramas.reduce((n, d) => n + Number(d.episodeCount || 0), 0);
+  }
+  out.local.imported = imported.filter((c) => String(c.ownerSubId || '') === String(subId)).length;
+  return out;
+}
+
+export async function supplyCatalog(agent, category, page = 1) {
+  const cfg = resolveApexAutomationConfig();
+  if (!cfg.enabled) throw new Error('未配置 ApexSlide 自动化令牌');
+  const cat = String(category || 'ja').toLowerCase();
+  const q = new URLSearchParams({ ...categoryQuery(cat, cat), page: String(Math.max(1, Number(page) || 1)) });
+  const data = await apexApi(cfg, 'GET', `/api/assets?${q.toString()}`, { sessionId: `supply-catalog-${Date.now().toString(36)}` });
+  const items = Array.isArray(data.items) ? data.items : [];
+  return {
+    ok: true,
+    category: cat,
+    items,
+    total: Number(data.total || data.count || items.length),
+    hasMore: Boolean(data.hasMore || data.next_page),
+    page: Number(page) || 1,
+  };
 }
