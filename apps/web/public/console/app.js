@@ -61,6 +61,7 @@ const state = {
   jobDetail: null,
   jobDetailLoading: false,
   planForm: { name: '', startDate: '', planDays: 1, dramasPerDay: 1, languages: ['th'] },
+  planFocusDrama: '',
   planPreview: null,
   planPreviewBody: null,
   planBusy: false,
@@ -291,6 +292,14 @@ function showApp() {
   if (role) role.textContent = state.me?.role || 'admin';
   const params = new URLSearchParams(location.search);
   const tab = params.get('tab');
+  const langParam = String(params.get('lang') || '').trim().toLowerCase();
+  const dramaParam = String(params.get('drama') || '').trim();
+  if (langParam && ['ja', 'th', 'ar', 'es', 'en'].includes(langParam)) {
+    state.planForm.languages = [langParam];
+    state.quotaLang = langParam;
+  }
+  if (dramaParam) state.planFocusDrama = dramaParam.slice(0, 200);
+  if (dramaParam && !state.planForm.name) state.planForm.name = `ApexSlide ${dramaParam}`.slice(0, 120);
   setTab(tab && TABS[tab] ? tab : state.tab || 'workbench');
   startPolling();
 }
@@ -790,7 +799,7 @@ function renderMaterials() {
     ? `<div class="panel" style="margin-bottom:16px">
         <div class="panel-head">
           <div><h2>内容供应 · 四类配音</h2><span class="hint">生产 owner ${esc(sup?.productionOwner || 'op_001')} · 库存与链接就绪来自 ApexSlide · 本机/导入来自本地 Agent · 覆盖来自 StreamX</span></div>
-          <div class="chip-row"><button type="button" class="btn btn-ghost btn-sm" data-action="refresh">刷新</button></div>
+          <div class="chip-row"><button type="button" class="btn btn-ghost btn-sm" data-action="apex-sync">同步 Apex 归属/失效</button><button type="button" class="btn btn-ghost btn-sm" data-action="refresh">刷新</button></div>
         </div>
         <div class="grid grid-4">
           ${supCats.map((c) => {
@@ -913,7 +922,7 @@ function renderPlan() {
     ${planModeCardsHtml()}
     <div class="panel" style="margin-bottom:16px">
       <div class="panel-head">
-        <div><h2>发布任务参数</h2><span class="hint">定时 / 当天 / 余额共用一张任务单。修改任意参数后必须重新预演；预演只读。</span></div>
+        <div><h2>发布任务参数</h2><span class="hint">定时 / 当天 / 余额共用一张任务单。修改任意参数后必须重新预演；预演只读。</span>${state.planFocusDrama ? `<div class="hint" style="margin-top:4px">来自 ApexSlide 的剧目：<span class="mono">${esc(state.planFocusDrama)}</span>（语言已预选；具体剧集仍由当前 READY 素材与预演决定）</div>` : ''}</div>
         <button type="button" class="btn btn-ghost btn-sm" data-action="refresh">刷新数据</button>
       </div>
       <div class="form-grid">
@@ -1859,6 +1868,21 @@ async function confirmTopup(choice, optionHash) {
 }
 
 /* ================= 素材导入 ================= */
+async function syncApexOwnership() {
+  if (!state.localHealth) {
+    toast('本机助手未连接，无法同步 Apex 清单', 'error');
+    return;
+  }
+  try {
+    toast('正在按当前 Apex manifest 同步归属/推广状态…', '');
+    const res = await agentFetch('/local/apex/sync', { method: 'POST', body: {} }, 120000);
+    toast(`同步完成：${res.total || 0} 条；READY ${res.ready || 0}，STALE ${res.stale || 0}`, 'success');
+    await loadMaterials();
+  } catch (error) {
+    toast(error.message || '同步失败', 'error');
+  }
+}
+
 async function importMaterialKeys(lang, dramaKey, label) {
   const keys = pendingAssetKeysForLang(lang, dramaKey);
   if (!keys.length) {
@@ -2136,6 +2160,9 @@ async function handleAction(action, ds, el) {
         return;
       case 'refresh-local':
         await refreshLocalOnly();
+        return;
+      case 'apex-sync':
+        await syncApexOwnership();
         return;
       case 'preview-plan':
         onPlanFormMutated();
