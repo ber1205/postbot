@@ -819,7 +819,7 @@ function renderMaterials() {
             </div>`;
           }).join('')}
         </div>
-        <div class="hint" style="margin-top:8px">“补货”只下载缺口，按整剧下载；默认使用生产 owner，不再需要手工 hardlink。App-only/平台标签是否允许由供应策略控制，当前默认允许并显示标记。</div>
+        <div class="hint" style="margin-top:8px">“补货”只下载缺口，按整剧下载；默认使用生产 owner，不再需要手工 hardlink。当前默认只自动下载 direct/单剧专属链，generic App-only 链先跳过；平台标签（泰语）允许并显示标记。</div>
         <div class="hint" style="margin-top:4px">补货桥：${sup?.prep?.running ? '运行中' : (sup?.prep?.last?.status ? `上次 ${esc(sup.prep.last.status)} · ${esc(sup.prep.last.message || '')}` : '空闲')}${sup?.automationEnabled ? '' : ' · 未授权'}</div>
         ${cleanup.length ? `<div style="margin-top:10px"><h3>最近清理</h3><div class="scroll-x"><table class="queue-table"><thead><tr><th>时间</th><th>内容</th><th>状态</th><th>原因</th><th>释放</th></tr></thead><tbody>
           ${cleanup.map((r) => `<tr><td class="small nowrap">${fmtTime(r.createdAt)}</td><td>${esc(r.contentId || r.episodeKey || '-')}</td><td>${badge(r.state)}</td><td>${esc(r.reason || '-')}</td><td>${esc(fmtSize(r.diskFreedBytes))}</td></tr>`).join('')}

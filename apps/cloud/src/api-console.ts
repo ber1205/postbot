@@ -253,7 +253,7 @@ export async function handleConsoleApi(
         device: devices[0] ? deviceView(devices[0]) : null,
         policies: {
           productionOwner: 'op_001',
-          allowAppOnly: true,
+          allowAppOnly: false,
           allowPlatform: true,
           cleanupGraceMs: 180000,
           failedRetentionMs: 259200000,
