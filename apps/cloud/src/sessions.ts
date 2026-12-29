@@ -430,7 +430,7 @@ export async function resumeSession(env: any, ownerId: string, id: string): Prom
   if (!row) return errResp(404, 'E_NOT_FOUND', '会话不存在');
   if (String(row.status) !== 'PAUSED') return errResp(409, 'E_STATE', `当前状态 ${row.status} 不能恢复`);
   const now = nowIso();
-  await env.DB.prepare(`UPDATE publish_sessions SET status = 'RUNNING', updated_at = ? WHERE id = ? AND owner_id = ?`).bind(now, id, ownerId).run();
+  await env.DB.prepare(`UPDATE publish_sessions SET status = 'RUNNING', error = NULL, updated_at = ? WHERE id = ? AND owner_id = ?`).bind(now, id, ownerId).run();
   await addEvent(env, ownerId, id, 'session.resumed', {});
   try {
     const { materializePlans } = await import('./planner');
@@ -439,6 +439,76 @@ export async function resumeSession(env: any, ownerId: string, id: string): Prom
     console.warn('[sessions] materialize after resume failed', error);
   }
   return getSessionDetail(env, ownerId, id);
+}
+
+export async function runSessionNow(env: any, ownerId: string, id: string): Promise<any> {
+  const row = await loadSession(env, ownerId, id);
+  if (!row) return errResp(404, 'E_NOT_FOUND', '会话不存在');
+  if (String(row.status) !== 'RUNNING') return errResp(409, 'E_STATE', `当前状态 ${row.status} 不能立即执行`);
+  const jobs = (await env.DB.prepare(
+    `SELECT id, account_id, platform, options_json, created_at, publish_at
+     FROM jobs WHERE session_id = ? AND owner_id = ? AND status = 'PENDING'
+     ORDER BY created_at ASC, id ASC`
+  ).bind(id, ownerId).all<any>()).results || [];
+  if (!jobs.length) return errResp(409, 'E_NO_PENDING', '没有待执行的 PENDING 任务');
+
+  const nowMs = Date.now();
+  const now = nowIso();
+  const tz = String(row.timezone || 'Europe/Madrid');
+  const planDayEndAt = new Date(nowMs + 6 * 60 * 60 * 1000).toISOString();
+  const byAccount = new Map<string, any[]>();
+  for (const job of jobs) {
+    const list = byAccount.get(job.account_id) || [];
+    list.push(job);
+    byAccount.set(job.account_id, list);
+  }
+  const accountIds = [...byAccount.keys()].sort();
+  const stmts: any[] = [];
+  const shifted: Array<{ id: string; publishAt: string }> = [];
+  for (let ai = 0; ai < accountIds.length; ai += 1) {
+    const list = (byAccount.get(accountIds[ai]) || []).sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')) || String(a.id).localeCompare(String(b.id)));
+    for (let ji = 0; ji < list.length; ji += 1) {
+      const job = list[ji];
+      // 3 分钟/账号的队列错峰：第一账号立即，其余依次进入，避免 8 账号同时抢 Agent。
+      const publishAt = new Date(nowMs + (ai * 3 + ji) * 60 * 1000).toISOString();
+      const slotDate = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(publishAt));
+      const slotTime = new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(publishAt));
+      shifted.push({ id: job.id, publishAt });
+      stmts.push(env.DB.prepare(
+        `UPDATE jobs SET publish_at = ?, not_before = ?, updated_at = ?,
+           options_json = json_set(COALESCE(options_json, '{}'),
+             '$.publishAt', ?, '$.uploadAt', ?, '$.scheduleMode', 'at_time',
+             '$.nativeSchedule', json('false'), '$.requiresOnline', json('true'),
+             '$.immediate', json('true'), '$.planDayEndAt', ?)
+         WHERE id = ? AND owner_id = ? AND session_id = ? AND status = 'PENDING'`
+      ).bind(publishAt, publishAt, now, publishAt, publishAt, planDayEndAt, job.id, ownerId, id));
+      stmts.push(env.DB.prepare(
+        `UPDATE plan_items SET status = 'MATERIALIZED', publish_at = ?, upload_at = ?, slot_date = ?, native_schedule = 0, updated_at = ?
+         WHERE job_id = ? AND owner_id = ?`
+      ).bind(publishAt, publishAt, slotDate, now, job.id, ownerId));
+      stmts.push(env.DB.prepare(
+        `UPDATE schedule_slots SET status = 'RESERVED', error = NULL, publish_at = ?, slot_date = ?, slot_time = ?, native_schedule = 0, updated_at = ?
+         WHERE job_id = ? AND owner_id = ?`
+      ).bind(publishAt, slotDate, slotTime, now, job.id, ownerId));
+    }
+  }
+  await env.DB.batch(stmts);
+  await env.DB.prepare(`UPDATE publish_sessions SET updated_at = ? WHERE id = ? AND owner_id = ?`).bind(now, id, ownerId).run();
+  await addEvent(env, ownerId, id, 'session.run_now', {
+    shifted: shifted.length,
+    staggerMinutes: 3,
+    firstAt: shifted[0]?.publishAt || '',
+    lastAt: shifted[shifted.length - 1]?.publishAt || '',
+    planDayEndAt,
+  });
+  return {
+    shifted: shifted.length,
+    staggerMinutes: 3,
+    firstAt: shifted[0]?.publishAt || '',
+    lastAt: shifted[shifted.length - 1]?.publishAt || '',
+    planDayEndAt,
+    graceMs: 4 * 60 * 60 * 1000,
+  };
 }
 
 export async function stopSession(env: any, ownerId: string, id: string): Promise<any> {
@@ -699,6 +769,11 @@ export async function handleSessions(req: Request, env: any, _url: URL, parts: s
     }
     if (method === 'POST' && action === 'launch') {
       const res = await launchSession(env, ownerId, id);
+      if (res?.error) return fail(res.error.status, res.error.code, res.error.message, res.error.details);
+      return json({ ok: true, ...res });
+    }
+    if (method === 'POST' && action === 'run-now') {
+      const res = await runSessionNow(env, ownerId, id);
       if (res?.error) return fail(res.error.status, res.error.code, res.error.message, res.error.details);
       return json({ ok: true, ...res });
     }

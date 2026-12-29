@@ -64,6 +64,14 @@ function loadManifest(agent) {
   return { manifest, manifestPath, storageRoot: manifest.storage_root };
 }
 
+export function dramaMatchesWanted(wanted, drama) {
+  if (!wanted || !wanted.size) return false;
+  const dKey = dramaKeyOf(drama);
+  if (wanted.has(dKey)) return true;
+  // 兼容 StreamX 供应桥使用的 source:base_id 键，避免旧调用方/旧版本调用再次导入 0 条。
+  return wanted.has(`${drama.source || ''}:${drama.base_id || ''}`);
+}
+
 function dramaKeyOf(drama) {
   return String(drama.drama_key || `${drama.source || 'apex'}:${drama.base_id || drama.name || ''}`);
 }
@@ -74,11 +82,20 @@ function episodeTitle(drama, ep) {
   return no !== '' ? `${base} 第${no}集` : `${base} 第${ep.asset_key || ''}条`;
 }
 
+function allowAppOnlyPolicy(agent) {
+  const raw = agent && agent.store && agent.store.state ? agent.store.state.apexAllowAppOnly : undefined;
+  if (raw !== undefined) return raw !== false && raw !== 0 && raw !== '0';
+  return String(process.env.STREAMX_APEX_ALLOW_APP_ONLY || '').trim() !== '0';
+}
+
 function promoOf(drama) {
   const promo = drama.promo || {};
   const attributionReady = promo.attribution_ready !== undefined ? Boolean(promo.attribution_ready) : Boolean(promo.go_url);
+  const linkError = String(promo.link_error || '');
   return {
     linkStatus: String(promo.link_status || (promo.go_url ? 'ok' : 'missing')),
+    linkError,
+    appOnly: promo.app_only === true || linkError === 'generic_app_link',
     goUrl: String(promo.go_url || ''),
     landingUrl: normalizeApexLanding(promo.landing_url || ''),
     theme: String(promo.theme || ''),
@@ -247,7 +264,7 @@ export async function importApexAssets(agent, body = {}) {
     const dKey = dramaKeyOf(drama);
     const lang = String(drama.lang || '').toLowerCase();
     if (wantedLang && lang !== wantedLang) continue;
-    if (!importAll && wantedDramas.size && !wantedDramas.has(dKey)) continue;
+    if (!importAll && wantedDramas.size && !dramaMatchesWanted(wantedDramas, drama)) continue;
     for (const ep of Array.isArray(drama.episodes) ? drama.episodes : []) {
       const assetKey = String(ep.asset_key || '');
       if (!assetKey) continue;
@@ -267,7 +284,7 @@ export async function importApexAssets(agent, body = {}) {
     const dKey = dramaKeyOf(drama);
     const lang = String(drama.lang || '').toLowerCase();
     if (wantedLang && lang !== wantedLang) continue;
-    if (!importAll && wantedDramas.size && !wantedDramas.has(dKey)) continue;
+    if (!importAll && wantedDramas.size && !dramaMatchesWanted(wantedDramas, drama)) continue;
     const promo = promoOf(drama);
     const pv = promoValidation(agent, manifest, drama, promo, lang);
     const description = buildDescription(drama);
@@ -306,6 +323,8 @@ export async function importApexAssets(agent, body = {}) {
             apexBaseId: drama.base_id,
             language: lang,
             ownerSubId: pv.ownerSubId || pv.expectedSubId,
+            appOnly: promo.appOnly,
+            allowAppOnly: allowAppOnlyPolicy(agent),
           });
         }
         if (!linkCheck.ok) {

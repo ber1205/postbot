@@ -45,6 +45,11 @@ export function resolveApexAutomationConfig() {
     cookie: String((fileCfg && fileCfg.cookie) || process.env.STREAMX_APEX_COOKIE || ''),
     username: String((fileCfg && fileCfg.username) || process.env.STREAMX_APEX_USERNAME || ''),
     password: String((fileCfg && fileCfg.password) || process.env.STREAMX_APEX_PASSWORD || ''),
+    // 西语 App-only 大量存在；默认放行 generic_app_link，可通过配置显式关闭。
+    allowAppOnly: !(
+      (fileCfg && fileCfg.allowAppOnly === false) ||
+      String(process.env.STREAMX_APEX_ALLOW_APP_ONLY || '').trim() === '0'
+    ),
   };
 }
 
@@ -288,8 +293,9 @@ async function runStepSearch(cfg, language, sessionId, trace, opts = {}) {
   }
   const usable = items.filter((it) => Number(it.sections_total || 0) > 0 || Number(it.sections_ready || 0) > 0)
     .filter((it) => {
-      // 已有归属认领但链接未就绪/仅通用 App 链的，不在本轮自动下载。
+      // 已有归属认领但链接未就绪；generic App-only 在策略允许时可进入下载。
       if (!it.link_status) return true;
+      if (cfg.allowAppOnly && it.link_error === 'generic_app_link') return it.link_status === 'ok';
       return it.link_status === 'ok' && it.link_error !== 'generic_app_link';
     });
   usable.sort((a, b) => {
@@ -380,7 +386,7 @@ async function runStepLink(cfg, claimed, allowClaimNew, sessionId, trace, opts, 
         if (claim.link_status === 'error' || claim.link_status === 'no_sub_id') break;
       }
     }
-    if (claim.link_error === 'generic_app_link') {
+    if (claim.link_error === 'generic_app_link' && !cfg.allowAppOnly) {
       needsUser.push({ dramaKey: entry.key, code: 'E_LINK_GENERIC_APP', message: '仅取得 App/通用链接，不是单剧专属链接；按当前策略不自动下载' });
       continue;
     }
@@ -458,7 +464,9 @@ async function runStepVerify(agent, requested, trace, opts, needsUser, waiting) 
           needsUser.push({ dramaKey: entry.key, code: 'E_PROMO_INVALID', message: (drama.promoErrors || []).join('；') || '推广链接未就绪' });
           continue;
         }
-        verified.push(entry);
+        // 供应链内部 key 是 source:base_id，导入端按 manifest 的 drama_key 匹配；
+        // 校验通过时把两者同时带出，第 7 步优先使用 manifest key，避免“导入 0 条”。
+        verified.push({ ...entry, manifestDramaKey: drama.dramaKey });
       } else {
         still.push(entry);
       }
@@ -487,7 +495,7 @@ async function runStepHandoff(agent, verified, language, sessionId, trace, opts,
     return { imported: 0, skipped: 0, errors: [] };
   }
   const result = await importApexAssets(agent, {
-    dramaKeys: verified.map((v) => v.key),
+    dramaKeys: verified.map((v) => v.manifestDramaKey || v.key),
     language,
     mode: opts.importMode === 'copy' ? 'copy' : 'hardlink',
     max: Math.max(1, Math.min(200, Number(opts.maxImport) || 50)),

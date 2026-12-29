@@ -79,6 +79,24 @@ export async function verifyPromoLink(agent, content = {}, { force = false } = {
   if (!force && hit && Number(hit.expiresAt || 0) > now) return { ...hit, cached: true };
 
   const checkedAt = new Date().toISOString();
+  // App-only 策略：generic_app_link 是“App 内查看”的通用落地页，不能按普通落地页做健康判定。
+  if (content.allowAppOnly && (content.appOnly || content.linkError === 'generic_app_link')) {
+    const result = {
+      ok: true,
+      code: 'OK_APP_ONLY',
+      reason: 'App-only 链接按策略放行',
+      target: goUrl,
+      status: 0,
+      checkedAt,
+      expiresAt: now + GOOD_TTL_MS,
+      landingUrl,
+      appOnly: true,
+    };
+    cache[key] = result;
+    agent.store.save();
+    agent.log(`推广链接实测 通过（App-only 策略放行，${source}/${baseId || '-'} ${language}）`);
+    return { ...result, cached: false };
+  }
   let result;
   try {
     const res = await fetch(goUrl, {

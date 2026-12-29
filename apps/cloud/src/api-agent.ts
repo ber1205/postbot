@@ -10,7 +10,7 @@ import {
 } from './context';
 import { ensureSchema, hashToken, issueDeviceToken, newIdSafe } from './schema';
 import { refreshBatch, resumeNeedsLoginJobs } from './api-console';
-import { AT_TIME_GRACE_MS, applyJobSlotOutcome, isScheduledVerified, markSlotsReserved } from './schedule';
+import { AT_TIME_GRACE_MS, IMMEDIATE_GRACE_MS, applyJobSlotOutcome, isScheduledVerified, markSlotsReserved } from './schedule';
 import { syncLedger } from './quota-ledger';
 import { recordCleanupLedger, recordPublishCoverage } from './supply';
 import {
@@ -381,6 +381,8 @@ async function claimTask(env: Env, device: DeviceRow): Promise<any | null> {
 
   // 3) 发布任务（FIX-08：at_time 仅在 publish_at >= now-15min 且未超过计划日截止时可领取；native 仅未来可领取）
   const atTimeCutoff = new Date(Date.parse(now) - AT_TIME_GRACE_MS).toISOString();
+  // 立即发布模式由 run-now 写入 immediate + planDayEndAt；给足队列消化时间，避免 15 分钟宽限把同批任务判死。
+  const immediateCutoff = new Date(Date.parse(now) - IMMEDIATE_GRACE_MS).toISOString();
   const job = await env.DB.prepare(
     `SELECT j.* FROM jobs j JOIN accounts a ON a.id = j.account_id
      WHERE j.owner_id = ? AND j.device_id = ? AND j.status = 'PENDING'
@@ -394,12 +396,19 @@ async function claimTask(env: Env, device: DeviceRow): Promise<any | null> {
        AND NOT EXISTS (SELECT 1 FROM account_checks c WHERE c.account_id = j.account_id AND c.status IN ('PENDING','RUNNING'))
        AND (
          j.publish_at IS NULL OR j.publish_at = ''
-         OR (j.options_json NOT LIKE '%"nativeSchedule":true%' AND j.publish_at >= ? AND ? <= COALESCE(json_extract(j.options_json, '$.planDayEndAt'), '9999-12-31T23:59:59.999Z'))
+         OR (
+           j.options_json NOT LIKE '%"nativeSchedule":true%' AND
+           (
+             (j.options_json LIKE '%"immediate":true%' AND j.publish_at >= ?)
+             OR (j.options_json NOT LIKE '%"immediate":true%' AND j.publish_at >= ?)
+           )
+           AND ? <= COALESCE(json_extract(j.options_json, '$.planDayEndAt'), '9999-12-31T23:59:59.999Z')
+         )
          OR (j.options_json LIKE '%"nativeSchedule":true%' AND j.publish_at > ?)
        )
      ORDER BY j.priority DESC, j.created_at ASC, j.id ASC LIMIT 1`
   )
-    .bind(ownerId, device.id, now, now, atTimeCutoff, now, now)
+    .bind(ownerId, device.id, now, now, immediateCutoff, atTimeCutoff, now, now)
     .first<any>();
   if (job) {
     const leaseId = newIdSafe('lease');
@@ -633,15 +642,15 @@ async function agentJobStatus(req: Request, env: Env, device: DeviceRow, jobId: 
     // Phase 3：YouTube 当日上传限额已用尽 → 暂停会话，不反复重试，等待次日手动恢复
     if (errorCode === 'E_UPLOAD_LIMIT' && job.session_id) {
       try {
-        const quotaMsg = `YouTube 上传限额已用尽：${String(errorMessage || '').slice(0, 180)}（会话已暂停，等待次日恢复）`;
-        const paused = await env.DB.prepare(
-          `UPDATE publish_sessions SET status = 'PAUSED', error = ?, updated_at = ? WHERE id = ? AND owner_id = ? AND status = 'RUNNING'`
+        const quotaMsg = `YouTube 上传限额已用尽：${String(errorMessage || '').slice(0, 180)}（仅该 YouTube 任务失败，会话继续执行其他账号/任务）`;
+        const warned = await env.DB.prepare(
+          `UPDATE publish_sessions SET error = ?, updated_at = ? WHERE id = ? AND owner_id = ? AND status = 'RUNNING'`
         )
           .bind(quotaMsg, now, job.session_id, device.owner_id)
           .run();
-        if (Number(paused.meta?.changes || 0) === 1) {
+        if (Number(warned.meta?.changes || 0) === 1) {
           await env.DB.prepare(
-            `INSERT INTO session_events (id, owner_id, session_id, event, detail_json, created_at) VALUES (?, ?, ?, 'session.quota_paused', ?, ?)`
+            `INSERT INTO session_events (id, owner_id, session_id, event, detail_json, created_at) VALUES (?, ?, ?, 'session.quota_warning', ?, ?)`
           )
             .bind(
               newIdSafe('sev'),
@@ -886,6 +895,40 @@ async function agentBindUpdate(req: Request, env: Env, device: DeviceRow, sessio
   const allowed = ['OPENING', 'WAITING_LOGIN', 'DETECTED', 'FAILED'];
   if (!allowed.includes(incoming)) return fail(400, 'E_VALIDATION', '不支持的绑定状态');
   const now = nowIso();
+
+  // RELOGIN 的“登录成功”不应再要求人工二次确认：
+  // 如果 Agent 检测到的身份与该账号已有 target/label 对得上，直接恢复 ONLINE 并确认会话。
+  if (incoming === 'DETECTED' && session.kind === 'RELOGIN' && session.account_id) {
+    const account = await env.DB.prepare(`SELECT * FROM accounts WHERE id = ? AND owner_id = ?`)
+      .bind(session.account_id, device.owner_id)
+      .first<any>();
+    if (account) {
+      const detectedId = String(body.detectedId !== undefined ? body.detectedId : session.detected_id || '').trim().slice(0, 120);
+      const detectedName = String(body.detectedName !== undefined ? body.detectedName : session.detected_name || '').trim().slice(0, 120);
+      const norm = (v: any) => String(v || '').trim().toLowerCase();
+      const expected = [account.target_id, account.target_name, account.label].map(norm).filter(Boolean);
+      const matched = Boolean(expected.length && [norm(detectedId), norm(detectedName)].filter(Boolean).some((v) => expected.includes(v)));
+      if (matched || (!account.target_id && (detectedId || detectedName))) {
+        const t = nowIso();
+        const newTargetId = detectedId || detectedName || null;
+        await env.DB.prepare(
+          `UPDATE accounts SET status = 'ONLINE', target_id = COALESCE(?, target_id), target_name = COALESCE(?, target_name),
+             env_id = COALESCE(?, env_id), last_check_at = ?, last_online_at = ?, last_error = NULL, updated_at = ? WHERE id = ? AND owner_id = ?`
+        ).bind(
+          newTargetId, detectedName || newTargetId, session.env_id || null, t, t, t, account.id, device.owner_id
+        ).run();
+        await env.DB.prepare(
+          `UPDATE bind_sessions SET status = 'CONFIRMED', account_id = ?, label = ?, detected_id = ?, detected_name = ?,
+             confirmed_at = ?, updated_at = ? WHERE id = ?`
+        ).bind(
+          account.id, detectedName || account.label || account.target_name || '', detectedId || null, detectedName || null, t, t, sessionId
+        ).run();
+        await resumeNeedsLoginJobs(env, device.owner_id, account.id);
+        await notifyOwner(env, device.owner_id, 'accounts', device.id, { sessionId, accountId: account.id, autoConfirmed: true });
+        return json({ ok: true, autoConfirmed: true, account: { id: account.id, status: 'ONLINE' }, session: { id: sessionId, status: 'CONFIRMED' } });
+      }
+    }
+  }
   const fields = ['status = ?', 'updated_at = ?'];
   const binds: any[] = [incoming, now];
   if (body.envId !== undefined) {

@@ -22,6 +22,8 @@ export const PLATFORM_NAMES: Record<string, string> = {
 
 /** FIX-08：at_time 任务到点领取宽限 15 分钟；超时标记 NEEDS_MANUAL / E_AT_TIME_LATE，不再几小时后突然补发。 */
 export const AT_TIME_GRACE_MS = 15 * 60 * 1000;
+/** 立即发布/队列模式的可领取窗口；与 run-now 写入的 immediate 标记配套。 */
+export const IMMEDIATE_GRACE_MS = 4 * 60 * 60 * 1000;
 export const STOP_PRE_UPLOAD_STATUSES = ['ASSIGNED', 'OPENING'];
 export const STOP_IN_FLIGHT_STATUSES = ['UPLOADING', 'FILLING', 'SUBMITTING', 'VERIFYING'];
 export const STOP_JOB_STATUSES = [...STOP_PRE_UPLOAD_STATUSES, ...STOP_IN_FLIGHT_STATUSES];
@@ -596,7 +598,8 @@ export async function sweepMissedAtTimeJobs(
   const graceMs = opts.graceMs ?? AT_TIME_GRACE_MS;
   const nowMs = opts.nowMs ?? Date.now();
   const now = new Date(nowMs).toISOString();
-  const cutoff = new Date(nowMs - graceMs).toISOString();
+  // 先用最小宽限取超时候选，再按每行 immediate 策略分别判定，避免立即队列被 15 分钟扫掉。
+  const cutoff = new Date(nowMs - Math.min(graceMs, IMMEDIATE_GRACE_MS)).toISOString();
   const limit = Math.max(1, Math.min(200, Number(opts.limit) || 100));
   const rows = (await env.DB.prepare(
     `SELECT id, owner_id, batch_id, publish_at, options_json FROM jobs
@@ -611,13 +614,17 @@ export async function sweepMissedAtTimeJobs(
     .all<any>()).results || [];
   const jobIds: string[] = [];
   for (const row of rows) {
+    const immediate = String(row.options_json || '').includes('"immediate":true');
+    const rowGrace = opts.graceMs ?? (immediate ? IMMEDIATE_GRACE_MS : graceMs);
+    if (Date.parse(row.publish_at) >= nowMs - rowGrace) continue;
+    const minutes = Math.round(rowGrace / 60000);
     const res = await env.DB.prepare(
-      `UPDATE jobs SET status = 'NEEDS_MANUAL', step = '已超过 at_time 宽限', message = '超过计划时间 15 分钟仍未领取，已标记人工处理',
-         error_code = 'E_AT_TIME_LATE', error_message = '已超过 at_time 宽限（15 分钟）仍未领取，不再自动补发',
+      `UPDATE jobs SET status = 'NEEDS_MANUAL', step = '已超过 at_time 宽限', message = '超过计划时间宽限仍未领取，已标记人工处理',
+         error_code = 'E_AT_TIME_LATE', error_message = ?, 
          lease_id = NULL, lease_expires_at = NULL, finished_at = ?, updated_at = ?
        WHERE id = ? AND status = 'PENDING'`
     )
-      .bind(now, now, row.id)
+      .bind(`已超过 at_time 宽限（${minutes} 分钟）仍未领取，不再自动补发`, now, now, row.id)
       .run()
       .catch(() => null);
     if (Number(res?.meta?.changes || 0) !== 1) continue;

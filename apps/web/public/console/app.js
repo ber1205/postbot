@@ -65,6 +65,7 @@ const state = {
   planPreview: null,
   planPreviewBody: null,
   planBusy: false,
+  planNow: false,
   makeupChoice: 0,
   startBusy: false,
   lastStartResult: null,
@@ -819,7 +820,7 @@ function renderMaterials() {
             </div>`;
           }).join('')}
         </div>
-        <div class="hint" style="margin-top:8px">“补货”只下载缺口，按整剧下载；默认使用生产 owner，不再需要手工 hardlink。当前默认只自动下载 direct/单剧专属链，generic App-only 链先跳过；平台标签（泰语）允许并显示标记。</div>
+        <div class="hint" style="margin-top:8px">“补货”只下载缺口，按整剧下载；默认使用生产 owner，不再需要手工 hardlink。当前默认允许 generic App-only（按策略放行并向文案标记 app-only），平台标签（泰语）允许并显示标记。</div>
         <div class="hint" style="margin-top:4px">补货桥：${sup?.prep?.running ? '运行中' : (sup?.prep?.last?.status ? `上次 ${esc(sup.prep.last.status)} · ${esc(sup.prep.last.message || '')}` : '空闲')}${sup?.automationEnabled ? '' : ' · 未授权'}</div>
         ${cleanup.length ? `<div style="margin-top:10px"><h3>最近清理</h3><div class="scroll-x"><table class="queue-table"><thead><tr><th>时间</th><th>内容</th><th>状态</th><th>原因</th><th>释放</th></tr></thead><tbody>
           ${cleanup.map((r) => `<tr><td class="small nowrap">${fmtTime(r.createdAt)}</td><td>${esc(r.contentId || r.episodeKey || '-')}</td><td>${badge(r.state)}</td><td>${esc(r.reason || '-')}</td><td>${esc(fmtSize(r.diskFreedBytes))}</td></tr>`).join('')}
@@ -903,10 +904,11 @@ function currentPlanBody(includeMakeup = false) {
 
 function planModeCardsHtml() {
   const today = state.quota?.date || localTodayShanghai();
-  return `<div class="grid grid-3" style="margin-bottom:14px">
+  return `<div class="grid grid-4" style="margin-bottom:14px">
     <div class="option-card"><div class="chip-row"><strong>定时发布</strong><span class="lang-chip">未来</span></div><div class="hint" style="margin:6px 0">排未来日期/时段。YouTube 可原生；TikTok/IG/FB/X 到点需电脑在线。</div><button type="button" class="btn btn-ghost btn-sm" data-action="plan-mode" data-mode="schedule">用这张任务单</button></div>
     <div class="option-card"><div class="chip-row"><strong>今天发布</strong><span class="lang-chip ok">尽快</span></div><div class="hint" style="margin:6px 0">使用今天最早空闲时段；不排已经过去的时段。</div><button type="button" class="btn btn-ghost btn-sm" data-action="plan-mode" data-mode="today">设为今天</button></div>
-    <div class="option-card"><div class="chip-row"><strong>余额发布</strong><span class="lang-chip warn">独立</span></div><div class="hint" style="margin:6px 0">使用历史剩余 / 今日未使用存量；不需要先创建今日基准计划。</div><button type="button" class="btn btn-primary btn-sm" data-action="balance-open">打开余额</button></div>
+    <div class="option-card"><div class="chip-row"><strong>立即发布</strong><span class="lang-chip bad">现在</span></div><div class="hint" style="margin:6px 0">启动后立即把本次 PENDING 任务转为立即队列，按账号错峰，不等待 09:00 槽位。</div><button type="button" class="btn btn-primary btn-sm" data-action="plan-now">立即发布</button></div>
+    <div class="option-card"><div class="chip-row"><strong>余额发布</strong><span class="lang-chip warn">独立</span></div><div class="hint" style="margin:6px 0">使用历史剩余 / 今日未使用存量；不需要先创建今日基准计划。</div><button type="button" class="btn btn-ghost btn-sm" data-action="balance-open">打开余额</button></div>
   </div>`;
 }
 
@@ -1150,6 +1152,7 @@ function renderPlanSessionHtml() {
       </div>
       <div class="chip-row">
         ${session.status ? badge(session.status) : ''}
+        ${sid && String(session.status || '') === 'RUNNING' ? `<button type="button" class="btn btn-primary btn-sm" data-action="run-session-now" data-id="${esc(sid)}">立即执行</button>` : ''}
         ${sid && active ? `<button type="button" class="btn btn-ghost btn-sm" data-action="stop-session" data-id="${esc(sid)}">停止会话</button>` : ''}
         <button type="button" class="btn btn-ghost btn-sm" data-goto="plan">余额发布</button>
         <button type="button" class="btn btn-ghost btn-sm" data-goto="reports">执行</button>
@@ -1701,6 +1704,7 @@ function openStartPlanConfirm() {
         <dt>计划</dt><dd>${esc(f.planDays)} 天 × 每天 ${esc(f.dramasPerDay)} 部 · 语种 ${esc(safeArr(f.languages).map(langLabel).join('、'))}</dd>
         <dt>补发</dt><dd>${esc(state.makeupChoice)} 部（额外）</dd>
         <dt>时区</dt><dd>${esc(Object.values(p.timezonesByLanguage || {}).join(' / ') || '-')}</dd>
+        ${state.planNow ? '<dt>发布方式</dt><dd><strong>立即发布</strong>：启动后把 PENDING 任务转入立即队列，按账号 3 分钟错峰，不再等待 09:00 槽位</dd>' : ''}
         <dt>预演任务</dt><dd>${safeArr(p.itemsPreview).length} 条任务 · 阻断项 0</dd>
         <dt>previewHash</dt><dd class="mono">${esc(p.previewHash)}</dd>
       </dl>
@@ -1720,6 +1724,7 @@ async function confirmStartPlan() {
     return;
   }
   closeModal();
+  const immediate = Boolean(state.planNow);
   state.startBusy = true;
   renderPlanPreviewArea();
   const body = { ...currentPlanBody(false), makeupDramas: Number(state.makeupChoice) || 0, previewHash: p.previewHash };
@@ -1734,18 +1739,28 @@ async function confirmStartPlan() {
       timeout: 90000,
     });
     const launched = await api(`/api/sessions/${encodeURIComponent(sessionId)}/launch`, { method: 'POST', body: {}, timeout: 90000 });
+    let immediateResult = null;
+    if (immediate) {
+      try {
+        immediateResult = await api(`/api/sessions/${encodeURIComponent(sessionId)}/run-now`, { method: 'POST', body: {}, timeout: 90000 });
+      } catch (error) {
+        toast(`已启动，但转立即执行失败：${error.message || '未知错误'}`, 'error');
+      }
+    }
     state.lastStartResult = {
       sessionId,
       materializedJobs: Number(launched.materializedJobs || 0),
+      immediate: immediateResult,
       detail: launched,
       at: new Date().toISOString(),
     };
     state.activeSessionId = sessionId;
     state.planPreview = null;
     state.planPreviewBody = null;
+    state.planNow = false;
     state.makeupChoice = 0;
     state.startBusy = false;
-    toast(`已启动：真实物化任务 ${state.lastStartResult.materializedJobs} 个`, 'success');
+    toast(`已启动：真实物化任务 ${state.lastStartResult.materializedJobs} 个${immediateResult ? `，已转立即队列 ${immediateResult.shifted} 条` : ''}`, 'success');
     renderPlanPreviewArea();
     try {
       await loadPlanSessionExtras(sessionId);
@@ -1982,6 +1997,18 @@ function openStopConfirm(sessionId) {
     </div>`, true);
 }
 
+async function executeSessionNow(sessionId) {
+  if (!sessionId) return;
+  toast('正在把本次 PENDING 任务转入立即队列…', '');
+  const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}/run-now`, {
+    method: 'POST',
+    body: {},
+    timeout: 90000,
+  });
+  toast(`已转立即队列：${data.shifted || 0} 条，按 ${data.staggerMinutes || 3} 分钟/账号错峰`, 'success');
+  await loadPlan();
+}
+
 async function stopSessionFlow(sessionId) {
   if (!sessionId) return;
   closeModal();
@@ -2194,6 +2221,7 @@ async function handleAction(action, ds, el) {
         return;
       case 'plan-mode': {
         const mode = String(ds.mode || 'schedule');
+        state.planNow = false;
         if (mode === 'today') {
           state.planForm.startDate = state.quota?.date || localTodayShanghai();
           state.planForm.planDays = 1;
@@ -2205,6 +2233,20 @@ async function handleAction(action, ds, el) {
         }
         return;
       }
+      case 'plan-now': {
+        state.planNow = true;
+        state.planForm.startDate = state.quota?.date || localTodayShanghai();
+        state.planForm.planDays = 1;
+        state.planPreview = null;
+        state.planPreviewBody = null;
+        state.planSeq = (state.planSeq || 0) + 1;
+        renderPlan();
+        toast('已选择立即发布：预演 → 启动后将自动按账号错峰立即执行', 'success');
+        return;
+      }
+      case 'run-session-now':
+        await executeSessionNow(ds.id);
+        return;
       case 'apply-topup':
         openTopupConfirm(Number(ds.choice));
         return;

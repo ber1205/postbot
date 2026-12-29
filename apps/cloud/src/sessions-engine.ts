@@ -1106,6 +1106,11 @@ export async function finalizeDoneSessions(env: any): Promise<number> {
      JOIN plans p ON p.session_id = ps.id AND p.status != 'CANCELLED'
      JOIN plan_items pi ON pi.plan_id = p.id
      WHERE ps.status = 'RUNNING'
+       AND NOT EXISTS (
+         SELECT 1 FROM jobs j
+         WHERE j.session_id = ps.id
+           AND j.status IN ('PENDING','ASSIGNED','OPENING','UPLOADING','FILLING','SUBMITTING','VERIFYING')
+       )
      GROUP BY ps.id`
   )
     .bind()
