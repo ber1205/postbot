@@ -31,6 +31,8 @@ export const MAX_RELAY_CHUNKS = 500;
 
 export const IDLE_ENV_MIN_MS = 180 * 1000;
 export const IDLE_ENV_MAX_MS = 300 * 1000;
+// 单设备同时存活的 Chrome 环境上限：发布期间只保留当前任务环境 + 少量检查/绑定环境，避免 8 账号场景内存膨胀。
+export const MAX_RUNNING_ENVS = 3;
 export const EXTENSION_WAIT_CAP_MS = 25000;
 export const JOB_TIMEOUT_MS = 25 * 60 * 1000;
 export const BIND_SESSION_TTL_MS = 15 * 60 * 1000;

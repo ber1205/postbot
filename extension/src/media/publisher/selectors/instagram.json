@@ -1,17 +1,20 @@
 {
   "platform": "instagram",
-  "version": 1,
-  "updatedAt": "2026-11-29",
+  "version": 2,
+  "updatedAt": "2026-12-29",
   "selectors": {
     "fileInput": "input[type=file][accept*='video'], input[type=file]",
     "caption": "textarea[aria-label*='caption' i], div[contenteditable='true'][aria-label*='caption' i], div[contenteditable='true'][aria-label*='配文'], div[contenteditable='true'][aria-label*='说明'], div[role='dialog'] div[contenteditable='true'], textarea",
     "next": "",
     "share": "",
+    "crop": "div[role='dialog'] button, div[role='dialog'] [role='radio']",
+    "original": "div[role='dialog'] [aria-label*='Original' i], div[role='dialog'] [aria-label*='原版'], div[role='dialog'] [aria-label*='原始']",
     "toast": "div[role='dialog'] img[alt*='preview'], div[role='alert']",
     "login": "input[name='username'], a[href*='/accounts/login']"
   },
   "texts": {
     "next": ["Next", "下一步"],
+    "original": ["Original", "原版", "原始", "原始尺寸", "Original size"],
     "share": ["Share", "分享"],
     "create": ["Create", "新建"],
     "success": ["Your post has been shared", "已分享"]

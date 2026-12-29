@@ -13,6 +13,7 @@ import { refreshBatch, resumeNeedsLoginJobs } from './api-console';
 import { AT_TIME_GRACE_MS, IMMEDIATE_GRACE_MS, applyJobSlotOutcome, isScheduledVerified, markSlotsReserved } from './schedule';
 import { syncLedger } from './quota-ledger';
 import { recordCleanupLedger, recordPublishCoverage } from './supply';
+import { extractPlatformPostId } from './platform-identity';
 import {
   addMs,
   base64ToBytes,
@@ -391,6 +392,7 @@ async function claimTask(env: Env, device: DeviceRow): Promise<any | null> {
        AND (j.session_id IS NULL OR EXISTS (SELECT 1 FROM publish_sessions ps WHERE ps.id = j.session_id AND ps.status = 'RUNNING'))
        AND a.enabled = 1 AND a.status = 'ONLINE' AND a.owner_id = j.owner_id
        AND (a.next_allowed_at IS NULL OR a.next_allowed_at <= ?)
+       AND NOT (j.platform = 'youtube' AND a.quota_limited_until IS NOT NULL AND a.quota_limited_until > ?)
        AND NOT EXISTS (SELECT 1 FROM jobs j2 WHERE j2.account_id = j.account_id AND j2.status IN ('ASSIGNED','OPENING','UPLOADING','FILLING','SUBMITTING','VERIFYING'))
        AND NOT EXISTS (SELECT 1 FROM bind_sessions b WHERE b.account_id = j.account_id AND b.status IN ('PENDING','OPENING','WAITING_LOGIN','DETECTED'))
        AND NOT EXISTS (SELECT 1 FROM account_checks c WHERE c.account_id = j.account_id AND c.status IN ('PENDING','RUNNING'))
@@ -408,16 +410,21 @@ async function claimTask(env: Env, device: DeviceRow): Promise<any | null> {
        )
      ORDER BY j.priority DESC, j.created_at ASC, j.id ASC LIMIT 1`
   )
-    .bind(ownerId, device.id, now, now, immediateCutoff, atTimeCutoff, now, now)
+    .bind(ownerId, device.id, now, now, now, immediateCutoff, atTimeCutoff, now, now)
     .first<any>();
   if (job) {
     const leaseId = newIdSafe('lease');
     const leaseExpires = addMs(25 * 60 * 1000);
     const res = await env.DB.prepare(
       `UPDATE jobs SET status = 'ASSIGNED', progress = 0, step = '设备已接单', message = NULL, attempt = attempt + 1,
-       lease_id = ?, lease_expires_at = ?, started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ? AND status = 'PENDING'`
+       lease_id = ?, lease_expires_at = ?, started_at = COALESCE(started_at, ?), last_submit_at = ?,
+       queue_wait_ms = ?, updated_at = ? WHERE id = ? AND status = 'PENDING'`
     )
-      .bind(leaseId, leaseExpires, now, now, job.id)
+      .bind(
+        leaseId, leaseExpires, now, now,
+        Math.max(0, Date.now() - Date.parse(String(job.publish_at || job.not_before || job.created_at || now))),
+        now, job.id
+      )
       .run();
     if (Number(res.meta?.changes || 0) === 1) {
       const updated = await env.DB.prepare(`SELECT * FROM jobs WHERE id = ?`).bind(job.id).first<any>();
@@ -537,6 +544,59 @@ async function agentJobState(env: Env, device: DeviceRow, jobId: string): Promis
   });
 }
 
+function jsonField(value: any, max = 6000): string | null {
+  if (value === undefined || value === null) return null;
+  try {
+    return JSON.stringify(value).slice(0, max);
+  } catch {
+    return null;
+  }
+}
+
+async function recordJobSubmission(
+  env: Env,
+  job: any,
+  fields: {
+    attempt: number;
+    status: string;
+    resultUrl: string;
+    platformPostId: string;
+    errorCode: string;
+    errorMessage: string;
+    submittedAt: string;
+    finishedAt: string;
+    mediaJson: string | null;
+    readbackJson: string | null;
+    baselineJson: string | null;
+  }
+): Promise<void> {
+  const id = `sub_${String(job.id)}_${Math.max(1, Number(fields.attempt) || 1)}`;
+  await env.DB.prepare(
+    `INSERT OR REPLACE INTO job_submissions
+      (id, owner_id, job_id, attempt, account_id, platform, status, result_url, platform_post_id, error_code, error_message, submitted_at, finished_at, detail_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      id,
+      job.owner_id,
+      job.id,
+      Math.max(1, Number(fields.attempt) || 1),
+      job.account_id || '',
+      job.platform || '',
+      fields.status,
+      fields.resultUrl || '',
+      fields.platformPostId || '',
+      fields.errorCode || '',
+      fields.errorMessage || '',
+      fields.submittedAt || '',
+      fields.finishedAt || '',
+      JSON.stringify({ media: fields.mediaJson, readback: fields.readbackJson, baseline: fields.baselineJson }).slice(0, 8000),
+      nowIso()
+    )
+    .run()
+    .catch((error) => console.warn('[job_submissions] insert failed', error));
+}
+
 async function agentJobStatus(req: Request, env: Env, device: DeviceRow, jobId: string): Promise<Response> {
   const body = await readJson<any>(req);
   const status = String(body.status || '');
@@ -592,17 +652,47 @@ async function agentJobStatus(req: Request, env: Env, device: DeviceRow, jobId: 
         ? String(body.message || '').slice(0, 500)
         : job.message;
   const isTerminal = TERMINAL.includes(statusForWrite);
+  const mediaJson = jsonField(body.media);
+  const readbackJson = jsonField(body.readback);
+  const baselineJson = jsonField(body.baseline);
+  const platformPostId = String(body.platformPostId || extractPlatformPostId(job.platform, body.resultUrl !== undefined ? body.resultUrl : job.result_url) || '').slice(0, 120);
 
   if (isTerminal) {
     const resultUrl = body.resultUrl !== undefined ? String(body.resultUrl || '').slice(0, 500) : job.result_url;
     const errorCode = overrideErrorCode !== null ? overrideErrorCode : body.errorCode !== undefined ? String(body.errorCode || '').slice(0, 80) : null;
     const errorMessage = overrideErrorMessage !== null ? overrideErrorMessage : body.errorMessage !== undefined ? String(body.errorMessage || '').slice(0, 1000) : null;
+    const lastSubmitAt = job.last_submit_at || now;
+    const platformWaitMs = Math.max(0, Date.now() - Date.parse(String(job.started_at || job.last_submit_at || now)));
     await env.DB.prepare(
       `UPDATE jobs SET status = ?, progress = ?, step = ?, message = ?, result_url = ?, error_code = ?, error_message = ?,
+       platform_post_id = COALESCE(?, platform_post_id), media_json = COALESCE(?, media_json), readback_json = COALESCE(?, readback_json),
+       baseline_json = COALESCE(?, baseline_json), last_submit_at = COALESCE(?, last_submit_at), platform_wait_ms = ?,
        lease_id = NULL, lease_expires_at = NULL, finished_at = ?, updated_at = ? WHERE id = ?`
     )
-      .bind(statusForWrite, progress, stepRaw, message || null, resultUrl || null, errorCode, errorMessage, now, now, jobId)
+      .bind(
+        statusForWrite, progress, stepRaw, message || null, resultUrl || null, errorCode, errorMessage,
+        platformPostId || null, mediaJson, readbackJson, baselineJson, lastSubmitAt, platformWaitMs,
+        now, now, jobId
+      )
       .run();
+    await recordJobSubmission(env, job, {
+      attempt: Number(job.attempt || 1),
+      status: statusForWrite,
+      resultUrl: String(resultUrl || ''),
+      platformPostId,
+      errorCode: String(errorCode || ''),
+      errorMessage: String(errorMessage || ''),
+      submittedAt: lastSubmitAt,
+      finishedAt: now,
+      mediaJson,
+      readbackJson,
+      baselineJson,
+    });
+    if (job.platform === 'youtube' && statusForWrite === 'SUCCESS') {
+      await env.DB.prepare(
+        `UPDATE accounts SET quota_limited_until = NULL, quota_reason = NULL, quota_platform = NULL, updated_at = ? WHERE id = ? AND owner_id = ?`
+      ).bind(now, job.account_id, device.owner_id).run().catch(() => undefined);
+    }
 
     const settings = getDeviceSettings(device);
     const waitMs = (settings.intervalMin + Math.floor(Math.random() * (settings.intervalMax - settings.intervalMin + 1))) * 1000;
@@ -639,7 +729,17 @@ async function agentJobStatus(req: Request, env: Env, device: DeviceRow, jobId: 
         console.warn('[coverage] write failed', error)
       );
     }
-    // Phase 3：YouTube 当日上传限额已用尽 → 暂停会话，不反复重试，等待次日手动恢复
+    // Phase 3：YouTube 当日上传限额已用尽 → 记录账号配额到期（预览/下一轮跳过），不暂停整个会话
+    if (errorCode === 'E_UPLOAD_LIMIT') {
+      try {
+        const quotaUntil = addMs(24 * 60 * 60 * 1000);
+        await env.DB.prepare(
+          `UPDATE accounts SET quota_limited_until = ?, quota_reason = ?, quota_platform = 'youtube', updated_at = ? WHERE id = ? AND owner_id = ?`
+        ).bind(quotaUntil, `YouTube 上传限额：${String(errorMessage || '').slice(0, 180)}`, now, job.account_id, device.owner_id).run();
+      } catch (error) {
+        console.warn('[quota] account quota state write failed', error);
+      }
+    }
     if (errorCode === 'E_UPLOAD_LIMIT' && job.session_id) {
       try {
         const quotaMsg = `YouTube 上传限额已用尽：${String(errorMessage || '').slice(0, 180)}（仅该 YouTube 任务失败，会话继续执行其他账号/任务）`;
@@ -681,10 +781,16 @@ async function agentJobStatus(req: Request, env: Env, device: DeviceRow, jobId: 
     }
     await notifyOwner(env, device.owner_id, 'job', device.id, { jobId, status: statusForWrite });
   } else {
+    const enteringSubmit = ['FILLING', 'SUBMITTING'].includes(statusForWrite) && !['FILLING', 'SUBMITTING'].includes(String(job.status || ''));
     await env.DB.prepare(
-      `UPDATE jobs SET status = ?, progress = ?, step = ?, message = ?, lease_expires_at = ?, updated_at = ? WHERE id = ?`
+      `UPDATE jobs SET status = ?, progress = ?, step = ?, message = ?, lease_expires_at = ?,
+       media_json = COALESCE(?, media_json), readback_json = COALESCE(?, readback_json), baseline_json = COALESCE(?, baseline_json),
+       platform_post_id = COALESCE(?, platform_post_id), last_submit_at = COALESCE(?, last_submit_at), updated_at = ? WHERE id = ?`
     )
-      .bind(statusForWrite, progress, stepRaw, message || null, addMs(25 * 60 * 1000), now, jobId)
+      .bind(
+        statusForWrite, progress, stepRaw, message || null, addMs(25 * 60 * 1000),
+        mediaJson, readbackJson, baselineJson, platformPostId || null, enteringSubmit ? now : null, now, jobId
+      )
       .run();
     await notifyOwner(env, device.owner_id, 'job', device.id, { jobId, status: statusForWrite });
   }

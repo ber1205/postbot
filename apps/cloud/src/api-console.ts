@@ -4,19 +4,22 @@ import { getDeviceSettings, getSessionUser, notifyOwner, parseJsonSafe, realtime
 import { ensureSchema, hashToken, newIdSafe } from './schema';
 import { isValidFacebookPageRow, isValidFacebookPageTarget, isValidFacebookTargetId } from './fb-target';
 
-const MIN_EXTENSION_VERSION = '2.2.10';
+const MIN_EXTENSION_VERSION = '2.2.12';
 import { handlePlans, normalizeLanguages, parseAccountLanguages } from './planner';
 import { computeReconcile, getMatrixView, seedMatrix } from './account-matrix';
 import { handleMaterials, handleQuota, handleSessions } from './sessions';
 import { handlePlatformPolicy } from './schedule';
 import {
   createSupplyOrder,
+  episodeKeyForContent,
   listCleanupLedger,
   listPublishCoverage,
   listSupplyOrders,
   recordCleanupLedger,
   supplyOrderView,
 } from './supply';
+import { extractPlatformPostId, platformUrlLooksPublished } from './platform-identity';
+import { finalizeDoneSessions } from './sessions-engine';
 import {
   addMs,
   clampInt,
@@ -542,6 +545,9 @@ export async function handleConsoleApi(
         lastOnlineAt: r.last_online_at,
         lastJobAt: r.last_job_at,
         nextAllowedAt: r.next_allowed_at,
+        quotaLimitedUntil: r.quota_limited_until || null,
+        quotaReason: r.quota_reason || '',
+        quotaPlatform: r.quota_platform || '',
         lastError: r.last_error,
         createdAt: r.created_at,
         updatedAt: r.updated_at,
@@ -1248,35 +1254,220 @@ export async function handleConsoleApi(
       )
         .bind(parts[2], ownerId)
         .all<any>()).results || [];
-      return json({ ok: true, job: jobView(job), events: events.reverse(), evidence });
+      const submissions = (await env.DB.prepare(
+        `SELECT id, attempt, status, result_url, platform_post_id, error_code, error_message, submitted_at, finished_at, detail_json, created_at
+         FROM job_submissions WHERE job_id = ? AND owner_id = ? ORDER BY attempt DESC, created_at DESC LIMIT 50`
+      )
+        .bind(parts[2], ownerId)
+        .all<any>()).results || [];
+      return json({ ok: true, job: jobView(job), events: events.reverse(), evidence, submissions });
+    }
+    if (parts.length === 4 && parts[3] === 'confirm-published' && method === 'POST') {
+      const jobId = parts[2];
+      const body = await readJson<any>(req).catch(() => ({} as any));
+      const job = await env.DB.prepare(`SELECT * FROM jobs WHERE id = ? AND owner_id = ?`).bind(jobId, ownerId).first<any>();
+      if (!job) return fail(404, 'E_NOT_FOUND', '任务不存在');
+      if (!['NEEDS_MANUAL', 'UNVERIFIED'].includes(job.status)) {
+        return fail(409, 'E_CONFLICT', `当前状态 ${job.status} 不是待确认状态`);
+      }
+      const url = String(body.url || '').trim();
+      if (!platformUrlLooksPublished(job.platform, url)) {
+        return fail(400, 'E_VALIDATION', '请填写该平台真实帖子/视频链接（不能是主页链接）');
+      }
+      const content = await env.DB.prepare(`SELECT * FROM contents WHERE id = ? AND owner_id = ?`).bind(job.content_id, ownerId).first<any>();
+      if (!content) return fail(404, 'E_NOT_FOUND', '素材不存在');
+      const duplicate = await env.DB.prepare(
+        `SELECT id, result_url FROM jobs WHERE owner_id = ? AND content_id = ? AND account_id = ? AND platform = ? AND status = 'SUCCESS' AND id != ? LIMIT 1`
+      )
+        .bind(ownerId, job.content_id, job.account_id, job.platform, jobId)
+        .first<any>();
+      if (duplicate) {
+        return fail(409, 'E_DUPLICATE_PUBLISHED', `同一内容/账号/平台已有成功任务 ${duplicate.id}，不能重复记账`, { duplicate });
+      }
+      const now = nowIso();
+      const operator = String(body.operator || body.by || (user as any).username || user.id || 'admin').slice(0, 80);
+      const note = String(body.note || '').slice(0, 500);
+      const postId = String(extractPlatformPostId(job.platform, url) || body.platformPostId || '').slice(0, 120);
+      const attempt = Math.max(1, Number(job.attempt) || 1);
+      const episodeKey = episodeKeyForContent(content);
+      const covId = newIdSafe('cov');
+      const eventId = newIdSafe('evt');
+      const submissionId = `sub_${jobId}_${attempt}`;
+      const detail = JSON.stringify({ url, note, operator, attempt, source: 'manual-confirm' }).slice(0, 2000);
+      const mediaJson = job.media_json || null;
+      const readbackJson = job.readback_json || null;
+      const baselineJson = job.baseline_json || null;
+      await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE jobs SET status = 'SUCCESS', progress = 100, step = '人工确认已发布', message = ?, result_url = ?, platform_post_id = ?,
+           error_code = NULL, error_message = NULL, confirmed_at = ?, confirmed_by = ?, confirm_note = ?,
+           lease_id = NULL, lease_expires_at = NULL, finished_at = ?, updated_at = ? WHERE id = ? AND owner_id = ?`
+        ).bind(note || '运营人工确认已发布', url, postId || null, now, operator, note || null, now, now, jobId, ownerId),
+        env.DB.prepare(
+          `UPDATE plan_items SET status = 'SUCCESS', updated_at = ? WHERE job_id = ? AND owner_id = ?`
+        ).bind(now, jobId, ownerId),
+        env.DB.prepare(
+          `UPDATE schedule_slots SET status = 'PUBLISHED', error = NULL, verified_at = COALESCE(verified_at, ?), updated_at = ? WHERE owner_id = ? AND job_id = ? AND status IN ('PLANNED','RESERVED','SCHEDULED','FAILED')`
+        ).bind(now, now, ownerId, jobId),
+        env.DB.prepare(
+          `INSERT INTO publish_coverage
+            (id, owner_id, episode_key, content_id, account_id, platform, status, job_id, result_url, published_at, source, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'PUBLISHED', ?, ?, ?, 'manual-confirm', ?, ?)
+           ON CONFLICT(owner_id, episode_key, account_id) DO UPDATE SET
+             content_id = excluded.content_id, platform = excluded.platform, status = 'PUBLISHED', job_id = excluded.job_id,
+             result_url = excluded.result_url, published_at = excluded.published_at, updated_at = excluded.updated_at`
+        ).bind(covId, ownerId, episodeKey, job.content_id, job.account_id, job.platform, jobId, url, now, now, now),
+        env.DB.prepare(
+          `INSERT OR REPLACE INTO job_submissions
+            (id, owner_id, job_id, attempt, account_id, platform, status, result_url, platform_post_id, error_code, error_message, submitted_at, finished_at, detail_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'SUCCESS', ?, ?, '', '', ?, ?, ?, ?)`
+        ).bind(
+          submissionId, ownerId, jobId, attempt, job.account_id, job.platform, url, postId || null,
+          job.last_submit_at || job.started_at || now, now, detail, now
+        ),
+        env.DB.prepare(
+          `INSERT INTO job_events (id, owner_id, job_id, level, step, message, detail_json, created_at) VALUES (?, ?, ?, 'INFO', '人工确认已发布', ?, ?, ?)`
+        ).bind(eventId, ownerId, jobId, note || '运营人工确认已发布', detail, now),
+      ]);
+      await refreshBatch(env, job.batch_id);
+      await finalizeDoneSessions(env).catch(() => 0);
+      await notifyOwner(env, ownerId, 'job', job.device_id, { jobId, status: 'SUCCESS', manualConfirm: true });
+      return json({ ok: true, jobId, status: 'SUCCESS', resultUrl: url, platformPostId: postId, coverage: true });
+    }
+    if (parts.length === 4 && parts[3] === 'confirm-not-published' && method === 'POST') {
+      const jobId = parts[2];
+      const body = await readJson<any>(req).catch(() => ({} as any));
+      const job = await env.DB.prepare(`SELECT * FROM jobs WHERE id = ? AND owner_id = ?`).bind(jobId, ownerId).first<any>();
+      if (!job) return fail(404, 'E_NOT_FOUND', '任务不存在');
+      if (!['NEEDS_MANUAL', 'UNVERIFIED'].includes(job.status)) {
+        return fail(409, 'E_CONFLICT', `当前状态 ${job.status} 不是待确认状态`);
+      }
+      const now = nowIso();
+      const operator = String(body.operator || body.by || (user as any).username || user.id || 'admin').slice(0, 80);
+      const note = String(body.note || '').slice(0, 500);
+      await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE jobs SET status = 'FAILED', step = '人工确认未发布', message = ?, result_url = NULL, platform_post_id = NULL,
+           error_code = 'E_CONFIRMED_NOT_PUBLISHED', error_message = ?, confirmed_at = ?, confirmed_by = ?, confirm_note = ?,
+           lease_id = NULL, lease_expires_at = NULL, finished_at = ?, updated_at = ? WHERE id = ? AND owner_id = ?`
+        ).bind(note || '运营确认未发布，可重新尝试', note || '运营确认未发布，可重新尝试', now, operator, note || null, now, now, jobId, ownerId),
+        env.DB.prepare(`UPDATE plan_items SET status = 'FAILED', updated_at = ? WHERE job_id = ? AND owner_id = ?`).bind(now, jobId, ownerId),
+        env.DB.prepare(
+          `UPDATE schedule_slots SET status = 'FAILED', error = 'E_CONFIRMED_NOT_PUBLISHED', updated_at = ? WHERE owner_id = ? AND job_id = ? AND status IN ('PLANNED','RESERVED','SCHEDULED','FAILED')`
+        ).bind(now, ownerId, jobId),
+        // 人工已核对平台侧未留帖：清空该任务待确认提交记录中的链接/post id，避免阻断后续重试；保留历史行与审计。
+        env.DB.prepare(
+          `UPDATE job_submissions SET status = 'CONFIRMED_NOT_PUBLISHED', result_url = NULL, platform_post_id = NULL,
+           error_code = 'E_CONFIRMED_NOT_PUBLISHED', error_message = ?, detail_json = COALESCE(detail_json, '{}')
+           WHERE owner_id = ? AND job_id = ? AND status IN ('NEEDS_MANUAL','UNVERIFIED')`
+        ).bind(note || '运营确认未发布', ownerId, jobId),
+        env.DB.prepare(
+          `INSERT INTO job_events (id, owner_id, job_id, level, step, message, detail_json, created_at) VALUES (?, ?, ?, 'WARN', '人工确认未发布', ?, ?, ?)`
+        ).bind(newIdSafe('evt'), ownerId, jobId, note || '运营确认未发布，可重新尝试', JSON.stringify({ operator, note, clearedSubmissions: true }).slice(0, 2000), now),
+      ]);
+      await refreshBatch(env, job.batch_id);
+      await notifyOwner(env, ownerId, 'job', job.device_id, { jobId, status: 'FAILED', manualNotPublished: true });
+      return json({ ok: true, jobId, status: 'FAILED', retryable: true, note });
     }
     if (parts.length === 4 && parts[3] === 'retry' && method === 'POST') {
       const jobId = parts[2];
+      const body = await readJson<any>(req).catch(() => ({} as any));
       const job = await env.DB.prepare(`SELECT * FROM jobs WHERE id = ? AND owner_id = ?`).bind(jobId, ownerId).first<any>();
       if (!job) return fail(404, 'E_NOT_FOUND', '任务不存在');
       if (!['FAILED', 'NEEDS_MANUAL', 'NEEDS_LOGIN', 'UNVERIFIED'].includes(job.status)) {
         return fail(409, 'E_CONFLICT', '当前状态不可重试');
       }
       if (job.status === 'NEEDS_MANUAL' || job.status === 'UNVERIFIED') {
-        const body = await readJson<any>(req).catch(() => ({}));
         if (!body.confirm) {
           return fail(409, 'E_CONFLICT', '该任务可能已提交到平台，请先人工确认未发布后，再携带确认参数重试，避免重复发布');
         }
+      }
+      // 已经尝试多次且仍未确认的任务：必须先走 confirm-not-published，确认平台侧未留帖，才允许再次提交。
+      if (Number(job.attempt || 0) >= 2 && job.error_code !== 'E_CONFIRMED_NOT_PUBLISHED') {
+        return fail(409, 'E_PREFLIGHT_REQUIRED', '该任务已至少提交两次但仍未确认；请先在任务详情执行「确认未发布/可重试」并核对平台侧无重复帖，再重试');
+      }
+      // 重试前幂等检查：同一内容/账号/平台已有成功、覆盖或平台 post id 时禁止再次提交。
+      if (job.platform_post_id) {
+        return fail(409, 'E_DUPLICATE_PUBLISHED', '该任务已记录平台 post id，不能再次上传；请人工核对或使用确认已发布');
+      }
+      const duplicateJob = await env.DB.prepare(
+        `SELECT id, result_url FROM jobs WHERE owner_id = ? AND content_id = ? AND account_id = ? AND platform = ? AND status = 'SUCCESS' AND id != ? LIMIT 1`
+      )
+        .bind(ownerId, job.content_id, job.account_id, job.platform, jobId)
+        .first<any>();
+      if (duplicateJob) {
+        return fail(409, 'E_DUPLICATE_PUBLISHED', `同一内容/账号/平台已有成功任务 ${duplicateJob.id}，禁止再次上传`, { duplicate: duplicateJob });
+      }
+      const duplicateCoverage = await env.DB.prepare(
+        `SELECT episode_key, job_id, result_url FROM publish_coverage WHERE owner_id = ? AND content_id = ? AND account_id = ? AND status = 'PUBLISHED' LIMIT 1`
+      )
+        .bind(ownerId, job.content_id, job.account_id)
+        .first<any>();
+      if (duplicateCoverage) {
+        return fail(409, 'E_DUPLICATE_PUBLISHED', '同一内容/账号已有发布覆盖记录，禁止再次上传；如需重发请走显式重发流程', { coverage: duplicateCoverage });
+      }
+      // 历史提交记录去重：任何一次历史提交若记录了真实已发链接/平台 post id，都视为已发，禁止再次点击发布。
+      const priorSubs = (await env.DB.prepare(
+        `SELECT id, attempt, status, result_url, platform_post_id, error_code FROM job_submissions
+         WHERE owner_id = ? AND job_id = ? ORDER BY attempt DESC, created_at DESC LIMIT 20`
+      ).bind(ownerId, jobId).all<any>()).results || [];
+      const priorPublished = priorSubs.find((s) => {
+        if (String(s.status || '') === 'SUCCESS') return true;
+        if (String(s.platform_post_id || '').trim()) return true;
+        return platformUrlLooksPublished(job.platform, String(s.result_url || ''));
+      });
+      if (priorPublished) {
+        return fail(409, 'E_DUPLICATE_PUBLISHED', `历史提交记录显示该任务可能已发布（attempt=${priorPublished.attempt || '?'}），禁止再次上传；请先核对平台并确认已发布/未发布`, { submission: priorPublished });
       }
       const account = await env.DB.prepare(`SELECT * FROM accounts WHERE id = ? AND owner_id = ?`).bind(job.account_id, ownerId).first<any>();
       if (!account) return fail(404, 'E_NOT_FOUND', '账号不存在');
       if (account.status !== 'ONLINE') return fail(409, 'E_ACCOUNT_NOT_ONLINE', '账号当前不在线，请先检测/重新登录');
       if (job.attempt >= 5) return fail(409, 'E_CONFLICT', '重试次数过多，请重新创建任务');
+      const session = job.session_id
+        ? await env.DB.prepare(`SELECT id, status FROM publish_sessions WHERE id = ? AND owner_id = ?`).bind(job.session_id, ownerId).first<any>()
+        : null;
+      if (session && ['STOPPED', 'CANCELLED', 'COMPLETED'].includes(String(session.status))) {
+        return fail(409, 'E_SESSION_TERMINAL', `所属会话 ${session.status}，不能直接重试；请新建会话`);
+      }
       const now = nowIso();
-      await env.DB.prepare(
-        `UPDATE jobs SET status = 'PENDING', progress = 0, step = '等待重试', message = NULL, error_code = NULL, error_message = NULL,
-         lease_id = NULL, lease_expires_at = NULL, not_before = ?, finished_at = NULL, updated_at = ? WHERE id = ?`
-      )
-        .bind(addMs(5000), now, jobId)
-        .run();
+      const operator = String(body.operator || body.by || (user as any).username || user.id || 'admin').slice(0, 80);
+      const reason = String(body.reason || body.note || '').slice(0, 500);
+      const before = {
+        status: job.status,
+        attempt: Number(job.attempt || 0),
+        resultUrl: job.result_url || '',
+        platformPostId: job.platform_post_id || '',
+      };
+      const stmts = [
+        env.DB.prepare(
+          `UPDATE jobs SET status = 'PENDING', progress = 0, step = '等待重试', message = NULL, error_code = NULL, error_message = NULL,
+           confirmed_at = NULL, confirmed_by = NULL, confirm_note = NULL,
+           lease_id = NULL, lease_expires_at = NULL, not_before = ?, finished_at = NULL, updated_at = ? WHERE id = ? AND owner_id = ?`
+        ).bind(addMs(5000), now, jobId, ownerId),
+        env.DB.prepare(
+          `UPDATE plan_items SET status = 'MATERIALIZED', updated_at = ? WHERE job_id = ? AND owner_id = ?`
+        ).bind(now, jobId, ownerId),
+        env.DB.prepare(
+          `UPDATE schedule_slots SET status = 'RESERVED', error = NULL, updated_at = ? WHERE owner_id = ? AND job_id = ?`
+        ).bind(now, ownerId, jobId),
+        env.DB.prepare(
+          `INSERT INTO job_events (id, owner_id, job_id, level, step, message, detail_json, created_at) VALUES (?, ?, ?, 'INFO', '重试请求', ?, ?, ?)`
+        ).bind(
+          newIdSafe('evt'), ownerId, jobId,
+          reason || '运营重试任务', JSON.stringify({ operator, reason, before, after: { status: 'PENDING', attempt: before.attempt + 1, notBefore: addMs(5000) }, preflight: { checked: ['success-job', 'publish-coverage', 'platform-post-id', 'job-submissions'], submissionsChecked: priorSubs.length, result: 'no-duplicate-published' } }).slice(0, 2000), now
+        ),
+      ];
+      if (session) {
+        stmts.push(
+          env.DB.prepare(
+            `UPDATE publish_sessions SET status = 'RUNNING', finished_at = NULL, error = NULL, updated_at = ? WHERE id = ? AND owner_id = ? AND status IN ('RUNNING','PARTIAL','FAILED','PAUSED')`
+          ).bind(now, job.session_id, ownerId)
+        );
+      }
+      await env.DB.batch(stmts);
       await refreshBatch(env, job.batch_id);
-      await notifyOwner(env, ownerId, 'job', job.device_id, { jobId });
-      return json({ ok: true });
+      await notifyOwner(env, ownerId, 'job', job.device_id, { jobId, retried: true });
+      return json({ ok: true, jobId, sessionRestored: Boolean(session), preflight: 'ok' });
     }
     if (parts.length === 4 && parts[3] === 'cancel' && method === 'POST') {
       const jobId = parts[2];
@@ -1374,6 +1565,16 @@ function jobView(j: any) {
     message: j.message || '',
     attempt: Number(j.attempt || 0),
     resultUrl: j.result_url || '',
+    platformPostId: j.platform_post_id || '',
+    lastSubmitAt: j.last_submit_at || null,
+    queueWaitMs: Number(j.queue_wait_ms || 0),
+    platformWaitMs: Number(j.platform_wait_ms || 0),
+    media: parseJsonSafe(j.media_json, null),
+    readback: parseJsonSafe(j.readback_json, null),
+    baseline: parseJsonSafe(j.baseline_json, null),
+    confirmedAt: j.confirmed_at || null,
+    confirmedBy: j.confirmed_by || '',
+    confirmNote: j.confirm_note || '',
     errorCode: j.error_code || '',
     errorMessage: j.error_message || '',
     publishAt: j.publish_at || null,

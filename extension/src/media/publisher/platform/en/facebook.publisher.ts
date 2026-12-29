@@ -428,49 +428,129 @@ export async function facebookPublish(ctx: any): Promise<any> {
 }
 
 /** 发布后回读：在账号主页/时间线确认刚发布的帖子真实存在（标题匹配），回读一致才算成功 */
+/** 发布前基线：记录页面当前帖子链接与文本指纹，发布后按“新增”判断，避免只靠标题文本匹配。 */
+export async function facebookSnapshot(_ctx: any): Promise<any> {
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const norm = (s: any) => String(s || '').replace(/\s+/g, '');
+  const articleLinks = (el: Element) =>
+    Array.from(el.querySelectorAll('a[href*="/videos/"], a[href*="/reel/"], a[href*="/posts/"], a[href*="/permalink/"], a[href*="/watch/"]'))
+      .map((a) => String((a as HTMLAnchorElement).href || '').split('?')[0])
+      .filter(Boolean);
+  const read = () => {
+    const posts = Array.from(
+      document.querySelectorAll(
+        'div[role="article"], [data-pagelet*="Timeline"] div[role="article"], [data-pagelet*="Profile"] div[role="article"], [data-pagelet*="Reels"] div[role="article"]'
+      )
+    ).filter((el) => {
+      const r = (el as HTMLElement).getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+    return {
+      posts,
+      links: [...new Set(posts.flatMap((el) => articleLinks(el)))],
+      texts: [...new Set(posts.map((el) => norm((el as HTMLElement).innerText).slice(0, 220)).filter(Boolean))],
+    };
+  };
+  try {
+    if (/\/login|checkpoint|recover/i.test(location.pathname) || document.querySelector('input[name="email"], input[name="pass"], #login_form')) {
+      return { ok: false, login: true, links: [], texts: [], sawFeed: false, href: location.href, at: new Date().toISOString() };
+    }
+    const start = Date.now();
+    let snap = read();
+    while (Date.now() < start + 20000 && !snap.posts.length) {
+      window.scrollTo(0, document.body.scrollHeight);
+      await sleep(1000);
+      snap = read();
+    }
+    return {
+      ok: true,
+      login: false,
+      links: snap.links,
+      postCount: snap.links.length,
+      sawFeed: snap.posts.length > 0,
+      href: location.href,
+      at: new Date().toISOString(),
+    };
+  } catch (error: any) {
+    return { ok: false, links: [], texts: [], sawFeed: false, href: location.href, error: String(error?.message || error).slice(0, 160), at: new Date().toISOString() };
+  }
+}
+
 export async function facebookVerify(ctx: any): Promise<any> {
   const logs: string[] = [];
   const log = (m: string) => logs.push(`${new Date().toISOString()} ${m}`);
   const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
   const out = (status: string, extra: Record<string, any> = {}) => ({ status, logs, ...extra });
-  const norm = (s: any) => String(s || '').replace(/\s+/g, '');
-  const needles = [norm(ctx?.title).slice(0, 12)].filter((s) => s.length >= 4);
+  const baselineLinks = ctx?.baseline && ctx.baseline.ok !== false && Array.isArray(ctx.baseline.links)
+    ? new Set(ctx.baseline.links.map((u: any) => String(u).split('?')[0]))
+    : null;
+  const baselinePostCount = Number(ctx?.baseline?.postCount ?? (baselineLinks ? baselineLinks.size : 0)) || 0;
   try {
-    log(`开始回读 Facebook 页面：${location.href}`);
+    log(`开始回读 Facebook 页面：${location.href}（基线链接数=${baselineLinks ? baselinePostCount : '无'}）`);
+    if (!baselineLinks) {
+      log('无发布前基线，不能仅靠标题文本证明新增帖子；返回 UNVERIFIED 等待人工确认');
+      return out('UNVERIFIED', {
+        errorCode: 'E_READBACK_NO_BASELINE',
+        errorMessage: '缺少发布前 Reels/帖子列表基线，无法确认新发布链接；请人工核对并确认',
+        message: '回读未确认（缺少基线）',
+        readbackMode: 'baseline-missing',
+        baselineCount: null,
+      });
+    }
     const start = Date.now();
     let sawFeed = false;
-    while (Date.now() < start + 45000) {
+    let currentCount = 0;
+    while (Date.now() < start + 120000) {
       if (/\/login|checkpoint|recover/i.test(location.pathname) || document.querySelector('input[name="email"], input[name="pass"], #login_form')) {
         log('回读时发现登录页/会话失效');
         return out('NEEDS_LOGIN', { errorCode: 'E_ACCOUNT_OFFLINE', errorMessage: 'Facebook 未登录或会话已失效，无法回读确认' });
       }
-      const posts = Array.from(document.querySelectorAll('div[role="article"], [data-pagelet*="Timeline"] div[role="article"], [data-pagelet*="Profile"] div[role="article"]'))
-        .filter((el) => {
-          const r = (el as HTMLElement).getBoundingClientRect();
-          return r.width > 0 && r.height > 0;
-        });
+      const posts = Array.from(
+        document.querySelectorAll(
+          'div[role="article"], [data-pagelet*="Timeline"] div[role="article"], [data-pagelet*="Profile"] div[role="article"], [data-pagelet*="Reels"] div[role="article"]'
+        )
+      ).filter((el) => {
+        const r = (el as HTMLElement).getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
       if (posts.length) sawFeed = true;
+      const allLinks = new Set<string>();
       for (const el of posts) {
-        const text = norm((el as HTMLElement).innerText);
-        if (!text || !needles.some((n) => text.includes(n))) continue;
-        const link = el.querySelector('a[href*="/videos/"], a[href*="/reel/"], a[href*="/posts/"], a[href*="/permalink/"]') as HTMLAnchorElement | null;
-        const url = link ? link.href.split('?')[0] : location.href.split('?')[0];
-        log(`回读匹配到已发布帖子：${url}`);
-        return out('SUCCESS', { resultUrl: url, message: '发布成功，回读确认 Facebook 页面已出现该帖子' });
+        const links = Array.from(
+          el.querySelectorAll('a[href*="/videos/"], a[href*="/reel/"], a[href*="/posts/"], a[href*="/permalink/"], a[href*="/watch/"]')
+        ).map((a) => String((a as HTMLAnchorElement).href || '').split('?')[0]).filter(Boolean);
+        links.forEach((u) => allLinks.add(u));
+        const fresh = links.find((url) => !baselineLinks.has(url));
+        if (fresh) {
+          log(`回读按基线发现新增 Facebook 帖子：${fresh}（当前链接数 ${allLinks.size}，基线 ${baselineLinks.size}）`);
+          return out('SUCCESS', {
+            resultUrl: fresh,
+            readbackMode: 'baseline',
+            baselineCount: baselineLinks.size,
+            postCount: allLinks.size,
+            message: '发布成功，回读按基线确认新增 Facebook 内容',
+          });
+        }
       }
+      currentCount = allLinks.size;
       await sleep(1200);
     }
     if (sawFeed) {
-      return out('NEEDS_MANUAL', {
-        errorCode: 'E_READBACK_MISMATCH',
-        errorMessage: 'Facebook 回读未在页面找到匹配帖子，未确认发布成功，请人工核对（素材未清理）',
-        message: '回读未匹配',
+      return out('UNVERIFIED', {
+        errorCode: 'E_READBACK_NO_NEW',
+        errorMessage: `Facebook 回读在 120 秒内未发现基线之外的新帖（当前链接数 ${currentCount}，基线 ${baselineLinks.size}），无法确认；请人工确认后补记`,
+        message: '回读未确认（UNVERIFIED）',
+        readbackMode: 'baseline',
+        baselineCount: baselineLinks.size,
+        postCount: currentCount,
       });
     }
     return out('UNVERIFIED', {
       errorCode: 'E_READBACK_UNCONFIRMED',
       errorMessage: 'Facebook 回读页面未加载出帖子列表，请人工核对',
       message: '回读页面未就绪',
+      readbackMode: 'baseline',
+      baselineCount: baselineLinks.size,
     });
   } catch (error: any) {
     return out('UNVERIFIED', {

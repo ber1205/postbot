@@ -4,7 +4,7 @@
  */
 import { loadEnvConfig, type EnvConfig } from './config';
 import { hello, heartbeat, nextCommand, type ExtensionCommand } from './client';
-import { executeBind, executeCheck, executeJob, resetExecutorState } from './executor';
+import { captureEvidence, executeBind, executeCheck, executeJob, resetExecutorState } from './executor';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -89,11 +89,34 @@ export function startAgent() {
   loopStarted = true;
 
   try {
-    chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (message?.type === 'STREAMX_ENV_READY') {
         currentEnvId = '';
         helloDone = false;
         sendResponse({ ok: true });
+        return false;
+      }
+      if (message?.type === 'STREAMX_CROP_EVIDENCE') {
+        const jobId = String(message.jobId || '');
+        const tabId = sender?.tab?.id;
+        if (!jobId || !tabId) {
+          sendResponse({ ok: false, error: 'missing-job-or-tab' });
+          return false;
+        }
+        void (async () => {
+          try {
+            const env = await loadEnvConfig();
+            if (!env) {
+              sendResponse({ ok: false, error: 'no-env' });
+              return;
+            }
+            const res = await captureEvidence(env, jobId, tabId, 'CROP_SCREENSHOT', '已保存裁剪页截图');
+            sendResponse(res);
+          } catch (error: any) {
+            sendResponse({ ok: false, error: String(error?.message || error).slice(0, 160) });
+          }
+        })();
+        return true;
       }
       return false;
     });

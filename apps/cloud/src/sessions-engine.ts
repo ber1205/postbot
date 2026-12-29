@@ -194,6 +194,12 @@ export function normalizeSessionRequest(body: any, now: Date): { request: any; w
 
 async function loadContext(env: any, ownerId: string) {
   const accountsMap = await loadAccountsMap(env, ownerId);
+  const quotaRows = (await env.DB.prepare(
+    `SELECT account_id, MAX(finished_at) AS last_at FROM jobs
+     WHERE owner_id = ? AND platform = 'youtube' AND error_code = 'E_UPLOAD_LIMIT'
+       AND finished_at IS NOT NULL AND finished_at >= datetime('now', '-24 hours') GROUP BY account_id`
+  ).bind(ownerId).all<any>()).results || [];
+  const youtubeQuotaAccounts = new Set(quotaRows.map((r) => String(r.account_id)));
   const seatRows = (await env.DB.prepare(`SELECT * FROM account_matrix_slots WHERE owner_id = ?`).bind(ownerId).all<any>()).results || [];
   const seatsByLang: Record<string, any[]> = {};
   for (const row of seatRows) {
@@ -203,10 +209,15 @@ async function loadContext(env: any, ownerId: string) {
     const accLangs = parseAccountLanguages(acc);
     const accOnline = !!acc && String(acc.status || '').toUpperCase() === 'ONLINE';
     const fbTargetValid = platform !== 'facebook' || !acc ? true : isValidFacebookPageRow(acc);
+    const quotaLimited = platform === 'youtube' && (
+      (Boolean(acc?.quota_limited_until) && Date.parse(String(acc.quota_limited_until)) > Date.now()) ||
+      (Boolean(acc) && youtubeQuotaAccounts.has(String(acc.id)))
+    );
     let exclusionReason: string | null = null;
     if (!acc) exclusionReason = 'UNBOUND';
     else if (matrixState !== 'ACTIVE') exclusionReason = 'SEAT_NOT_ACTIVE';
     else if (!accOnline) exclusionReason = 'ACCOUNT_OFFLINE';
+    else if (quotaLimited) exclusionReason = 'YOUTUBE_QUOTA_LIMITED';
     else if (accLangs.length > 0 && !accLangs.includes(String(row.language || '').toLowerCase())) exclusionReason = 'MISSING_LANGUAGE';
     else if (!fbTargetValid) exclusionReason = 'FB_INVALID_TARGET';
     const effectiveBound = exclusionReason === null;
@@ -227,6 +238,7 @@ async function loadContext(env: any, ownerId: string) {
       targetId: acc ? String(acc.target_id || '') : '',
       languages: accLangs,
       fbTargetValid,
+      quotaLimited,
       exclusionReason,
       hasAccount: !!acc,
       bound: effectiveBound, // v1.4 FIX-06：仅 ACTIVE + ONLINE + 语种覆盖 + FB 合法目标 的绑定席位进入排期
@@ -301,7 +313,7 @@ async function loadContext(env: any, ownerId: string) {
     .all<any>()).results || [];
   const recentSuccess = new Set<string>(recentRows.map((r) => `${r.account_id}|${r.content_id}`));
 
-  return { accountsMap, seatRows, seatsByLang, dramasByLang, recentSuccess, purgedFiltered, nonReadyFiltered, unattributed, unverifiedFiltered, ownerMismatch, ungrouped };
+  return { accountsMap, seatRows, seatsByLang, dramasByLang, recentSuccess, youtubeQuotaAccounts, purgedFiltered, nonReadyFiltered, unattributed, unverifiedFiltered, ownerMismatch, ungrouped };
 }
 
 function daysBetween(startDate: string, date: string): number {
@@ -545,6 +557,40 @@ export function evaluateLanguageGates(request: any, ctx: any): { blockers: any[]
   return { blockers, warnings, matrixUpdates, requirements };
 }
 
+async function estimateScheduleDuration(env: any, ownerId: string, items: any[]): Promise<any> {
+  const defaults: Record<string, number> = { tiktok: 2.2, x: 1.6, facebook: 2.6, instagram: 3.2, youtube: 2.0 };
+  let byPlatform: Record<string, { avgMinutes: number; samples: number; source: string }> = {};
+  try {
+    const rows = (await env.DB.prepare(
+      `SELECT platform, AVG((julianday(finished_at) - julianday(started_at)) * 1440) AS avg_min, COUNT(*) AS n
+       FROM jobs WHERE owner_id = ? AND status = 'SUCCESS' AND started_at IS NOT NULL AND finished_at IS NOT NULL
+         AND finished_at >= datetime('now', '-7 days') GROUP BY platform`
+    ).bind(ownerId).all<any>()).results || [];
+    for (const r of rows) {
+      const avg = Number(r.avg_min);
+      if (Number.isFinite(avg) && avg > 0) byPlatform[String(r.platform || '').toLowerCase()] = { avgMinutes: avg, samples: Number(r.n || 0), source: 'recent-success' };
+    }
+  } catch { /* estimate is advisory; fall back to defaults */ }
+  let totalMinutes = 0;
+  let totalTasks = 0;
+  for (const it of items || []) {
+    const p = String(it.platform || '').toLowerCase();
+    if (!byPlatform[p]) byPlatform[p] = { avgMinutes: defaults[p] || 2.2, samples: 0, source: 'default' };
+    totalMinutes += byPlatform[p].avgMinutes + 0.15;
+    totalTasks += 1;
+  }
+  const rounded = Math.ceil(totalMinutes * 1.15 * 10) / 10;
+  return {
+    totalTasks,
+    totalMinutes: rounded,
+    byPlatform,
+    singleAgent: true,
+    method: 'recent-success（7d，按平台均值）+ 默认值；单 Agent 串行；含 15% 抖动余量',
+    immediateGraceMinutes: 240,
+    note: '这是执行耗时估算，不是“立即完成”承诺；单 Agent 一次只执行一条任务，口播/平台处理/回读等待均计入。',
+  };
+}
+
 function buildPreview(core: any) {
   const { request, ctx, result, makeupInfo, chosenChoice, grants, optionsImpact, requestWarnings, makeupChoiceProvided } = core;
   const gates = core.gates || evaluateLanguageGates(request, ctx);
@@ -660,6 +706,17 @@ function buildPreview(core: any) {
   if (offlineAccounts.length) {
     warnings.push(`${offlineAccounts.length} 个账号当前非 ONLINE（Agent 未运行），已不参与排期；会话启动后需 Agent 上线才会实际发布`);
   }
+  const quotaLimitedYouTube = [...ctx.accountsMap.values()].filter(
+    (a: any) => String(a.platform || '').toLowerCase() === 'youtube' && (
+      (a.quota_limited_until && Date.parse(String(a.quota_limited_until)) > Date.now()) ||
+      ctx.youtubeQuotaAccounts?.has(String(a.id))
+    )
+  );
+  if (quotaLimitedYouTube.length) {
+    warnings.push(
+      `YouTube 账号 ${quotaLimitedYouTube.map((a: any) => a.label || a.target_name || a.id).join('、')} 当日上传限额/验证未恢复，本次计划已跳过该 YouTube 席位；其他平台继续`
+    );
+  }
   if (ctx.unattributed > 0) {
     warnings.push(`已过滤 ${ctx.unattributed} 条缺少推广归因链接的素材（attribution_ready=0），需先补齐`);
   }
@@ -759,6 +816,7 @@ function buildPreview(core: any) {
         notes: p.notes,
       })),
     },
+    estimate: core.estimate || null,
     perDramaTasks,
     perDramaBound,
     languages,
@@ -838,6 +896,8 @@ export async function computePreviewCore(env: any, ownerId: string, rawBody: any
         platform: String(acc.platform || ''),
         deviceId: acc.device_id || null,
         status: String(acc.status || ''),
+        quotaLimitedUntil: acc.quota_limited_until || null,
+        quotaReason: acc.quota_reason || '',
       };
     }
     const input = {
@@ -938,6 +998,7 @@ export async function computePreviewCore(env: any, ownerId: string, rawBody: any
     ]),
   });
   const previewHash = (await sha256Hex(hashPayload)).slice(0, 32);
+  const estimate = await estimateScheduleDuration(env, ownerId, selected.result.items || []);
 
   const core = {
     request,
@@ -948,6 +1009,7 @@ export async function computePreviewCore(env: any, ownerId: string, rawBody: any
     makeupChoiceProvided,
     grants: selected.grants,
     result: selected.result,
+    estimate,
     optionsImpact,
     requestWarnings: extraWarnings,
     policies: Object.values(platformPolicies),

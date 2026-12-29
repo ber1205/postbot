@@ -576,6 +576,26 @@ CREATE TABLE IF NOT EXISTS cleanup_ledger (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_cleanup_ledger_owner ON cleanup_ledger(owner_id, created_at);
+
+CREATE TABLE IF NOT EXISTS job_submissions (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  job_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL DEFAULT 0,
+  account_id TEXT,
+  platform TEXT,
+  status TEXT,
+  result_url TEXT,
+  platform_post_id TEXT,
+  error_code TEXT,
+  error_message TEXT,
+  submitted_at TEXT,
+  finished_at TEXT,
+  detail_json TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_job_submissions_job ON job_submissions(job_id, attempt);
+CREATE INDEX IF NOT EXISTS idx_job_submissions_owner ON job_submissions(owner_id, created_at);
 `;
 
 // 注意：不能缓存跨请求的 Promise（Workers 会报“promise created by a request that has since ended”），
@@ -635,6 +655,19 @@ async function initSchema(env: Env): Promise<void> {
   await ensureColumn(env, 'jobs', 'cancel_requested_at', 'TEXT');
   await ensureColumn(env, 'jobs', 'archived_at', 'TEXT');
   await ensureColumn(env, 'publish_sessions', 'archived_at', 'TEXT');
+  await ensureColumn(env, 'jobs', 'last_submit_at', 'TEXT');
+  await ensureColumn(env, 'jobs', 'platform_post_id', 'TEXT');
+  await ensureColumn(env, 'jobs', 'media_json', 'TEXT');
+  await ensureColumn(env, 'jobs', 'readback_json', 'TEXT');
+  await ensureColumn(env, 'jobs', 'baseline_json', 'TEXT');
+  await ensureColumn(env, 'jobs', 'confirmed_at', 'TEXT');
+  await ensureColumn(env, 'jobs', 'confirmed_by', 'TEXT');
+  await ensureColumn(env, 'jobs', 'confirm_note', 'TEXT');
+  await ensureColumn(env, 'jobs', 'queue_wait_ms', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn(env, 'jobs', 'platform_wait_ms', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn(env, 'accounts', 'quota_limited_until', 'TEXT');
+  await ensureColumn(env, 'accounts', 'quota_reason', 'TEXT');
+  await ensureColumn(env, 'accounts', 'quota_platform', 'TEXT');
   await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_plans_session ON plans(session_id)`).run().catch(() => undefined);
   await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_schedule_slots_item ON schedule_slots(plan_item_id)`).run().catch(() => undefined);
   await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_jobs_session ON jobs(session_id)`).run().catch(() => undefined);

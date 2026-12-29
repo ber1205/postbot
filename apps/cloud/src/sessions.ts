@@ -445,6 +445,13 @@ export async function runSessionNow(env: any, ownerId: string, id: string): Prom
   const row = await loadSession(env, ownerId, id);
   if (!row) return errResp(404, 'E_NOT_FOUND', '会话不存在');
   if (String(row.status) !== 'RUNNING') return errResp(409, 'E_STATE', `当前状态 ${row.status} 不能立即执行`);
+  // 立即发布应能拉入未来日期的计划项：先按长 horizon 物化本会话 SCHEDULED items，再转 PENDING。
+  try {
+    const { materializePlans } = await import('./planner');
+    await materializePlans(env, ownerId, 365 * 24 * 60 * 60 * 1000);
+  } catch (error) {
+    console.warn('[sessions] run-now materialize failed', error);
+  }
   const jobs = (await env.DB.prepare(
     `SELECT id, account_id, platform, options_json, created_at, publish_at
      FROM jobs WHERE session_id = ? AND owner_id = ? AND status = 'PENDING'

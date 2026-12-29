@@ -1095,8 +1095,10 @@ function renderPlanPreviewHtml() {
         <div class="chip-row">
           <span class="lang-chip">${esc(Object.values(p.timezonesByLanguage || {}).join(' / ') || p.timezone || '-')}</span>
           <span class="ep-chip">${safeArr(p.itemsPreview).length} 条任务</span>
+          ${p.estimate ? `<span class="lang-chip">预计 ${esc(p.estimate.totalMinutes)} 分钟（单 Agent 串行）</span>` : ''}
         </div>
       </div>
+      ${p.estimate ? `<div class="hint" style="margin-bottom:8px">${esc(p.estimate.note || '按最近成功任务耗时估算；实际以平台处理/回读为准')} · 按平台：${Object.entries(p.estimate.byPlatform || {}).map(([k, v]) => `${esc(platformLabel(k))} ${esc(v.avgMinutes)}m`).join(' / ')}</div>` : ''}
       ${!fresh ? '<div class="warn-item" style="margin-bottom:10px">当前参数与预演时不一致，请重新点击「预演（只读）」。修改后启动按钮保持禁用。</div>' : ''}
       ${
         blockers.length
@@ -1526,7 +1528,7 @@ function renderSystemBody(section) {
           .map((a) => `<tr>
             <td><strong>${esc(a.label || a.targetName || a.id)}</strong><div class="hint mono">${esc(a.id)}</div></td>
             <td>${esc(platformLabel(a.platform))}</td>
-            <td>${badge(a.status)}</td>
+            <td>${badge(a.status)}${a.quotaLimitedUntil ? `<div class="hint" style="color:#fbbf24">平台限额至 ${fmtTime(a.quotaLimitedUntil)}<br>${esc(a.quotaReason || '')}</div>` : ''}</td>
             <td class="small">${esc(a.targetType || '')}/${esc(a.targetId || '-')}<div class="hint">${esc(a.targetName || '')}</div></td>
             <td class="small">${safeArr(a.languages || a.languages_json || []).join(' / ') || '-'}</td>
             <td class="small">${fmtTime(a.lastSeenAt || a.last_seen_at || a.updatedAt)}</td>
@@ -1706,6 +1708,7 @@ function openStartPlanConfirm() {
         <dt>时区</dt><dd>${esc(Object.values(p.timezonesByLanguage || {}).join(' / ') || '-')}</dd>
         ${state.planNow ? '<dt>发布方式</dt><dd><strong>立即发布</strong>：启动后把 PENDING 任务转入立即队列，按账号 3 分钟错峰，不再等待 09:00 槽位</dd>' : ''}
         <dt>预演任务</dt><dd>${safeArr(p.itemsPreview).length} 条任务 · 阻断项 0</dd>
+        ${p.estimate ? `<dt>预计耗时</dt><dd>${esc(p.estimate.totalMinutes)} 分钟（单 Agent 串行；4h immediate 仅为异常宽限）</dd>` : ''}
         <dt>previewHash</dt><dd class="mono">${esc(p.previewHash)}</dd>
       </dl>
       <div class="warn-item" style="margin-top:10px">点击确认后将依次调用：创建会话 → 确认 → 启动并物化真实任务。</div>
@@ -2064,6 +2067,9 @@ async function openJobDetail(jobId) {
     const j = data.job || {};
     const events = safeArr(data.events);
     const evidence = safeArr(data.evidence);
+    const submissions = safeArr(data.submissions);
+    const attempts = Math.max(Number(j.attempt || 0), submissions.length);
+    const canConfirm = ['NEEDS_MANUAL', 'UNVERIFIED'].includes(String(j.status || ''));
     openModal(`<div class="modal-head">
         <div><div class="modal-title">任务详情 · ${esc(j.id)}</div><div class="modal-subtitle">${esc(j.accountLabel || j.accountId || '')} · ${esc(platformLabel(j.platform))} · ${badge(j.status)}</div></div>
         <button type="button" class="modal-close" data-close>×</button>
@@ -2079,7 +2085,13 @@ async function openJobDetail(jobId) {
           <dt>重试/结果</dt><dd>attempt ${esc(j.attempt ?? 0)} · ${j.resultUrl ? `<a href="${esc(j.resultUrl)}" target="_blank" rel="noopener noreferrer">${esc(j.resultUrl)}</a>` : '无结果链接'}</dd>
           <dt>失败原因</dt><dd>${j.errorCode || j.errorMessage ? `<span style="color:#fecaca">${esc(j.errorCode || '')}：${esc(j.errorMessage || '')}</span>` : '-'}</dd>
           <dt>消息</dt><dd class="small">${esc(j.message || '-')}</dd>
+          <dt>提交/幂等</dt><dd>attempt ${esc(j.attempt ?? 0)} · 提交次数 ${esc(submissions.length)} · lastSubmitAt ${fmtTime(j.lastSubmitAt)}${j.platformPostId ? ` · postId <span class="mono">${esc(j.platformPostId)}</span>` : ''}</dd>
+          <dt>媒体/裁剪</dt><dd>${j.media ? `<pre class="mono small" style="white-space:pre-wrap;background:rgba(7,11,20,.35);padding:8px;border-radius:8px">${esc(JSON.stringify(j.media, null, 1))}</pre>` : '未记录'}</dd>
+          <dt>回读/确认</dt><dd>${j.readback ? `<pre class="mono small" style="white-space:pre-wrap;background:rgba(7,11,20,.35);padding:8px;border-radius:8px">${esc(JSON.stringify(j.readback, null, 1))}</pre>` : '未记录'}${j.confirmedAt ? `<div class="hint">人工确认：${fmtTime(j.confirmedAt)} / ${esc(j.confirmedBy || '')} / ${esc(j.confirmNote || '')}</div>` : ''}</dd>
+          <dt>等待时间</dt><dd>queueWait ${esc(Math.round(Number(j.queueWaitMs || 0) / 60000))}m · platformWait ${esc(Math.round(Number(j.platformWaitMs || 0) / 60000))}m</dd>
         </dl>
+        ${attempts > 1 ? `<div class="badbox">重复提交告警：该任务尝试 ${attempts} 次（平台提交记录 ${submissions.length} 条）。未核对已发/删除重复帖前，不要再次重试。</div>` : ''}
+        ${submissions.length ? `<h3 style="margin:14px 0 6px">平台提交记录（${submissions.length}）</h3><div class="scroll-x" style="max-height:200px;overflow:auto"><table class="queue-table"><thead><tr><th>attempt</th><th>状态</th><th>链接/postId</th><th>提交时间</th><th>完成</th><th>错误</th></tr></thead><tbody>${submissions.map((s) => `<tr><td>${esc(s.attempt)}</td><td>${badge(s.status)}</td><td class="small">${s.result_url ? `<a href="${esc(s.result_url)}" target="_blank" rel="noopener noreferrer">${esc(s.result_url)}</a>` : '-'}${s.platform_post_id ? `<div class="mono hint">${esc(s.platform_post_id)}</div>` : ''}</td><td class="small">${fmtTime(s.submitted_at)}</td><td class="small">${fmtTime(s.finished_at)}</td><td class="small">${esc(s.error_code || '')}</td></tr>`).join('')}</tbody></table></div>` : ''}
         <h3 style="margin:14px 0 6px">事件记录（${events.length}）</h3>
         ${
           events.length
@@ -2091,9 +2103,60 @@ async function openJobDetail(jobId) {
         <h3 style="margin:14px 0 6px">证据（${evidence.length}）</h3>
         ${evidence.length ? `<div class="small">${evidence.map((e) => `<span class="ep-chip">${esc(e.type || '')} ${fmtSize(e.size)} ${fmtTime(e.created_at || e.createdAt)}</span>`).join('')}</div>` : `<div class="hint">暂无证据文件。</div>`}
       </div>
-      <div class="modal-foot"><button type="button" class="btn btn-ghost" data-close>关闭</button></div>`, true);
+      <div class="modal-foot">
+        ${canConfirm ? `<button type="button" class="btn btn-primary" data-action="confirm-published" data-job="${esc(j.id)}">确认已发布</button>
+        <button type="button" class="btn btn-ghost" data-action="confirm-not-published" data-job="${esc(j.id)}">确认未发布/可重试</button>` : ''}
+        ${['FAILED','NEEDS_MANUAL','NEEDS_LOGIN','UNVERIFIED'].includes(String(j.status || '')) ? `<button type="button" class="btn btn-ghost" data-action="retry-job" data-job="${esc(j.id)}">重试（幂等检查）</button>` : ''}
+        <button type="button" class="btn btn-ghost" data-close>关闭</button>
+      </div>`, true);
   } catch (error) {
     openModal(`<div class="modal-head"><div><div class="modal-title">任务详情</div><div class="modal-subtitle mono">${esc(jobId)}</div></div><button type="button" class="modal-close" data-close>×</button></div><div class="modal-body"><div class="empty">加载失败：${esc(error.message || '未知错误')}</div></div><div class="modal-foot"><button type="button" class="btn btn-ghost" data-close>关闭</button></div>`, true);
+  }
+}
+
+async function retryJobIdempotent(jobId) {
+  if (!jobId) return;
+  const reason = window.prompt('重试原因（系统会先检查已发/覆盖/postId，禁止重复上传）', '运营重试') || '';
+  if (!reason) return;
+  if (!window.confirm('重试会重新提交到平台；系统只会在未发现已发记录时执行。确认继续？')) return;
+  try {
+    const res = await api(`/api/jobs/${encodeURIComponent(jobId)}/retry`, {
+      method: 'POST',
+      body: { confirm: true, reason, operator: state.me?.username || 'admin' },
+      timeout: 60000,
+    });
+    toast(`已进入重试队列${res.sessionRestored ? '（会话已恢复 RUNNING）' : ''}`, 'success');
+    await openJobDetail(jobId);
+  } catch (error) {
+    toast(error.message || '重试失败', 'error');
+  }
+}
+
+async function confirmJobPublished(jobId) {
+  if (!jobId) return;
+  const url = window.prompt('请输入该平台真实帖子/视频链接（不能是主页链接）');
+  if (!url) return;
+  const note = window.prompt('确认备注（例如人工核对到的帖子/负责人）', '人工确认已发布') || '';
+  try {
+    await api(`/api/jobs/${encodeURIComponent(jobId)}/confirm-published`, { method: 'POST', body: { url, note, operator: state.me?.username || 'admin' }, timeout: 60000 });
+    toast('已确认发布：job→SUCCESS、覆盖已写入、清理将按规则解锁', 'success');
+    await openJobDetail(jobId);
+  } catch (error) {
+    toast(error.message || '确认发布失败', 'error');
+  }
+}
+
+async function confirmJobNotPublished(jobId) {
+  if (!jobId) return;
+  const note = window.prompt('确认未发布备注', '人工核对未发布，可重新尝试') || '';
+  if (!note) return;
+  if (!window.confirm('确认未发布？该动作会把任务置为 FAILED，之后可走官方重试；不会删除任何平台内容。')) return;
+  try {
+    await api(`/api/jobs/${encodeURIComponent(jobId)}/confirm-not-published`, { method: 'POST', body: { note, operator: state.me?.username || 'admin' }, timeout: 60000 });
+    toast('已标记未发布；现在可以重试（会自动检查重复）', 'success');
+    await openJobDetail(jobId);
+  } catch (error) {
+    toast(error.message || '标记失败', 'error');
   }
 }
 
@@ -2276,6 +2339,15 @@ async function handleAction(action, ds, el) {
         return;
       case 'open-job':
         await openJobDetail(ds.job);
+        return;
+      case 'confirm-published':
+        await confirmJobPublished(ds.job);
+        return;
+      case 'confirm-not-published':
+        await confirmJobNotPublished(ds.job);
+        return;
+      case 'retry-job':
+        await retryJobIdempotent(ds.job);
         return;
       case 'report-tab':
         state.reportTab = ds.reportTab || 'jobs';

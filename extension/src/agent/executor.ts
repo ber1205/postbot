@@ -20,8 +20,8 @@ import xSelectors from '~media/publisher/selectors/x.json';
 
 import { youtubePublish, youtubeVerify } from '~media/publisher/platform/en/youtube.publisher';
 import { tiktokPublish, tiktokVerify } from '~media/publisher/platform/en/tiktok.publisher';
-import { facebookPublish, facebookVerify } from '~media/publisher/platform/en/facebook.publisher';
-import { instagramPublish, instagramVerify } from '~media/publisher/platform/en/instagram.publisher';
+import { facebookPublish, facebookVerify, facebookSnapshot } from '~media/publisher/platform/en/facebook.publisher';
+import { instagramPublish, instagramVerify, instagramSnapshot } from '~media/publisher/platform/en/instagram.publisher';
 import { xPublish, xVerify } from '~media/publisher/platform/en/x.publisher';
 
 import { youtubeMeta } from '~media/meta/en/youtube.meta';
@@ -37,13 +37,14 @@ interface Adapter {
   publish: (ctx: any) => Promise<any>;
   meta: (ctx: any) => Promise<any>;
   verify?: (ctx: any) => Promise<any>;
+  snapshot?: (ctx: any) => Promise<any>;
 }
 
 const ADAPTERS: Record<string, Adapter> = {
   youtube: { selectors: youtubeSelectors, publish: youtubePublish, meta: youtubeMeta, verify: youtubeVerify },
   tiktok: { selectors: tiktokSelectors, publish: tiktokPublish, meta: tiktokMeta, verify: tiktokVerify },
-  facebook: { selectors: facebookSelectors, publish: facebookPublish, meta: facebookMeta, verify: facebookVerify },
-  instagram: { selectors: instagramSelectors, publish: instagramPublish, meta: instagramMeta, verify: instagramVerify },
+  facebook: { selectors: facebookSelectors, publish: facebookPublish, meta: facebookMeta, verify: facebookVerify, snapshot: facebookSnapshot },
+  instagram: { selectors: instagramSelectors, publish: instagramPublish, meta: instagramMeta, verify: instagramVerify, snapshot: instagramSnapshot },
   x: { selectors: xSelectors, publish: xPublish, meta: xMeta, verify: xVerify },
 };
 
@@ -182,10 +183,12 @@ async function shrinkJpeg(dataUrl: string, maxBytes = 76 * 1024): Promise<string
 }
 
 /** 截图证据：JPEG 缩略图 ≤80KB；失败会重试并把原因写入任务日志 */
-async function captureEvidence(
+export async function captureEvidence(
   env: EnvConfig,
   jobId: string,
-  tabId: number
+  tabId: number,
+  type = 'SCREENSHOT',
+  label = '已保存核对截图'
 ): Promise<{ ok: boolean; error?: string }> {
   let lastError = '';
   for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -197,8 +200,8 @@ async function captureEvidence(
       const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 82 });
       const base64 = await shrinkJpeg(dataUrl);
       if (!base64) throw new Error('E_SHRINK_FAILED');
-      await reportEvidence(env, jobId, 'SCREENSHOT', 'image/jpeg', base64);
-      await reportLog(env, jobId, 'info', 'EVIDENCE', '已保存核对截图').catch(() => undefined);
+      await reportEvidence(env, jobId, type, 'image/jpeg', base64);
+      await reportLog(env, jobId, 'info', 'EVIDENCE', label).catch(() => undefined);
       return { ok: true };
     } catch (error: any) {
       lastError = String(error?.message || error);
@@ -211,7 +214,7 @@ async function captureEvidence(
     jobId,
     'warn',
     'EVIDENCE',
-    `截图证据保存失败：${lastError.slice(0, 200)}`
+    `${label}失败：${lastError.slice(0, 200)}`
   ).catch(() => undefined);
   return { ok: false, error: lastError };
 }
@@ -284,6 +287,51 @@ function publishUrlFor(job: JobCommand['job'], adapter: Adapter): string {
   return base;
 }
 
+/** Facebook 回读先进入公共主页的 Reels/视频列表；数字主页使用 profile.php?id=...&sk=reels。 */
+function facebookVerifyUrl(job: JobCommand['job'], adapter: Adapter): string {
+  const account = job.account || ({} as any);
+  const name = String(account.targetName || '').trim();
+  const id = String(account.targetId || '').trim();
+  const base = publishUrlFor(job, adapter);
+  if (base) {
+    if (/profile\.php\?id=\d+/i.test(base)) return `${base}&sk=reels`;
+    if (/\/$/.test(base)) return `${base}reels/`;
+    return `${base}/reels/`;
+  }
+  // target_id 不可用时再退回 target_name（仅接受合法 slug，避免中文显示名拼出非法 URL）
+  if (/^[A-Za-z0-9._-]{2,80}$/.test(name)) {
+    return `https://www.facebook.com/${encodeURIComponent(name)}/reels/`;
+  }
+  if (/^[A-Za-z0-9._-]{2,80}$/.test(id)) {
+    return `https://www.facebook.com/${encodeURIComponent(id)}/reels/`;
+  }
+  return 'https://www.facebook.com/';
+}
+
+/** 发布前记录基线（IG 临时打开主页；FB 临时打开 Reels 列表），失败不阻断发布但回读会退化为文本匹配。 */
+async function capturePublishBaseline(job: JobCommand['job'], adapter: Adapter, ctx: any): Promise<any> {
+  if (!adapter.snapshot || !['instagram', 'facebook'].includes(job.platform)) return null;
+  const targetId = String(ctx.target?.id || '').trim();
+  let snapTab: number | null = null;
+  try {
+    if (job.platform === 'instagram') {
+      if (!targetId || !/^[A-Za-z0-9._]{1,60}$/.test(targetId)) return null;
+      snapTab = await openTab(`https://www.instagram.com/${encodeURIComponent(targetId)}/`, false);
+    } else {
+      const verifyUrl = facebookVerifyUrl(job, adapter);
+      if (!verifyUrl) return null;
+      snapTab = await openTab(verifyUrl, false);
+    }
+    await waitForTab(snapTab, 60000);
+    await sleep(2500);
+    return await withTimeout(inject(snapTab, adapter.snapshot, [ctx]), 60000);
+  } catch {
+    return null;
+  } finally {
+    if (snapTab !== null) await closeTab(snapTab);
+  }
+}
+
 /** 执行一条发布任务，完整上报状态；异常也转成 FAILED 上报 */
 export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void> {
   const job = cmd.job;
@@ -327,7 +375,7 @@ export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void>
     }
     tabId = await openTab(publishUrl, true);
     await waitForTab(tabId);
-
+    ctx.baseline = await capturePublishBaseline(job, adapter, ctx);
     await reportStatus(env, jobId, {
       status: 'UPLOADING',
       progress: 20,
@@ -397,6 +445,9 @@ export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void>
     let visibility: string | undefined = output?.visibility ? String(output.visibility) : undefined;
     let scheduleVerified = output?.scheduleVerified === true;
     let scheduledAt: string | undefined;
+    let media: any = output?.media || null;
+    let readback: any = null;
+    ctx.media = media;
     if (!message) {
       if (status === 'UNVERIFIED') message = '发布脚本未返回明确结果，等待人工核对';
       else if (status === 'SUCCESS') message = '发布成功';
@@ -425,7 +476,7 @@ export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void>
               'https://www.tiktok.com/tiktokstudio/content'
           );
         } else if (job.platform === 'facebook') {
-          verifyUrl = publishUrlFor(job, adapter) || 'https://www.facebook.com/';
+          verifyUrl = facebookVerifyUrl(job, adapter) || 'https://www.facebook.com/';
         } else if (job.platform === 'instagram') {
           verifyUrl = targetId && /^[A-Za-z0-9._]{1,60}$/.test(targetId)
             ? `https://www.instagram.com/${encodeURIComponent(targetId)}/`
@@ -446,13 +497,21 @@ export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void>
         await sleep(4000);
         const verified =
           tabId !== null
-            ? await withTimeout(inject(tabId, adapter.verify, [ctx]), 90000)
+            ? await withTimeout(inject(tabId, adapter.verify, [ctx]), 150000)
             : null;
         if (Array.isArray(verified?.logs)) {
           logs = logs.concat(verified.logs.slice(0, 100)).slice(0, 300);
         }
         if (verified?.visibility) visibility = String(verified.visibility);
         if (verified?.scheduleVerified === true) scheduleVerified = true;
+        if (verified?.media) media = { ...(media || {}), ...verified.media };
+        if (verified?.readbackMode || verified?.errorCode) {
+          readback = {
+            mode: verified?.readbackMode || '',
+            baselineCount: verified?.baselineCount ?? null,
+            errorCode: verified?.errorCode || '',
+          };
+        }
         if (verified?.status === 'SUCCESS') {
           status = 'SUCCESS';
           resultUrl = verified.resultUrl || resultUrl;
@@ -539,6 +598,22 @@ export async function executeJob(env: EnvConfig, cmd: JobCommand): Promise<void>
       visibility,
       scheduledAt,
       scheduleVerified,
+      media,
+      readback,
+      baseline: ctx.baseline
+        ? {
+            ok: ctx.baseline.ok !== false,
+            sawFeed: Boolean(ctx.baseline.sawFeed ?? ctx.baseline.sawGrid),
+            sawGrid: Boolean(ctx.baseline.sawGrid ?? ctx.baseline.sawFeed),
+            linkCount: Array.isArray(ctx.baseline.links) ? ctx.baseline.links.length : 0,
+            postCount: Number(ctx.baseline.postCount ?? (Array.isArray(ctx.baseline.links) ? ctx.baseline.links.length : 0)),
+            links: Array.isArray(ctx.baseline.links)
+              ? ctx.baseline.links.slice(0, 50).map((u: any) => String(u || '').split('?')[0])
+              : [],
+            href: ctx.baseline.href || '',
+            at: ctx.baseline.at || '',
+          }
+        : null,
       leaseId,
     }).catch(() => undefined);
 

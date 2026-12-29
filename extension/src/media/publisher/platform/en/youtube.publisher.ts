@@ -298,6 +298,15 @@ export async function youtubePublish(ctx: any): Promise<any> {
     input.dispatchEvent(new Event('change', { bubbles: true }));
   };
 
+  /** 版权/禁播/受限提示：上传向导或Studio内容页出现时立即转人工，不再继续发布。 */
+  const detectCopyright = (): string | null => {
+    const raw = (document.body?.innerText || '').replace(/\s+/g, ' ');
+    if (/已禁播|版权持有者设定的限制|此视频包含已声明版权的内容|已声明版权的内容|版权声明|content id claims?|copyright claim|视频受限/i.test(raw)) {
+      return 'YouTube 检测到版权声明/禁播/受限提示，需人工处理后再继续';
+    }
+    return null;
+  };
+
   const detectBlocking = (): string | null => {
     const bodyText = (document.body?.innerText || '').toLowerCase();
     if (location.hostname.includes('accounts.google.com')) return 'E_ACCOUNT_OFFLINE';
@@ -540,6 +549,11 @@ export async function youtubePublish(ctx: any): Promise<any> {
       log(`检测到上传额度限制：${limitAtStart}`);
       return result('FAILED', { errorCode: 'E_UPLOAD_LIMIT', errorMessage: limitAtStart });
     }
+    const copyrightAtStart = detectCopyright();
+    if (copyrightAtStart) {
+      log(`检测到版权/禁播提示：${copyrightAtStart}`);
+      return result('NEEDS_MANUAL', { errorCode: 'E_COPYRIGHT_CLAIM', errorMessage: copyrightAtStart });
+    }
     const blocking = detectBlocking();
     if (blocking === 'E_ACCOUNT_OFFLINE') {
       return result('NEEDS_LOGIN', { errorCode: 'E_ACCOUNT_OFFLINE', errorMessage: 'YouTube 未登录' });
@@ -622,6 +636,11 @@ export async function youtubePublish(ctx: any): Promise<any> {
       if (limitNow) {
         log(`检测到上传额度限制，提前结束：${limitNow}`);
         return result('FAILED', { errorCode: 'E_UPLOAD_LIMIT', errorMessage: limitNow });
+      }
+      const copyrightNow = detectCopyright();
+      if (copyrightNow) {
+        log(`检测到版权/禁播提示，提前结束：${copyrightNow}`);
+        return result('NEEDS_MANUAL', { errorCode: 'E_COPYRIGHT_CLAIM', errorMessage: copyrightNow });
       }
       await ensureNotKids();
       const visRadios = deepQueryAll(
@@ -818,9 +837,7 @@ export async function youtubeVerify(ctx: any): Promise<any> {
     /scheduled|已排期|定时发布/.test(normalize(el.innerText || ''));
   const nativeRequested = Boolean(ctx.nativeSchedule);
   const findRow = (): HTMLElement | null => {
-    const rows = Array.from(
-      document.querySelectorAll('ytcp-video-row, tr, [role="row"]')
-    ) as HTMLElement[];
+    const rows = deepQueryAll('ytcp-video-row, tr, [role="row"]') as HTMLElement[];
     const matched = rows.filter((r) => {
       const t = normalize(r.innerText || '');
       return !!title && t.includes(title);
@@ -901,6 +918,15 @@ export async function youtubeVerify(ctx: any): Promise<any> {
         ? `https://www.youtube.com/shorts/${videoId}`
         : `https://youtu.be/${videoId}`
       : location.href;
+    if (/已禁播|版权受限|版权声明|content id claims?|copyright claim|视频受限/i.test(text)) {
+      log(`核验发现版权/禁播/受限状态：${text.slice(0, 200)}`);
+      return out('NEEDS_MANUAL', {
+        errorCode: 'E_COPYRIGHT_BLOCKED',
+        errorMessage: '视频已上传但被版权声明/禁播/限制播放，需人工处理',
+        resultUrl,
+        visibility,
+      });
+    }
     if (processing) {
       log(`视频存在但仍在处理中，可见性=${visibility}`);
       return out('UNVERIFIED', {
@@ -919,8 +945,9 @@ export async function youtubeVerify(ctx: any): Promise<any> {
     }
     if (visibility === '私享' || visibility === '草稿' || visibility === '未知') {
       log(`视频未公开发布：可见性=${visibility}`);
+      const code = visibility === '私享' ? 'E_PRIVATE_VIDEO' : visibility === '草稿' ? 'E_DRAFT_NOT_PUBLISHED' : 'E_NOT_PUBLIC';
       return out('NEEDS_MANUAL', {
-        errorCode: 'E_NOT_PUBLIC',
+        errorCode: code,
         errorMessage: `视频已保存但未公开发布（可见性：${visibility}）`,
         resultUrl,
         visibility,

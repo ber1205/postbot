@@ -582,16 +582,33 @@ export class Agent {
       await this.reportCancelledBeforeUpload(job);
       return;
     }
+    // 发布期间先释放空闲 Chrome 环境；若内存仍低于阈值，再尝试强制回收一次空闲环境后复检。
+    try {
+      this.envs.closeIdleEnvs('publish-prep', job.account?.envId || null);
+    } catch {
+      /* ignore */
+    }
+    let healthError = null;
     try {
       await assertSystemHealthy(this, '发布任务');
     } catch (error) {
-      const msg = error?.message || '系统自检异常，已暂停发布';
+      healthError = error;
+      try {
+        this.envs.closeIdleEnvs('memory-reclaim', job.account?.envId || null);
+        await assertSystemHealthy(this, '发布任务');
+        healthError = null;
+      } catch (retryError) {
+        healthError = retryError;
+      }
+    }
+    if (healthError) {
+      const msg = `${healthError?.message || '系统自检异常，已暂停发布'}（仅暂停当前任务，其他任务/账号继续执行）`;
       this.log(`任务 ${job.id} 被系统自检阻止：${msg}`);
       await this.cloud
         .jobStatus(job.id, {
           status: 'FAILED',
-          step: '系统自检暂停',
-          errorCode: error?.code || 'E_SYSTEM_PAUSED',
+          step: '系统自检暂停当前任务',
+          errorCode: healthError?.code || 'E_SYSTEM_PAUSED',
           errorMessage: msg,
           leaseId: job.leaseId,
         })
@@ -913,6 +930,9 @@ export class Agent {
       visibility: body.visibility,
       scheduledAt: body.scheduledAt,
       scheduleVerified: body.scheduleVerified,
+      media: body.media,
+      readback: body.readback,
+      baseline: body.baseline,
       leaseId,
       copySnapshot: tracker?.copySnapshot || body.copySnapshot || undefined,
     };

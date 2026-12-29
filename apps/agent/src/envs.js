@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { IDLE_ENV_MIN_MS, IDLE_ENV_MAX_MS, PLATFORM_LOGIN_URLS } from './constants.js';
+import { IDLE_ENV_MIN_MS, IDLE_ENV_MAX_MS, MAX_RUNNING_ENVS, PLATFORM_LOGIN_URLS } from './constants.js';
 import { randomId } from './store.js';
 import {
   ensureChrome,
@@ -237,6 +237,12 @@ export class EnvManager {
       this.closeEnv(env.envId, 'cdp-hung');
     }
     if (this.launching.has(env.envId)) return this.launching.get(env.envId);
+    // 发布/检测启动新环境前先关闭最久空闲环境，控制单设备 Chrome 数量与内存占用
+    try {
+      this.enforceEnvCap(env.envId);
+    } catch {
+      /* 释放失败不阻断启动 */
+    }
     const promise = (async () => {
       const exePath = await ensureChrome(this.agent);
       const ext = await ensureExtension(this.agent);
@@ -491,6 +497,41 @@ export class EnvManager {
         this.closeEnv(env.envId, 'idle');
       }
     }
+  }
+
+  /** 立即关闭所有空闲（无 activeJobs / bind / check）的 Chrome 环境，发布前释放内存；可排除当前目标环境。 */
+  closeIdleEnvs(reason = 'publish-prep', excludeEnvId = null, maxKeep = 0) {
+    const running = Object.values(this.store.state.envs).filter(
+      (env) => env.running && env.envId !== excludeEnvId
+    );
+    const idle = running
+      .filter((env) => !this.isBusy(env))
+      .sort((a, b) => String(a.lastUsedAt || a.createdAt || '').localeCompare(String(b.lastUsedAt || b.createdAt || '')));
+    let closed = 0;
+    while (idle.length > maxKeep) {
+      const env = idle.shift();
+      this.agent.log(`发布前释放空闲 Chrome 环境：${env.envId}（${env.platform || '-'}，原因：${reason}）`);
+      this.closeEnv(env.envId, reason);
+      closed += 1;
+    }
+    return closed;
+  }
+
+  /** 保证同时存活的 Chrome 环境不超过上限：优先保留当前目标环境与正在执行任务/绑定的环境。 */
+  enforceEnvCap(excludeEnvId = null, maxRunning = MAX_RUNNING_ENVS) {
+    const running = Object.values(this.store.state.envs).filter((env) => env.running);
+    if (running.length < maxRunning) return 0;
+    const candidates = running
+      .filter((env) => env.envId !== excludeEnvId && !this.isBusy(env))
+      .sort((a, b) => String(a.lastUsedAt || a.createdAt || '').localeCompare(String(b.lastUsedAt || b.createdAt || '')));
+    let closed = 0;
+    while (running.length - closed >= maxRunning && candidates.length) {
+      const env = candidates.shift();
+      this.agent.log(`Chrome 环境数量达到上限 ${maxRunning}，关闭最久空闲环境：${env.envId}（${env.platform || '-'}）`);
+      this.closeEnv(env.envId, 'env-cap');
+      closed += 1;
+    }
+    return closed;
   }
 
   closeAll() {
