@@ -10,6 +10,7 @@ import { randomId, sanitizeFilename } from './store.js';
 import { normalizeApexLanding, validatePromoLinks } from './copy.js';
 import { assertDiskForImport, assertSystemHealthy } from './cleanup.js';
 import { verifyPromoLink } from './linkHealth.js';
+import { episodeSuffix } from './localize.js';
 
 const SUPPORTED_SCHEMA = 'apexslide.handoff.v1';
 
@@ -77,9 +78,10 @@ function dramaKeyOf(drama) {
 }
 
 function episodeTitle(drama, ep) {
-  const base = drama.name_cn || drama.name || drama.primary_title || '素材';
+  const base = String(drama.name_cn || drama.name || drama.primary_title || '素材').replace(/\s*第\s*\d+\s*集\s*$/, '').trim();
   const no = ep.series_no !== undefined && ep.series_no !== null ? ep.series_no : '';
-  return no !== '' ? `${base} 第${no}集` : `${base} 第${ep.asset_key || ''}条`;
+  const lang = drama.lang || drama.language || drama.category || '';
+  return `${base} ${episodeSuffix(lang, no, ep.asset_key || '')}`.trim();
 }
 
 function allowAppOnlyPolicy(agent) {

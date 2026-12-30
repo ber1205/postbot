@@ -14,6 +14,8 @@ import { AT_TIME_GRACE_MS, IMMEDIATE_GRACE_MS, applyJobSlotOutcome, isScheduledV
 import { syncLedger } from './quota-ledger';
 import { recordCleanupLedger, recordPublishCoverage } from './supply';
 import { extractPlatformPostId } from './platform-identity';
+import { queueOfflineAccountChecks } from './account-health';
+import { extensionIdentityAllowed } from './version-gate';
 import {
   addMs,
   base64ToBytes,
@@ -57,9 +59,9 @@ async function handlePair(req: Request, env: Env): Promise<Response> {
   const deviceId = newIdSafe('dev');
   const { token, tokenHash } = await issueDeviceToken();
   await env.DB.prepare(
-    `INSERT INTO devices (id, owner_id, name, token_hash, platform, agent_version, extension_version, status, last_seen_at,
+    `INSERT INTO devices (id, owner_id, name, token_hash, platform, agent_version, extension_version, extension_build_hash, status, last_seen_at,
      settings_json, capabilities_json, info_json, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'ONLINE', ?, '{}', '{}', '{}', ?, ?)`
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ONLINE', ?, '{}', '{}', '{}', ?, ?)`
   )
     .bind(
       deviceId,
@@ -69,6 +71,7 @@ async function handlePair(req: Request, env: Env): Promise<Response> {
       String(body.os || '').slice(0, 40),
       String(body.agentVersion || '').slice(0, 40),
       String(body.extensionVersion || '').slice(0, 40),
+      String(body.extensionBuildHash || '').slice(0, 80),
       now,
       now,
       now
@@ -155,6 +158,10 @@ async function touchDevice(env: Env, device: DeviceRow, patch: Record<string, an
     fields.push('extension_version = ?');
     binds.push(String(patch.extensionVersion || '').slice(0, 40));
   }
+  if (patch.extensionBuildHash !== undefined) {
+    fields.push('extension_build_hash = ?');
+    binds.push(String(patch.extensionBuildHash || '').slice(0, 80));
+  }
   if (patch.info !== undefined) {
     fields.push('info_json = ?');
     binds.push(JSON.stringify(patch.info || {}).slice(0, 4000));
@@ -167,41 +174,21 @@ async function touchDevice(env: Env, device: DeviceRow, patch: Record<string, an
   await env.DB.prepare(`UPDATE devices SET ${fields.join(', ')} WHERE id = ?`).bind(...binds).run();
   device.status = 'ONLINE';
   device.last_seen_at = now;
+  if (patch.extensionVersion !== undefined) device.extension_version = String(patch.extensionVersion || '').slice(0, 40);
+  if (patch.extensionBuildHash !== undefined) device.extension_build_hash = String(patch.extensionBuildHash || '').slice(0, 80);
+  if (patch.agentVersion !== undefined) device.agent_version = String(patch.agentVersion || '').slice(0, 40);
 
-  // R5：设备恢复在线后，自动为被系统置为 OFFLINE 的账号排队检测（不直接置回 ONLINE，避免假在线）
-  if (wasOffline) {
+  // R5 + v2.3 FIX-23.1：设备在线并不等于账号已恢复。恢复在线时立即补检；
+  // 设备一直在线时也每 5 分钟补检一次 OFFLINE/CHECK_FAILED 账号（真实 check，不伪造 ONLINE）。
+  const lastSweep = Date.parse(String(device.last_account_check_sweep_at || '')) || 0;
+  const sweepDue = wasOffline || !lastSweep || Date.now() - lastSweep > 5 * 60 * 1000;
+  if (sweepDue) {
     try {
-      const offlineAccounts = await env.DB.prepare(
-        `SELECT a.id, a.platform FROM accounts a
-         WHERE a.device_id = ? AND a.owner_id = ? AND a.enabled = 1 AND a.status = 'OFFLINE'
-           AND NOT EXISTS (
-             SELECT 1 FROM account_checks c
-             WHERE c.account_id = a.id AND c.status IN ('PENDING','RUNNING')
-           )
-         ORDER BY a.created_at ASC
-         LIMIT 30`
-      )
-        .bind(device.id, device.owner_id)
-        .all<any>();
-      const rows = offlineAccounts.results || [];
-      if (rows.length) {
-        const stmts: any[] = [];
-        for (const account of rows) {
-          const checkId = newIdSafe('chk');
-          stmts.push(
-            env.DB.prepare(
-              `INSERT INTO account_checks (id, owner_id, account_id, device_id, platform, status, requested_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?)`
-            ).bind(checkId, device.owner_id, account.id, device.id, account.platform, now, now)
-          );
-          stmts.push(
-            env.DB.prepare(`UPDATE accounts SET status = 'CHECKING', updated_at = ? WHERE id = ?`).bind(now, account.id)
-          );
-        }
-        await env.DB.batch(stmts);
-      }
-    } catch {
-      /* 自动排队检测失败不阻断同步 */
+      await queueOfflineAccountChecks(env, { ownerId: device.owner_id, deviceId: device.id, limit: 30 });
+      await env.DB.prepare(`UPDATE devices SET last_account_check_sweep_at = ? WHERE id = ?`).bind(now, device.id).run();
+      device.last_account_check_sweep_at = now;
+    } catch (error) {
+      console.warn('[account-health] heartbeat queue failed', error);
     }
   }
 }
@@ -212,6 +199,7 @@ async function agentHeartbeat(req: Request, env: Env, url: URL, device: DeviceRo
     platform: body.platform,
     agentVersion: body.agentVersion,
     extensionVersion: body.extensionVersion,
+    extensionBuildHash: body.extensionBuildHash,
     info: body.info,
     capabilities: body.capabilities,
   });
@@ -384,7 +372,8 @@ async function claimTask(env: Env, device: DeviceRow): Promise<any | null> {
   const atTimeCutoff = new Date(Date.parse(now) - AT_TIME_GRACE_MS).toISOString();
   // 立即发布模式由 run-now 写入 immediate + planDayEndAt；给足队列消化时间，避免 15 分钟宽限把同批任务判死。
   const immediateCutoff = new Date(Date.parse(now) - IMMEDIATE_GRACE_MS).toISOString();
-  const job = await env.DB.prepare(
+  // v2.3 FIX-23.3：旧扩展可以继续做 check/bind，但不能领取发布任务，避免旧 2.2.12 产生假成功。
+  const job = !extensionIdentityAllowed(device.extension_version, device.extension_build_hash) ? null : await env.DB.prepare(
     `SELECT j.* FROM jobs j JOIN accounts a ON a.id = j.account_id
      WHERE j.owner_id = ? AND j.device_id = ? AND j.status = 'PENDING'
        AND COALESCE(j.cancel_requested, 0) = 0
@@ -503,6 +492,7 @@ async function agentSync(req: Request, env: Env, url: URL, device: DeviceRow): P
     platform: body.platform,
     agentVersion: body.agentVersion,
     extensionVersion: body.extensionVersion,
+    extensionBuildHash: body.extensionBuildHash,
     info: body.info,
   });
   await recoverStale(env, device.owner_id);
@@ -652,6 +642,34 @@ async function agentJobStatus(req: Request, env: Env, device: DeviceRow, jobId: 
         ? String(body.message || '').slice(0, 500)
         : job.message;
   const isTerminal = TERMINAL.includes(statusForWrite);
+  const resourceErrorCode =
+    overrideErrorCode !== null
+      ? overrideErrorCode
+      : body.errorCode !== undefined
+        ? String(body.errorCode || '').slice(0, 80)
+        : '';
+  // v2.3 FIX-23.11：资源自检失败（内存/WUDFHost）不是平台发布失败，不消耗 attempt。
+  if (statusForWrite === 'FAILED' && ['E_SYSTEM_MEMORY', 'E_WUDF_MEMORY'].includes(resourceErrorCode)) {
+    const retryAt = addMs(5 * 60 * 1000);
+    await env.DB.prepare(
+      `UPDATE jobs SET status = 'PENDING', attempt = CASE WHEN attempt > 0 THEN attempt - 1 ELSE 0 END,
+       progress = 0, step = '等待资源恢复', message = ?, error_code = ?, error_message = ?,
+       lease_id = NULL, lease_expires_at = NULL, started_at = NULL, not_before = ?, updated_at = ?
+       WHERE id = ? AND owner_id = ?`
+    )
+      .bind(
+        `资源自检失败，5 分钟后重排（不消耗 attempt）：${String(message || resourceErrorCode).slice(0, 180)}`,
+        resourceErrorCode,
+        String(message || '').slice(0, 1000),
+        retryAt,
+        now,
+        jobId,
+        device.owner_id
+      )
+      .run();
+    if (job.batch_id) await refreshBatch(env, job.batch_id).catch(() => undefined);
+    return json({ ok: true, requeued: true, errorCode: resourceErrorCode, retryAt });
+  }
   const mediaJson = jsonField(body.media);
   const readbackJson = jsonField(body.readback);
   const baselineJson = jsonField(body.baseline);

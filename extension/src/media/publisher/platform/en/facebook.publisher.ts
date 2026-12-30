@@ -96,33 +96,71 @@ export async function facebookPublish(ctx: any): Promise<any> {
   const click = async (el: HTMLElement | null, label: string) => {
     if (!el) throw Object.assign(new Error(`E_SELECTOR:${label}`), { code: 'E_SELECTOR' });
     el.scrollIntoView({ block: 'center' });
-    el.click();
+    const inner = el.tagName !== 'BUTTON' ? (el.querySelector('button') as HTMLElement | null) : null;
+    (inner || el).click();
     await sleep(1000);
   };
-  const fill = async (el: HTMLElement, value: string) => {
-    el.focus();
-    if (el.isContentEditable) {
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      const selection = window.getSelection();
-      selection?.removeAllRanges();
-      selection?.addRange(range);
-      try {
-        document.execCommand('insertText', false, value);
-      } catch {
-        /* ignore */
+  const readFilled = (el: HTMLElement): string => {
+    const raw = 'value' in el
+      ? String((el as HTMLInputElement).value || '')
+      : String((el as HTMLElement).innerText || el.textContent || '');
+    return raw.replace(/\u00a0/g, ' ').trim();
+  };
+  const fill = async (el: HTMLElement, value: string): Promise<string> => {
+    const expected = String(value || '');
+    let actual = '';
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      el.focus();
+      if ((el as HTMLElement).isContentEditable) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        let cdpInserted = false;
+        try {
+          const ext = (globalThis as any).chrome;
+          if (ext?.runtime?.sendMessage) {
+            const res: any = await new Promise((resolve) => {
+              const timer = setTimeout(() => resolve({ ok: false, error: 'cdp-timeout' }), 8000);
+              try {
+                ext.runtime.sendMessage({ type: 'STREAMX_CDP_INSERT_TEXT', text: expected }, (resp: any) => {
+                  clearTimeout(timer);
+                  resolve(resp || { ok: false, error: 'cdp-empty' });
+                });
+              } catch (error: any) {
+                clearTimeout(timer);
+                resolve({ ok: false, error: String(error?.message || error) });
+              }
+            });
+            cdpInserted = Boolean(res?.ok);
+            log(`CDP Input.insertText：${cdpInserted ? '成功' : `失败(${String(res?.error || '').slice(0, 80)})`}`);
+          }
+        } catch {
+          /* fall back */
+        }
+        if (!cdpInserted) {
+          try {
+            document.execCommand('insertText', false, expected);
+          } catch {
+            /* ignore */
+          }
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: expected }));
+        }
+      } else if ('value' in el) {
+        const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(el, expected);
+        else (el as HTMLInputElement).value = expected;
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: expected }));
       }
-      if (!(el.textContent || '').includes(value.slice(0, 20))) {
-        el.textContent = value;
-        el.dispatchEvent(new InputEvent('input', { bubbles: true, data: value }));
-      }
-    } else if ('value' in el) {
-      (el as HTMLInputElement).value = value;
-      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      await sleep(500);
+      actual = readFilled(el);
+      log(`正文写入第 ${attempt} 次：实际 ${actual.length} / 预期 ${expected.length}`);
+      if (!expected || (actual.length >= Math.floor(expected.length * 0.95) && actual.includes(expected.slice(0, 24)))) break;
     }
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-    await sleep(400);
-    log(`已填写正文，长度 ${value.length}`);
+    return actual;
   };
   const fetchViaBackground = (url: string): Promise<Blob> => {
     const ext = (globalThis as any).chrome;
@@ -333,7 +371,20 @@ export async function facebookPublish(ctx: any): Promise<any> {
     const textbox = await waitFor(() => query('textbox'), 300000, 'textbox');
     log('已进入编辑区（上传可能仍在进行）');
     const text = [ctx.title, ctx.description].filter(Boolean).join('\n').slice(0, 5000);
-    if (text) await fill(textbox, text);
+    const expectedCaption = text.trim();
+    let actualCaption = '';
+    if (expectedCaption) actualCaption = await fill(textbox, expectedCaption);
+    const captionOk =
+      !expectedCaption ||
+      (actualCaption.length >= Math.floor(expectedCaption.length * 0.95) &&
+        actualCaption.includes(expectedCaption.slice(0, 24)));
+    log(`分享前 Facebook 文案校验：实际 ${actualCaption.length} / 预期 ${expectedCaption.length}（${captionOk ? '通过' : '不通过'}）`);
+    if (!captionOk) {
+      return out('NEEDS_MANUAL', {
+        errorCode: 'E_CAPTION_NOT_FILLED',
+        errorMessage: `Facebook 正文未可靠写入（实际 ${actualCaption.length}/${expectedCaption.length}）：${actualCaption.slice(0, 300)}`,
+      });
+    }
 
     if (ctx.coverUrl) {
       log('Facebook 封面由平台自动截取，跳过自定义封面');
@@ -436,6 +487,20 @@ export async function facebookSnapshot(_ctx: any): Promise<any> {
     Array.from(el.querySelectorAll('a[href*="/videos/"], a[href*="/reel/"], a[href*="/posts/"], a[href*="/permalink/"], a[href*="/watch/"]'))
       .map((a) => String((a as HTMLAnchorElement).href || '').split('?')[0])
       .filter(Boolean);
+  const pageLinks = () =>
+    Array.from(document.querySelectorAll('a[href*="/videos/"], a[href*="/reel/"], a[href*="/posts/"], a[href*="/permalink/"], a[href*="/watch/"]'))
+      .map((a) => String((a as HTMLAnchorElement).href || '').split('?')[0])
+      .filter(Boolean);
+  const tryPublicView = async () => {
+    const target = Array.from(document.querySelectorAll('a, button, div[role="button"]')).find((el) => {
+      const t = `${(el.textContent || '').trim()} ${el.getAttribute('aria-label') || ''}`;
+      return /(访客|公开视图|以访客身份查看|view as visitor|switch to visitor|view as public)/i.test(t);
+    }) as HTMLElement | undefined;
+    if (!target) return false;
+    target.click();
+    await sleep(1500);
+    return true;
+  };
   const read = () => {
     const posts = Array.from(
       document.querySelectorAll(
@@ -447,7 +512,7 @@ export async function facebookSnapshot(_ctx: any): Promise<any> {
     });
     return {
       posts,
-      links: [...new Set(posts.flatMap((el) => articleLinks(el)))],
+      links: [...new Set([...posts.flatMap((el) => articleLinks(el)), ...pageLinks()])],
       texts: [...new Set(posts.map((el) => norm((el as HTMLElement).innerText).slice(0, 220)).filter(Boolean))],
     };
   };
@@ -455,9 +520,10 @@ export async function facebookSnapshot(_ctx: any): Promise<any> {
     if (/\/login|checkpoint|recover/i.test(location.pathname) || document.querySelector('input[name="email"], input[name="pass"], #login_form')) {
       return { ok: false, login: true, links: [], texts: [], sawFeed: false, href: location.href, at: new Date().toISOString() };
     }
+    await tryPublicView();
     const start = Date.now();
     let snap = read();
-    while (Date.now() < start + 20000 && !snap.posts.length) {
+    while (Date.now() < start + 20000 && !snap.posts.length && !snap.links.length) {
       window.scrollTo(0, document.body.scrollHeight);
       await sleep(1000);
       snap = read();
@@ -485,6 +551,30 @@ export async function facebookVerify(ctx: any): Promise<any> {
     ? new Set(ctx.baseline.links.map((u: any) => String(u).split('?')[0]))
     : null;
   const baselinePostCount = Number(ctx?.baseline?.postCount ?? (baselineLinks ? baselineLinks.size : 0)) || 0;
+  const expectedCaption = [ctx?.title, ctx?.description].filter(Boolean).join('\n').trim();
+  const validateFbCaption = async (url: string): Promise<{ ok: boolean | null; detail: string }> => {
+    if (!expectedCaption) return { ok: true, detail: 'no-caption-expected' };
+    try {
+      const res = await fetch(url, { credentials: 'include' });
+      if (!res.ok) return { ok: null, detail: `fetch-${res.status}` };
+      const html = await res.text();
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      const desc =
+        doc.querySelector('meta[property="og:description"]')?.getAttribute('content') ||
+        doc.querySelector('meta[name="description"]')?.getAttribute('content') ||
+        '';
+      const norm = (s: string) => s.replace(/\s+/g, ' ').trim();
+      const needle = norm(expectedCaption).slice(0, 30);
+      if (!desc) return { ok: null, detail: 'no-og-description' };
+      const normalized = norm(desc);
+      if (/likes?|comments?|点赞|赞|评论/.test(normalized) && !normalized.includes(needle)) {
+        return { ok: null, detail: `og-description-is-stats / ${normalized.slice(0, 120)}` };
+      }
+      return { ok: normalized.includes(needle), detail: `${needle} / ${normalized.slice(0, 120)}` };
+    } catch (error: any) {
+      return { ok: null, detail: String(error?.message || error).slice(0, 120) };
+    }
+  };
   try {
     log(`开始回读 Facebook 页面：${location.href}（基线链接数=${baselineLinks ? baselinePostCount : '无'}）`);
     if (!baselineLinks) {
@@ -496,6 +586,15 @@ export async function facebookVerify(ctx: any): Promise<any> {
         readbackMode: 'baseline-missing',
         baselineCount: null,
       });
+    }
+    const pub = Array.from(document.querySelectorAll('a, button, div[role="button"]')).find((el) => {
+      const t = `${(el.textContent || '').trim()} ${el.getAttribute('aria-label') || ''}`;
+      return /(访客|公开视图|以访客身份查看|view as visitor|switch to visitor|view as public)/i.test(t);
+    }) as HTMLElement | undefined;
+    if (pub) {
+      pub.click();
+      await sleep(1500);
+      log('已切换 Facebook 公开访客视图');
     }
     const start = Date.now();
     let sawFeed = false;
@@ -515,6 +614,38 @@ export async function facebookVerify(ctx: any): Promise<any> {
       });
       if (posts.length) sawFeed = true;
       const allLinks = new Set<string>();
+      // 先扫描页面级 Reels/视频网格；后台时间线只有 article 时，网格链接不 inside article。
+      const gridLinks = Array.from(
+        document.querySelectorAll('a[href*="/videos/"], a[href*="/reel/"], a[href*="/posts/"], a[href*="/permalink/"], a[href*="/watch/"]')
+      ).map((a) => String((a as HTMLAnchorElement).href || '').split('?')[0]).filter(Boolean);
+      if (gridLinks.length) sawFeed = true;
+      for (const u of gridLinks) allLinks.add(u);
+      const freshGrid = gridLinks.find((url) => !baselineLinks.has(url));
+      if (freshGrid) {
+        log(`回读按基线发现新增 Facebook 网格内容：${freshGrid}（当前链接数 ${allLinks.size}，基线 ${baselineLinks.size}）`);
+        const captionCheck = await validateFbCaption(freshGrid);
+        log(`发布后 Facebook 文案验证：${captionCheck.ok === null ? '不可用' : captionCheck.ok ? '通过' : '不通过'}（${captionCheck.detail}）`);
+        if (captionCheck.ok === false) {
+          return out('NEEDS_MANUAL', {
+            resultUrl: freshGrid,
+            errorCode: 'E_CAPTION_MISSING_AFTER_PUBLISH',
+            errorMessage: '回读发现新 Facebook 内容，但成片页面文案与分享前不一致；请人工核对',
+            readbackMode: 'baseline+caption',
+            baselineCount: baselineLinks.size,
+            postCount: allLinks.size,
+            captionVerification: captionCheck.detail,
+          });
+        }
+        return out('SUCCESS', {
+          resultUrl: freshGrid,
+          readbackMode: 'baseline+caption',
+          baselineCount: baselineLinks.size,
+          postCount: allLinks.size,
+          captionVerified: captionCheck.ok === true,
+          captionVerification: captionCheck.detail,
+          message: '发布成功，回读按基线确认新增 Facebook 内容',
+        });
+      }
       for (const el of posts) {
         const links = Array.from(
           el.querySelectorAll('a[href*="/videos/"], a[href*="/reel/"], a[href*="/posts/"], a[href*="/permalink/"], a[href*="/watch/"]')

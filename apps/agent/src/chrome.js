@@ -165,9 +165,23 @@ export function resolveExtensionDir(store) {
 
 export function extensionHealth(store) {
   const found = resolveExtensionDir(store);
+  let buildHash = '';
+  let builtAt = '';
+  try {
+    const infoPath = found ? path.join(found.dir, 'build-info.json') : '';
+    if (infoPath && fs.existsSync(infoPath)) {
+      const info = JSON.parse(fs.readFileSync(infoPath, 'utf8'));
+      buildHash = String(info.buildHash || '');
+      builtAt = String(info.builtAt || '');
+    }
+  } catch {
+    /* build-info is optional for older installs */
+  }
   return {
     installed: Boolean(found),
     version: found?.manifest?.version || '',
+    buildHash,
+    builtAt,
     path: found?.dir || '',
   };
 }

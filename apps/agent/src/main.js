@@ -30,6 +30,7 @@ import { contentPublicView, ensureContentAvailable, uploadRelay } from './media.
 import { buildCopySnapshot } from './copy.js';
 import { runCleanupSweep, assertSystemHealthy, runSelfCheck } from './cleanup.js';
 import { startKeepAwake, stopKeepAwake, keepAwakeStatus } from './keepAwake.js';
+import { localizeEpisodeTitle } from './localize.js';
 import { verifyPromoLink } from './linkHealth.js';
 import { createServer } from './server.js';
 
@@ -93,6 +94,7 @@ export class Agent {
       data = await this.cloud.pair(cleanCode, deviceName, {
         agentVersion: AGENT_VERSION,
         extensionVersion: extensionHealth(this.store).version || '',
+        extensionBuildHash: extensionHealth(this.store).buildHash || '',
       });
     } catch (error) {
       st.cloudUrl = prevUrl;
@@ -221,6 +223,7 @@ export class Agent {
     this.loopsStarted = true;
     // 夜间韧性：后台循环启动即开启防休眠，避免无人值守时系统睡眠中断任务
     startKeepAwake((message) => this.log(message));
+    this.reconcileStaleLocks(true);
     this.syncLoop().catch((error) => this.log(`syncLoop 异常退出：${error?.stack || error}`));
     this.heartbeatLoop().catch((error) => this.log(`heartbeatLoop 异常退出：${error?.stack || error}`));
     this.bindWatcher().catch((error) => this.log(`bindWatcher 异常退出：${error?.stack || error}`));
@@ -236,6 +239,7 @@ export class Agent {
       platform: `${process.platform}-${process.arch}`,
       agentVersion: AGENT_VERSION,
       extensionVersion: ext.version || '',
+      extensionBuildHash: ext.buildHash || '',
       info: {
         ...hostInfo(),
         dataDir: this.store.dataDir,
@@ -255,6 +259,7 @@ export class Agent {
         continue;
       }
       // P1 串行化：发布/检测/绑定同一时刻只处理一个，避免并发启动多个 Chrome 压垮本机内存
+      this.reconcileStaleLocks();
       if (this.hasActiveWork()) {
         await sleep(1500);
         continue;
@@ -294,6 +299,24 @@ export class Agent {
     }
   }
 
+  /** v2.3 FIX-23.1：Agent 重启会丢失 checkTimers，遗留 pendingCheck 会让 syncLoop 永久停摆。 */
+  reconcileStaleLocks(force = false) {
+    const now = Date.now();
+    let changed = false;
+    for (const env of Object.values(this.store.state.envs || {})) {
+      if (!env.pendingCheck) continue;
+      const last = Date.parse(String(env.lastUsedAt || '')) || 0;
+      // timer 在 ensureEnv 期间可能尚未建立，不能仅凭“无 timer”就清掉刚启动的检测。
+      // 只有超过 6 分钟的遗留锁才视为卡死残留；Agent 重启时内存 timer 全丢失，强制清理。
+      if (!force && now - last < 6 * 60 * 1000) continue;
+      this.log(`清理遗留账号检测锁：${env.pendingCheck}（环境 ${env.envId}，lastUsedAt=${env.lastUsedAt || '无'}）`);
+      env.pendingCheck = null;
+      if (!env.activeBind) env.running = false;
+      changed = true;
+    }
+    if (changed) this.store.save();
+  }
+
   hasActiveWork() {
     if (Number(this.inFlightDispatches || 0) > 0) return true;
     const now = Date.now();
@@ -326,6 +349,7 @@ export class Agent {
             platform: `${process.platform}-${process.arch}`,
             agentVersion: AGENT_VERSION,
             extensionVersion: extensionHealth(this.store).version || '',
+            extensionBuildHash: extensionHealth(this.store).buildHash || '',
             info: this.syncInfo().info,
             capabilities: { relay: true, platforms: ['youtube', 'facebook', 'instagram', 'tiktok', 'x'] },
           });
@@ -644,7 +668,8 @@ export class Agent {
     const mergedContent = {
       ...content,
       ...localContent,
-      title: content.title || localContent.title,
+      // v2.3 FIX-23.9：历史内容标题仍可能带中文“第N集”，发布前按语种本地化。
+      title: localizeEpisodeTitle(content.title || localContent.title, localContent.language || job.content?.language || ''),
       description: localContent.description || content.description || '',
       language: localContent.language || job.content?.language || '',
       dramaKey: localContent.dramaKey || job.content?.dramaKey || '',
@@ -1018,7 +1043,8 @@ export class Agent {
       return { ok: true, stored: false, reason: 'TOO_LARGE' };
     }
 
-    // R3：证据默认存本机，尽量不占用云端资源；仅显式开启 STREAMX_EVIDENCE_CLOUD=1 时才上传云端
+    // v2.3 FIX-23.10：证据必须能从 job 详情 API 读取；默认上传云端并保留本地副本。
+    // 只有显式 STREAMX_EVIDENCE_LOCAL_ONLY=1 才关闭云端上传。
     let localPath = '';
     try {
       const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
@@ -1049,7 +1075,7 @@ export class Agent {
       this.log(`证据截图本地保存失败：${error?.message || error}`);
     }
 
-    const cloudEnabled = String(process.env.STREAMX_EVIDENCE_CLOUD || '').trim() === '1';
+    const cloudEnabled = String(process.env.STREAMX_EVIDENCE_LOCAL_ONLY || '').trim() !== '1';
     if (!cloudEnabled) {
       return { ok: true, stored: Boolean(localPath), localPath, cloud: false };
     }

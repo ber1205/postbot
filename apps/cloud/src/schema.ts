@@ -665,6 +665,8 @@ async function initSchema(env: Env): Promise<void> {
   await ensureColumn(env, 'jobs', 'confirm_note', 'TEXT');
   await ensureColumn(env, 'jobs', 'queue_wait_ms', 'INTEGER NOT NULL DEFAULT 0');
   await ensureColumn(env, 'jobs', 'platform_wait_ms', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn(env, 'devices', 'last_account_check_sweep_at', 'TEXT');
+  await ensureColumn(env, 'devices', 'extension_build_hash', 'TEXT');
   await ensureColumn(env, 'accounts', 'quota_limited_until', 'TEXT');
   await ensureColumn(env, 'accounts', 'quota_reason', 'TEXT');
   await ensureColumn(env, 'accounts', 'quota_platform', 'TEXT');

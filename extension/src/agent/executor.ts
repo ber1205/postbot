@@ -292,6 +292,10 @@ function facebookVerifyUrl(job: JobCommand['job'], adapter: Adapter): string {
   const account = job.account || ({} as any);
   const name = String(account.targetName || '').trim();
   const id = String(account.targetId || '').trim();
+  // v2.3 FIX-23.6：优先公开主页 slug 的 Reels 网格；数字 profile.php 会落入管理后台且只有单条。
+  if (/^[A-Za-z0-9._-]{2,80}$/.test(name)) {
+    return `https://www.facebook.com/${encodeURIComponent(name)}/reels/`;
+  }
   const base = publishUrlFor(job, adapter);
   if (base) {
     if (/profile\.php\?id=\d+/i.test(base)) return `${base}&sk=reels`;

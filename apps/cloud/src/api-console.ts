@@ -4,7 +4,7 @@ import { getDeviceSettings, getSessionUser, notifyOwner, parseJsonSafe, realtime
 import { ensureSchema, hashToken, newIdSafe } from './schema';
 import { isValidFacebookPageRow, isValidFacebookPageTarget, isValidFacebookTargetId } from './fb-target';
 
-const MIN_EXTENSION_VERSION = '2.2.12';
+import { MIN_EXTENSION_VERSION } from './version-gate';
 import { handlePlans, normalizeLanguages, parseAccountLanguages } from './planner';
 import { computeReconcile, getMatrixView, seedMatrix } from './account-matrix';
 import { handleMaterials, handleQuota, handleSessions } from './sessions';
@@ -53,6 +53,7 @@ function deviceView(row: any) {
     platform: row.platform || '',
     agentVersion: row.agent_version || '',
     extensionVersion: row.extension_version || '',
+    extensionBuildHash: row.extension_build_hash || '',
     status: online ? 'ONLINE' : 'OFFLINE',
     online,
     lastSeenAt: row.last_seen_at,
@@ -360,7 +361,7 @@ export async function handleConsoleApi(
       .catch(() => ({ results: [] }))).results || [];
     const fbInvalidTargets = fbRows.filter((r) => !isValidFacebookPageRow(r)).length;
     const extRow = await env.DB.prepare(
-      `SELECT extension_version FROM devices WHERE owner_id = ? AND extension_version IS NOT NULL AND extension_version != '' ORDER BY last_seen_at DESC LIMIT 1`
+      `SELECT extension_version, extension_build_hash FROM devices WHERE owner_id = ? AND extension_version IS NOT NULL AND extension_version != '' ORDER BY last_seen_at DESC LIMIT 1`
     )
       .bind(ownerId)
       .first<any>()
@@ -404,6 +405,7 @@ export async function handleConsoleApi(
           matrixSeats,
           fbInvalidTargets,
           latestExtensionVersion: extRow?.extension_version || '',
+          latestExtensionBuildHash: extRow?.extension_build_hash || '',
           minExtensionVersion: MIN_EXTENSION_VERSION,
           deviceOnline: onlineDevices,
           autoPausePaused: autoPause.paused,

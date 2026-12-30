@@ -73,6 +73,7 @@ export class CloudClient {
         os: `${process.platform}-${process.arch}`,
         agentVersion: extra.agentVersion || '',
         extensionVersion: extra.extensionVersion || '',
+        extensionBuildHash: extra.extensionBuildHash || '',
       },
     });
     if (!data?.ok || !data.deviceId || !data.deviceToken) {

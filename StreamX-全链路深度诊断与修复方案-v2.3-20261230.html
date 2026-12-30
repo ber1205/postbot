@@ -1,0 +1,531 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>StreamX 全链路深度诊断与修复方案 v2.3（2026-12-30）</title>
+<style>
+  :root{
+    --bg:#f5f7fb; --card:#ffffff; --ink:#16202f; --muted:#5b6b82; --line:#e3e9f2;
+    --red:#c0392b; --redbg:#fdecea; --amber:#b26a00; --amberbg:#fff4e0;
+    --green:#1e7e34; --greenbg:#e8f5ec; --blue:#1f5fbf; --bluebg:#eaf1fc;
+    --code:#0f172a;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:"Segoe UI","Microsoft YaHei",system-ui,-apple-system,sans-serif;line-height:1.7;font-size:15px}
+  .wrap{max-width:1160px;margin:0 auto;padding:28px 22px 80px}
+  header.hero{background:linear-gradient(135deg,#0f2744,#1b4a7a);color:#fff;border-radius:16px;padding:30px 32px;box-shadow:0 10px 30px rgba(15,39,68,.18)}
+  header.hero h1{margin:0 0 8px;font-size:27px;letter-spacing:.3px}
+  header.hero .sub{opacity:.92;font-size:14px;line-height:1.8}
+  .meta{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}
+  .meta span{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.22);padding:4px 10px;border-radius:999px;font-size:12.5px}
+  section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px 24px;margin-top:18px;box-shadow:0 2px 10px rgba(20,40,70,.04)}
+  h2{font-size:20px;margin:0 0 14px;padding-bottom:8px;border-bottom:2px solid var(--line)}
+  h3{font-size:16.5px;margin:20px 0 8px;color:#16365c}
+  h4{font-size:14.5px;margin:14px 0 6px;color:#24476e}
+  p{margin:8px 0}
+  ul,ol{margin:8px 0 8px 20px;padding:0}
+  li{margin:4px 0}
+  table{width:100%;border-collapse:collapse;margin:10px 0 14px;font-size:13.5px}
+  th,td{border:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top}
+  th{background:#f0f4fa;font-weight:600;white-space:nowrap}
+  tr:nth-child(even) td{background:#fafbfe}
+  code{font-family:Consolas,"Cascadia Code",monospace;background:#eef2f8;color:#173a63;padding:1px 5px;border-radius:4px;font-size:12.8px;word-break:break-all}
+  pre{background:var(--code);color:#dbe7f5;padding:12px 14px;border-radius:10px;overflow:auto;font-size:12.5px;line-height:1.55}
+  .tag{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap}
+  .p0{background:var(--redbg);color:var(--red)}
+  .p1{background:var(--amberbg);color:var(--amber)}
+  .p2{background:var(--bluebg);color:var(--blue)}
+  .ok{background:var(--greenbg);color:var(--green)}
+  .bad{background:var(--redbg);color:var(--red)}
+  .warn{background:var(--amberbg);color:var(--amber)}
+  .callout{border-left:4px solid var(--red);background:var(--redbg);padding:12px 16px;border-radius:8px;margin:12px 0}
+  .callout.amber{border-left-color:var(--amber);background:var(--amberbg)}
+  .callout.blue{border-left-color:var(--blue);background:var(--bluebg)}
+  .callout.green{border-left-color:var(--green);background:var(--greenbg)}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin:12px 0}
+  .stat{border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:#fbfcff}
+  .stat .k{font-size:12px;color:var(--muted)}
+  .stat .v{font-size:20px;font-weight:700;margin-top:2px}
+  .stat .v.red{color:var(--red)} .stat .v.green{color:var(--green)} .stat .v.amber{color:var(--amber)}
+  .toc{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin:10px 0 0;font-size:13.5px}
+  .toc a{color:#1b4a7a;text-decoration:none;border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:#fafcff}
+  .toc a:hover{background:#eef5ff}
+  .small{font-size:12.5px;color:var(--muted)}
+  .mono{font-family:Consolas,monospace;font-size:12.5px}
+  .quote{background:#0f172a;color:#e7f0ff;border-radius:12px;padding:16px 20px;margin:14px 0;font-size:16px;font-weight:600;line-height:1.7}
+  .quote small{display:block;margin-top:6px;color:#aebedd;font-size:12px;font-weight:400}
+  footer{margin-top:22px;color:var(--muted);font-size:12.5px;text-align:center}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+  <h1>StreamX 全链路深度诊断与修复方案 v2.3</h1>
+  <div class="sub">以 v2.2（2026-12-30 08:45）为基线，三次阅读 v2.2、对当前程序做两遍诊断、对方案做两轮打磨；覆盖 2026-12-30 08:53 的实时状态、泰语/西班牙语全流程历史、代码与扩展构建。</div>
+  <div class="meta">
+    <span>诊断时间：2026-12-30 08:53 +08:00（00:53Z）</span>
+    <span>本次不改代码</span>
+    <span>Cloud：https://streamx.cc.cd</span>
+    <span>当前扩展：2.2.12</span>
+    <span>当前代码：2945861（v2.1 修复提交）</span>
+    <span>结论：基础设施在线，但业务停摆且不可信自动化</span>
+  </div>
+</header>
+
+<section>
+  <h2>目录</h2>
+  <div class="toc">
+    <a href="#s1">一、三句话结论</a>
+    <a href="#s2">二、三次阅读 v2.2 的校准</a>
+    <a href="#s3">三、两遍诊断：为什么现在跑不起来</a>
+    <a href="#s4">四、泰语 / 西班牙语全流程回放</a>
+    <a href="#s5">五、当前程序到底是什么</a>
+    <a href="#s6">六、v2.3 最佳修复方案（FIX-23.x）</a>
+    <a href="#s7">七、如何从半自动到正常自动化</a>
+    <a href="#s8">八、不改代码的立即处置</a>
+    <a href="#s9">九、验收顺序与停止规则</a>
+    <a href="#s10">十、两轮方案打磨记录</a>
+    <a href="#s11">附录：当前证据与代码位置</a>
+  </div>
+</section>
+
+<section id="s1">
+  <h2>一、三句话结论</h2>
+  <div class="callout">
+    <b>1）v2.2 的修复方案执行了吗？</b><br/>
+    没有。当前代码最新提交是 <code>2945861</code>（2026-12-30 00:31，v2.1 可靠性修复）；扩展仍是 <code>2.2.12</code>。v2.2 的 FIX-22.1～FIX-22.10 是计划，不是已落地结果；2026-12-30 08:45 之后没有代码变更。当前状态与 v2.2 的错误现象一致。
+  </div>
+  <div class="callout">
+    <b>2）到底为什么现在无法运行？</b><br/>
+    不是 Worker/Agent 挂了，而是 <b>0 个账号 ONLINE + 0 个活跃会话 + 自动补检没有闭环</b>。<br/>
+    设备 1/1 在线、Agent 0.1.2 在线、cron 排程正常、autoPause=false；但 26 个账号 = <b>25 OFFLINE + 1 NEEDS_LOGIN（0 ONLINE）</b>，<code>lastCheckAt</code> 全部停在 12-28。调度 SQL 硬性要求 <code>a.status='ONLINE'</code>，所以任务永远不会被领取；同时 <code>activeSessions=0</code>，<code>lastMaterialized=0</code>，也没有任何新任务。15 个 active batch 是残留批次，不是正在运行的会话，不能产生新任务。
+  </div>
+  <div class="callout amber">
+    <b>3）即使账号恢复，能否直接全自动？</b><br/>
+    不能。账号恢复只解决“有没有任务被领取”；IG 裁剪与文案、FB 回读、YouTube 配额、幂等重试、标题本地化、证据/同步观测仍未闭环。2026-12-29 的“IG 2/2 成功”是 <b>旧 2.2.12 构建的假可信结果</b>（成片方形、无 caption）；当前 2.2.12 构建又改为严格拒绝，<b>一条 IG 也发不出去</b>。系统当前只能称为“基础设施在线、业务停摆、平台质量链路未完成”。
+  </div>
+</section>
+
+<section id="s2">
+  <h2>二、三次阅读 v2.2 的校准</h2>
+  <h3>2.1 第一次阅读：结论层</h3>
+  <p>v2.2 的五个速答与 2026-12-30 08:53 的实时数据一致：<b>基础设施在运行、0 账号 ONLINE、不能全自动、IG 方形/无文案、FB 回读不可信、泰语/西语都不能稳定工作</b>。v2.2 的“当前不可全自动可信发布”判断成立。</p>
+
+  <h3>2.2 第二次阅读：证据层</h3>
+  <table>
+    <tr><th>v2.2 的证据</th><th>08:53 复核</th><th>结论</th></tr>
+    <tr><td>0 个账号 ONLINE：25 OFFLINE + 1 NEEDS_LOGIN</td><td>26 个账号仍为 25 OFFLINE + 1 NEEDS_LOGIN；0 ONLINE</td><td>仍成立，且没有自动恢复</td></tr>
+    <tr><td>全部账号 <code>lastCheckAt</code> 停在 12-28</td><td>抽查 ES/TH 账号均为 2026-12-28；没有 CHECKING / 新检查</td><td>仍成立，说明检查链未触发</td></tr>
+    <tr><td>设备在线、Agent/扩展/cron 均正常</td><td>设备 1/1 在线；Agent 0.1.2；扩展 2.2.12；cron OK；autoPause=false</td><td>不是进程宕机</td></tr>
+    <tr><td>activeSessions=0，15 个残留 active batch</td><td>activeSessions=0；batches.active=15；lastMaterialized=0</td><td>没有正在执行的业务</td></tr>
+    <tr><td>最后发布停在 12-29 11:49Z，之后无新发布</td><td>任务无新发布；最后会话为 FB clean-2</td><td>业务已停摆超过 20 小时</td></tr>
+    <tr><td>IG 2 条“成功”实为方形+无文案</td><td>job_ed9f / job_33de 仍为 SUCCESS；媒体记录 cropEvidence=preview-aspect；<code>evidence: []</code></td><td>“成功”不是可信成功</td></tr>
+    <tr><td>FB 回读/基线落入管理后台，E_READBACK_NO_NEW / E_TIMEOUT</td><td>job_5cb 仍 UNVERIFIED，baselineCount=1；job_e9d 仍 UNVERIFIED</td><td>FB 未闭环</td></tr>
+    <tr><td>16 个历史任务中的失败/内存/WUDF/YT 限额</td><td>jobs 历史：36 SUCCESS / 27 NEEDS_MANUAL / 14 UNVERIFIED / 47 FAILED / 50 CANCELLED</td><td>历史成功率不能代表当前</td></tr>
+  </table>
+
+  <h3>2.3 第三次阅读：方案层（v2.2 的盲点与 v2.3 的补强）</h3>
+  <p>第三次阅读不是重复结论，而是检查“v2.2 的修复方案是否足够让系统自动运行”。发现四个必须补进 v2.3 的点：</p>
+  <ol>
+    <li><b>缺少“会话活性”修复：</b>v2.2 把 0 activeSessions 作为现状，却没有把“无人创建/启动会话”当作独立根因。即使 26 个账号恢复 ONLINE，没有 RUNNING 会话仍然没有任务；必须增加会话编排器或明确的运营 Runbook。</li>
+    <li><b>“账号恢复”要从方案变成三路径闭环：</b>v2.2 FIX-22.1 已提出“不再只在 wasOffline 排队”，方向正确；但当前代码仍是 <code>touchDevice()</code> 仅在 <code>wasOffline</code> 时补检，<code>index.ts</code> 的 cron 没有任何账号补检逻辑。v2.3 要求 <b>心跳 + 周期 cron + Agent 启动</b> 三条路径都能幂等排队、带退避，并输出 lastCheckAt/checking/online 指标，且不直接伪造 ONLINE。</li>
+    <li><b>构建身份缺失：</b>当前旧/新构建同为 2.2.12、没有 buildHash；“当前磁盘严格构建”和“旧构建 2/2 成功”无法区分。v2.3 必须将版本、buildHash、最小版本绑定为硬门禁。</li>
+    <li><b>成功定义必须改成“平台证据”：</b>v2.2 已指出 IG 无文案、方形却被标 SUCCESS；v2.3 把“permalink / 成片比例 / 完整 caption / 裁剪截图 / 去重 postId”写进成功判定的必需项，不能再以 job.status 单独判定。</li>
+  </ol>
+  <div class="callout blue">
+    <b>阅读结论：</b>v2.2 的事实和根因基本准确，但它仍是“平台修复清单 + 运营缓解”；要把系统真正自动化，v2.3 必须补上“账号/会话 liveness（活性）”和“单一构建 + 证据闭环（可验证）”，并把它们放在平台质量修复之前。
+  </div>
+</section>
+
+<section id="s3">
+  <h2>三、两遍诊断：为什么现在跑不起来</h2>
+
+  <h3>3.1 第一遍：活性链（Liveness Chain）</h3>
+  <p>把系统按“设备 → 账号 → 检测 → 会话 → 物化 → 任务 → Agent → 平台”逐层展开：</p>
+  <table>
+    <tr><th>层</th><th>当前值</th><th>是否通过</th><th>说明</th></tr>
+    <tr><td>Cloud Worker / cron</td><td>Worker 在线；cron 00:53Z OK；lastMaterialized=0</td><td><span class="tag ok">通过</span></td><td>基础设施在跑，但无物化对象</td></tr>
+    <tr><td>设备</td><td>1/1 在线</td><td><span class="tag ok">通过</span></td><td>dev_f528...（ber）</td></tr>
+    <tr><td>Agent</td><td>v0.1.2，paired，offline=false，keepAwake active，autoPause=false</td><td><span class="tag ok">通过</span></td><td>本地执行器活着</td></tr>
+    <tr><td>Expansion / 扩展</td><td>2.2.12 @ D:\Code\StreamXData\extension</td><td><span class="tag warn">版本不唯一</span></td><td>旧/新构建同版本，无 buildHash</td></tr>
+    <tr><td>账号</td><td>25 OFFLINE + 1 NEEDS_LOGIN，<b>0 ONLINE</b></td><td><span class="tag bad">阻塞</span></td><td>lastCheckAt 全停在 12-28</td></tr>
+    <tr><td>自动补检</td><td>0 CHECKING；0 pending；没有新 account_checks</td><td><span class="tag bad">阻塞</span></td><td>补检没有产生闭环</td></tr>
+    <tr><td>活跃会话</td><td>activeSessions=0</td><td><span class="tag bad">阻塞</span></td><td>没有 RUNNING 会话</td></tr>
+    <tr><td>计划物化</td><td>lastMaterialized=0</td><td><span class="tag bad">无对象</span></td><td>只有 RUNNING 会话才允许物化</td></tr>
+    <tr><td>任务领取</td><td>无 PENDING 被领；调度 SQL 要求 a.status='ONLINE'</td><td><span class="tag bad">阻塞</span></td><td>硬门禁</td></tr>
+    <tr><td>残留批次</td><td>batches.active=15</td><td><span class="tag warn">污染指标</span></td><td>旧批次/旧流程残留，不是当前会话</td></tr>
+  </table>
+
+  <h4>根因链</h4>
+  <ol>
+    <li>设备曾离线，cron 按安全策略把设备上 ONLINE/CHECKING 账号降级为 OFFLINE（<code>apps/cloud/src/index.ts:104-121</code>）。</li>
+    <li>Agent 后来恢复在线；<code>touchDevice()</code> 只有 <code>wasOffline</code> 时才排队检查（<code>apps/cloud/src/api-agent.ts:171-207</code>）；没有任何周期 cron 为“设备在线但账号 OFFLINE”补检。</li>
+    <li>当前全部账号 <code>lastCheckAt=12-28</code>，没有 CHECKING；说明账号状态从未重新验证。</li>
+    <li><code>nextJob</code> 的 SQL 要求 <code>a.status='ONLINE'</code>（<code>api-agent.ts</code> 领取查询），所以无任务被领取。</li>
+    <li>同时 <code>activeSessions=0</code>；即使账号恢复，没有新会话也不会有物化任务。<b>“设备在线 + 0 账号 ONLINE + 0 会话”是双死锁。</b></li>
+    <li>15 个 active batch 是历史批次，不是会话；<code>lastMaterialized=0</code>，不能误认为“15 条任务还在跑”。</li>
+  </ol>
+  <div class="callout">
+    <b>回答“到底什么原因无法运行”：</b>直接原因是账号全部不在线且没有活跃会话；设计原因是自动补检只在“设备由离线转在线”时触发、没有周期兜底，账号被安全降级后再也没有被重新验证。Worker、cron、Agent 本身没有宕机。
+  </div>
+
+  <h3>3.2 第二遍：真实性链（Truth Chain）</h3>
+  <p>把“发布 → 状态 → 平台证据 → 覆盖 → 清理”展开；这部分与账号是否在线无关，决定了即便恢复账号也不能直接自动化。</p>
+  <table>
+    <tr><th>环节</th><th>当前实现/问题</th><th>后果</th></tr>
+    <tr><td>IG 裁剪</td><td>2026-12-29 旧构建用 <code>readCropPreview()</code> 读 <code>videoWidth/videoHeight</code>（恒为源片 1080×1920），误判“保持原版”；真实裁剪框是 1:1 方形；当前 00:29 构建改为严格拒绝 <code>cropInfo.original</code>，但因 UI 没有文字 “Original”，直接返回 E_ASPECT_NOT_ORIGINAL</td><td>旧构建方形、当前构建卡死；两种都不能可信发布 IG</td></tr>
+    <tr><td>IG 文案</td><td><code>fill()</code> 直接赋 value/textContent，未可靠提交 React/Lexical；日志只记“预期长度”；无分享前实际长度校验；无发布后 caption 校验</td><td>实际 Reel 无 caption 仍判 SUCCESS</td></tr>
+    <tr><td>IG 证据</td><td>本地有截图，但 job 详情 API 的 <code>evidence: []</code>；cropScreenshot=false</td><td>无法审计、无法证伪</td></tr>
+    <tr><td>FB 回读</td><td>回读 URL/基线落在“管理公共主页”后；基线 linkCount=1；<code>div[role=article]</code> 在后台视图不适用；E_TIMEOUT 分支没有 error_code</td><td>FB 无法确认；重试可能重复提交</td></tr>
+    <tr><td>YouTube</td><td>上传限额在任务开始后才命中；preview 没有跳过；版权/禁播码仍不完整</td><td>浪费槽位和 attempt，必失败</td></tr>
+    <tr><td>幂等</td><td>重试前不跑“已发检查”；FB 已出现 attempt=2/3 的多提交风险</td><td>重复帖、账号风险</td></tr>
+    <tr><td>标题本地化</td><td>ES/TH 标题仍有中文“第N集”</td><td>文案/搜索/审核质量</td></tr>
+    <tr><td>资源/代理</td><td>E_SYSTEM_MEMORY、E_WUDF_MEMORY；代理 8800 间歇断</td><td>任务失败与不可见</td></tr>
+    <tr><td>版本</td><td>2.2.12 旧/新构建同版本号</td><td>无法确认当前之后实际运行的构建</td></tr>
+  </table>
+  <div class="callout amber">
+    <b>推论：</b>只把账号改回 ONLINE 不会让系统变“可信”。当前要分两层：先修 liveness（有没有东西跑），再修 truth（跑出来的东西算不算成功）。v2.2 的 FIX-22.x 已覆盖大部分 truth，但 v2.3 必须补上 liveness 和版本/证据门禁。
+  </div>
+
+  <h3>3.3 当前代码实际做了什么、没做什么</h3>
+  <ul>
+    <li><b>已存在：</b>v2.1 的确认/重试、YouTube 限额隔离、会话终结守卫、供应 key/GC 等可靠性修复；commit <code>2945861</code>（00:31）。</li>
+    <li><b>未落地：</b>v2.2 的 FIX-22.x。当前仍能看到：只有 <code>wasOffline</code> 补检、没有周期账号补检；IG 的 <code>preview-aspect</code> 分支仍在但被 <code>!cropInfo.original</code> 严格挡住；<code>fill()</code> 仍是旧写入；FB 回读仍走数字主页/Reels；标题本地化未做；evidence API 空。</li>
+    <li><b>关键提醒：</b>v2.1 报告中的“IG 2/2 成功”来自旧构建，且 v2.2 已证实方形+无文案；<b>不能把这个 2/2 当作当前成功证据</b>。</li>
+  </ul>
+</section>
+
+<section id="s4">
+  <h2>四、泰语 / 西班牙语全流程回放</h2>
+  <p class="small">以下是 v2.2 与当前历史数据的合并口径。它们是历史真实测试，不是当前 08:53 仍在运行的任务；当前没有任何活跃会话。</p>
+
+  <h3>4.1 西班牙语</h3>
+  <table>
+    <tr><th>会话</th><th>任务数</th><th>结果</th><th>真实问题</th></tr>
+    <tr>
+      <td><code>ses_d2a414a63cdb4897b661</code><br>ES-851558-8accounts<br>12-28 23:13Z–12-29 03:18Z</td>
+      <td>15</td>
+      <td><b>8 SUCCESS / 4 NEEDS_MANUAL / 3 FAILED</b><br>系统确认 5/8 账号；覆盖 8 行；清理 1 行</td>
+      <td>TikTok 7 成功、X 1 成功；LIKEU_vn 一条内存失败；IG 2 条旧版本回读失败；FB 2 条回读失败且有多提交风险；YouTube 2 条限额。各平台历史成功不代表 8 账号全通。</td>
+    </tr>
+    <tr>
+      <td><code>ses_ab92d5c8bc3f483fa476</code><br>IG-2.2.12-crop-readback-clean<br>12-29 09:53Z–11:00Z</td>
+      <td>2</td>
+      <td>2 条 <b>SUCCESS（假可信）</b></td>
+      <td>旧构建走 preview-aspect，成片方形且无 caption；media 记录 cropVerified=true 但实际不可信；当前严格构建会拒绝而非成功。</td>
+    </tr>
+    <tr>
+      <td><code>ses_60d77ad8414043eaa710</code><br>FB-2.2.12-baseline-readback-clean-2<br>12-29 11:39Z–11:49Z</td>
+      <td>2</td>
+      <td>1 UNVERIFIED（E_READBACK_NO_NEW）+ 1 FAILED（E_WUDF_MEMORY）</td>
+      <td>FB 基线 linkCount=1，回读落在主页后台；第二条因 WUDFHost 4GB 自检失败。</td>
+    </tr>
+    <tr>
+      <td><code>ses_559e4f426cf647b79acc</code><br>FB-2.2.12-baseline-readback-clean<br>12-29 11:05Z–11:36Z</td>
+      <td>2</td>
+      <td>1 UNVERIFIED（E_TIMEOUT，error_code 空）+ 1 CANCELLED</td>
+      <td>核验超时 120s 与注入超时叠加；catch 分支只写 errorMessage，error_code 为空。</td>
+    </tr>
+  </table>
+
+  <h3>4.2 泰语</h3>
+  <table>
+    <tr><th>会话</th><th>结果</th><th>说明</th></tr>
+    <tr>
+      <td><code>ses_65131c56ad65400db39b</code><br>泰语其余账号·2026-12-28·即时发布验证<br>12-28 13:44Z–14:19Z</td>
+      <td><b>10 SUCCESS / 1 NEEDS_MANUAL</b><br>TikTok 6、Facebook 1、YouTube 2、X 1；FB 1 条回读失败</td>
+      <td>泰语矩阵没有 IG 席位，所以本轮不能验证 IG；标题仍带中文“第N集”；之后无泰语新任务，当前泰语账号全部 OFFLINE。</td>
+    </tr>
+  </table>
+
+  <div class="callout blue">
+    <b>测试结论：</b>泰语证明了 TikTok/YouTube/X/FB 的“单点可发”，但 FB 回读、标题本地化、账号恢复未解决；西班牙语证明了多平台批量执行的真实复杂度，但 IG/FB/YouTube 的质量链没有闭环。<b>没有一次“同一版本、全部平台、账号 ONLINE、带平台证据”的干净全流程通过。</b>
+  </div>
+</section>
+
+<section id="s5">
+  <h2>五、当前程序到底是什么</h2>
+  <div class="quote">
+    当前不是一个“能全自动发布”的系统，而是一个“基础设施活着、由人创建会话、单设备串行执行、平台质量与证据链未完成”的半自动发布器。
+    <small>Worker / cron / Agent / Chrome 在；账号层和会话层不在；平台成功判定仍在用 job.status，而不是平台证据。</small>
+  </div>
+  <table>
+    <tr><th>能力</th><th>当前状态</th><th>能否称为自动化</th></tr>
+    <tr><td>基础设施（Worker/cron/Agent/设备）</td><td>在线；cron OK；Agent 健康；autoPause=false</td><td><span class="tag ok">是</span></td></tr>
+    <tr><td>账号在线维护</td><td>0 ONLINE，25 OFFLINE，1 NEEDS_LOGIN；没有周期补检</td><td><span class="tag bad">否</span></td></tr>
+    <tr><td>会话创建/启动</td><td><code>activeSessions=0</code>；需要人工新建；没有自动会话编排</td><td><span class="tag bad">否</span></td></tr>
+    <tr><td>任务调度/物化</td><td>只有 RUNNING 会话才物化；15 个残留 active batch 不是当前任务</td><td><span class="tag bad">否</span></td></tr>
+    <tr><td>TikTok</td><td>历史稳定（ES 7、TH 6，X 也可用）</td><td><span class="tag warn">可单点自动化</span></td></tr>
+    <tr><td>X</td><td>历史 ES/TH/AR 均可发</td><td><span class="tag warn">可单点自动化</span></td></tr>
+    <tr><td>Instagram</td><td>当前严格门禁卡死；旧构建方形/无 caption；文案未可靠写入</td><td><span class="tag bad">否</span></td></tr>
+    <tr><td>Facebook</td><td>回读落到管理后台/基线不稳；重试有重复风险</td><td><span class="tag bad">否</span></td></tr>
+    <tr><td>YouTube</td><td>限额/版权后置，未前置；历史可发但当前不能保证</td><td><span class="tag bad">否</span></td></tr>
+    <tr><td>证据/审计</td><td>本地有截图，job 详情 API 返回空；无 buildHash</td><td><span class="tag bad">否</span></td></tr>
+    <tr><td>供应/App-only</td><td>历史遗留未闭环；当前不是主阻塞</td><td><span class="tag warn">待办</span></td></tr>
+  </table>
+</section>
+
+<section id="s6">
+  <h2>六、v2.3 最佳修复方案（FIX-23.x）</h2>
+  <p class="small">以下为 v2.3 方案，不包含代码修改；在 v2.2 的 FIX-22.x 基础上重排优先级并补齐 liveness、构建身份、证据闭环。</p>
+
+  <h3>FIX-23.1 <span class="tag p0">P0</span> 账号活性 reconciler（解除 0 ONLINE 死锁）</h3>
+  <table>
+    <tr><th style="width:22%">点</th><th>方案</th></tr>
+    <tr><td>触发器</td><td>三条路径都必须能幂等排队：① Agent 心跳/同步（不再只 <code>wasOffline</code>）；② 云端 cron 每 5 分钟扫描“设备 ONLINE + 账号 enabled + status=OFFLINE/CHECK_FAILED + 无 PENDING/RUNNING check”；③ Agent 启动时主动请求一次补检。</td></tr>
+    <tr><td>账号状态机</td><td>OFFLINE → CHECKING → ONLINE / NEEDS_LOGIN / CHECK_FAILED →（退避重试）→ WAITING_USER；不得直接用 D1 把账号改成 ONLINE；不伪造在线。</td></tr>
+    <tr><td>指标</td><td>overview 分离表示：<code>accounts.online</code>、<code>accounts.checking</code>、<code>accounts.offline</code>、<code>accounts.needsLogin</code>；<code>matrixActiveSeats</code> 不得被当作在线数；增加 <code>lastCheckAt</code> 最旧时间。</td></tr>
+    <tr><td>失败处理</td><td>每账号退避（1m/5m/15m/30m）；失败写 account_checks.error_message；连续失败转 WAITING_USER 并在 UI 突出；不能静默 catch。</td></tr>
+    <tr><td>验收</td><td>Agent 重启后 5–10 分钟内至少 1 个 ONLINE，且能看到检查明细；不再出现“设备在线 + 0 ONLINE + 无检查队列”。</td></tr>
+  </table>
+
+  <h3>FIX-23.2 <span class="tag p0">P0</span> 会话活性（没有 RUNNING 会话就没有任务）</h3>
+  <table>
+    <tr><th style="width:22%">点</th><th>方案</th></tr>
+    <tr><td>当前事实</td><td><code>activeSessions=0</code>；旧的 15 条会话已全部终态；系统不会自行把旧会话恢复；15 个 active batch 不能当会话。</td></tr>
+    <tr><td>推荐先做半自动</td><td>运营 Runbook：账号恢复 → 新建会话 → 确认 → 启动 → 监控。UI 明确显示“没有活跃会话”，不能只看队列为空。</td></tr>
+    <tr><td>全自动所需</td><td>若要求“无需人工启动”：增加会话编排器（按计划窗口创建/审批/启动），但必须先完成账号恢复、IG/FB/YT 质量门禁，并保留人工暂停/审批开关。</td></tr>
+    <tr><td>验收</td><td>启动后 60 秒内 materializedJobs&gt;0；<code>activeSessions&gt;0</code>；会话状态与物化计数同时可见。</td></tr>
+  </table>
+
+  <h3>FIX-23.3 <span class="tag p0">P0</span> 构建身份与版本硬门禁</h3>
+  <ul>
+    <li>扩展版本升到 <b>2.2.13</b>；每个构建写入 <code>buildHash</code>（source hash/构建时间），health 上报 version+buildHash。</li>
+    <li>云端 <code>minExtensionVersion</code> 与 minBuildHash 同步；旧 2.2.12 直接拒绝任务；不再出现“同版本号两个构建”。</li>
+    <li>任务详情/证据记录运行时 buildHash；每次变更必须递增版本，不能只覆盖磁盘。</li>
+    <li>验收：旧构建接不到 IG/FB 任务；新构建可区分；线上 health 与 job 证据一致。</li>
+  </ul>
+
+  <h3>FIX-23.4 <span class="tag p0">P0</span> IG 媒体几何（去掉 preview-aspect 误判）</h3>
+  <ul>
+    <li><b>先做 DOM 探针：</b>真实上传一条 9:16，记录裁剪框/遮罩/可视区域 rect、按钮 tag/aria/title/位置、SVG；不再猜“Original 文本”。</li>
+    <li>识别“原始/展开/适应/Original”图标按钮并点击，验证选中态；用<b>真实裁剪框 rect</b>计算比例，容差 ≤0.5%，不再读 <code>video.videoWidth/videoHeight</code>。</li>
+    <li>找不到控件/比例不符 → <code>NEEDS_MANUAL / E_ASPECT_NOT_ORIGINAL</code>，绝不点 Next/Share；彻底移除任何 preview-aspect 放行；保留严格失败但补上正确控件。</li>
+    <li>发布后校验 Reel 输出分辨率/比例（1080×1920）；证据包含裁剪截图；media 记录 source/target/final/cropRect/buildHash。</li>
+    <li>验收：ES/AR 各 1 条，平台成片 9:16，cropEvidence=original-ui，cropScreenshot API 可查；无方形。</li>
+  </ul>
+
+  <h3>FIX-23.5 <span class="tag p0">P0</span> IG/FB 文案写入与前后校验</h3>
+  <ul>
+    <li>textarea 用原生 value setter + InputEvent；contenteditable 用 focus/选区/execCommand，失败用 CDP Input.insertText/粘贴；最多 3 次。</li>
+    <li>写后读取实际 DOM 文本（不是预期长度）；记录 actualLength/expectedLength；分享前要求 ≥95% 且含关键片段，否则 E_CAPTION_NOT_FILLED。</li>
+    <li>收紧 caption 选择器，排除弹窗内其他 contenteditable；发布后回读新 Reel/帖子页，校验 caption 关键片段；缺失 → NEEDS_MANUAL / E_CAPTION_MISSING_AFTER_PUBLISH。</li>
+    <li>验收：ES IG 实际页面可见完整西语文案+两个 op_001 链接；FB 正文亦通过。</li>
+  </ul>
+
+  <h3>FIX-23.6 <span class="tag p0">P0</span> FB 公开视图/基线/permalink</h3>
+  <ul>
+    <li>回读优先公共主页公开视图；检测“管理公共主页/Professional dashboard”后台重定向，切 View as visitor；数字 ID 与 slug 都要覆盖。</li>
+    <li>等待帖子/Reels 网格稳定（至少 N 条或 linkCount 合理）再取基线；基线异常少（如 1 条）重试、延长等待并记录 sawFeed/linkCount。</li>
+    <li>回读结果必须是真实 <code>/reel/&lt;id&gt;/</code> 或帖子 permalink；不能把主页 URL 当成功；verify 超时 ≥180s，catch 也要有明确 errorCode。</li>
+    <li>验收：ES 一条 FB 发布后得到真实 permalink，管理后台重定向可自动切公开视图，E_TIMEOUT 有 errorCode+证据。</li>
+  </ul>
+
+  <h3>FIX-23.7 <span class="tag p0">P0</span> 幂等重试与重复提交防护</h3>
+  <ul>
+    <li>每次 attempt 前做已发检查（最新帖子/标题片段/内容指纹）；已有 → 不重试；记录 platform_post_id/last_submit_at/attempt。</li>
+    <li>同 content+account+platform 在“已发/待确认”期间状态键锁定；只有 <code>confirm-not-published</code> 且人工核对无重复后才解锁。</li>
+    <li>人工去重既有 FB 2/3 次提交；保留审计；禁止 D1 手改绕过。</li>
+    <li>验收：attempt&gt;=2 的任务在未确认前不能被再上传；重复提交为零。</li>
+  </ul>
+
+  <h3>FIX-23.8 <span class="tag p0">P0</span> YouTube 配额/版权前置</h3>
+  <ul>
+    <li>preview/launch 读取 account quota_limited_until + 最近 E_UPLOAD_LIMIT 冷却；命中则跳过/排次日并明确标记，不生成必失败任务。</li>
+    <li>错误码细分 E_UPLOAD_LIMIT / E_YT_VERIFY_REQUIRED / E_YT_COPYRIGHT；单平台失败不暂停整会话。</li>
+    <li>验收：ES 会话不再出现两条 E_UPLOAD_LIMIT 失败任务；Skip/Deferred 在预览里可见。</li>
+  </ul>
+
+  <h3>FIX-23.9 <span class="tag p1">P1</span> 标题/文案本地化</h3>
+  <ul>
+    <li>解析“第N集”，按语种映射 Episodio N / ตอนที่ N / الحلقة N 等；生成文案和标题去除中文残留；ES/TH 校验无 CJK。</li>
+    <li>验收：ES/TH 标题、caption、平台呈现无“第N集”。</li>
+  </ul>
+
+  <h3>FIX-23.10 <span class="tag p1">P1</span> 证据与可观测闭环</h3>
+  <ul>
+    <li>修复本地截图 → 扩展上报 → D1/R2 → job 详情 evidence API；验证 80KB 限制/owner/失败重试。</li>
+    <li>media 记录 cropEvidence/真实 cropRect/source/target/final/buildHash/cropScreenshot；readback 记录 URL/页面标题/baselineCount；日志记录 actualLength/命中元素摘要。</li>
+    <li>health 增加 lastSyncAt/lastSyncError/lastCheckAt/activeSessions；overview 分离 online/checking/offline。</li>
+    <li>验收：job 详情 evidence 非空；IG crop 截图可查；FB E_TIMEOUT 有 errorCode+截图；health 能判断“是否真的在同步”。</li>
+  </ul>
+
+  <h3>FIX-23.11 <span class="tag p1">P1</span> 资源/代理韧性</h3>
+  <ul>
+    <li>内存自检可用提交内存 &lt;2GB、WUDFHost ≥4GB 时只跳过当前任务并延迟重排，<b>不消耗 attempt</b>；清理空闲 Chrome/ApexSlide Agent；单设备并发保持 1。</li>
+    <li>代理 8800 增加守护/开机自启；Agent 清理查询失败时退避且不影响主同步；health 暴露代理/sync 状态。</li>
+    <li>验收：资源失败不再连续消耗任务；代理断线可见且可恢复；8 账号运行时内存稳定。</li>
+  </ul>
+
+  <h3>FIX-23.12 <span class="tag p2">P2</span> 状态对账与历史清理</h3>
+  <ul>
+    <li>关闭/对账 15 个残留 active batch；修正 matrixActiveSeats 指标；历史 NEEDS_MANUAL/UNVERIFIED 逐条人工确认或关闭；旧 IG 方形 2 条按业务决定删除/重发；FB 多提交去重。</li>
+    <li>前序遗留：851558 seriesTotal 9、852139 supply 第 3–7 步、App-only 端到端、旧标题数据迁移。</li>
+    <li>每次发布使用新版本 2.2.13；禁止旧构建继续接单；所有变更记录 buildHash。</li>
+  </ul>
+
+  <h3>FIX-23.13 <span class="tag p0">P0</span> 干净回归（最后才做）</h3>
+  <ol>
+    <li>单账号单平台：TikTok 1 条、X 1 条 → 验证账号恢复/会话/Agent/证据。</li>
+    <li>IG 单账号 2 条：验证原版比例 + caption + permalink + crop 证据。</li>
+    <li>FB 单账号 2 条：验证 public view/permalink/去重。</li>
+    <li>YouTube 单账号：限额预览跳过/次日排程；版权码。</li>
+    <li>ES 8 账号 15 条（或按最新矩阵）：真实平台证据 + caption + 比例 + 覆盖 + 清理；不允许人工 D1。</li>
+    <li>TH 7 账号回归（无 IG）；再 AR。</li>
+  </ol>
+</section>
+
+<section id="s7">
+  <h2>七、如何从半自动到正常自动化</h2>
+  <h3>7.1 先定“自动化”的定义</h3>
+  <table>
+    <tr><th>层级</th><th>含义</th><th>当前</th></tr>
+    <tr><td>L0 半自动</td><td>运营建会话/批准；系统自动执行；异常人工处理</td><td><span class="tag warn">目标先到这里</span></td></tr>
+    <tr><td>L1 自动取数/检查</td><td>账号检查、状态恢复自动；无人工改库</td><td><span class="tag bad">未达到</span></td></tr>
+    <tr><td>L2 自动会话</td><td>按计划自动创建/启动会话</td><td><span class="tag bad">未实现</span></td></tr>
+    <tr><td>L3 可信自动发布</td><td>平台证据、caption、比例、去重、覆盖/清理全自动</td><td><span class="tag bad">未达到</span></td></tr>
+  </table>
+  <p>建议先把目标定为 <b>L1 + L0</b>：账号恢复自动、运营启动会话、系统自动发布、异常进人工队列；<b>不要在没有平台证据时宣称 L3</b>。完成 FIX-23.1～23.13 后，再评估 L2（自动创建会话）。</p>
+
+  <h3>7.2 必须存在的两个闭环</h3>
+  <table>
+    <tr><th>闭环</th><th>步骤</th><th>当前缺口</th></tr>
+    <tr><td><b>Liveness 闭环</b></td><td>账号检查 → ONLINE → 活跃会话 → materialize → Agent → 平台</td><td>0 ONLINE、无周期检查、0 会话、无自动会话</td></tr>
+    <tr><td><b>Truth 闭环</b></td><td>发布 → 真实 permalink / 比例 / caption / 证据 → 覆盖 → 清理</td><td>IG 方形无文案、FB 回读后台、YT 限额、幂等</td></tr>
+  </table>
+
+  <h3>7.3 运营/自动化分工（建议）</h3>
+  <table>
+    <tr><th>环节</th><th>系统自动</th><th>人工</th></tr>
+    <tr><td>账号检查</td><td>心跳/周期/启动自动排队</td><td>只处理 NEEDS_LOGIN、验证码、2FA</td></tr>
+    <tr><td>会话</td><td>启动后物化/调度</td><td>第一阶段人工建会话；以后可加自动会话策略</td></tr>
+    <tr><td>发布</td><td>Agent 执行</td><td>平台异常（版权、限额、人工确认）</td></tr>
+    <tr><td>成功确认</td><td>平台证据自动核验</td><td>只对 UNVERIFIED 异常做确认</td></tr>
+    <tr><td>存证/清理</td><td>自动写证据/覆盖/清理</td><td>异常、重复、审计抽查</td></tr>
+  </table>
+
+  <h3>7.4 运行看板的最低指标</h3>
+  <ul>
+    <li><b>活性：</b>accounts.online / checking / offline；activeSessions；lastMaterialized；lastSyncAt；lastCheckAt；device last_seen。</li>
+    <li><b>质量：</b>job success with permalink；captionVerified%；aspectVerified%；evidence%；attempt 分布；duplicate alerts。</li>
+    <li><b>平台：</b>IG crop result、FB readback URL、YouTube quota state、copyright、proxy。</li>
+    <li><b>清理：</b>coverage、cleanup、batch active、old NEEDS_MANUAL/UNVERIFIED。</li>
+  </ul>
+</section>
+
+<section id="s8">
+  <h2>八、不改代码的立即处置</h2>
+  <ol>
+    <li><b>不要手工改 D1：</b>不要把 25 个 OFFLINE 直接 UPDATE 成 ONLINE；必须走真实检查。先修复/使用检查入口，逐个确认；无法检查的先记录原因。</li>
+    <li><b>先恢复账号：</b>对 26 个账号发起真实检查（或修复自动补检后重启 Agent）；目标是出现 ONLINE 和新的 lastCheckAt；当前仍 0 ONLINE。</li>
+    <li><b>暂停 IG/FB 自动化：</b>2.2.12 当前严格门禁会卡 IG；旧构建会出方形；FB 回读不可信。等 FIX-23.3～23.6。</li>
+    <li><b>YouTube：</b>限额/验证未恢复前不排；等待 24h 或完成一次性验证。</li>
+    <li><b>清理：</b>按正式接口对账 15 个残留 active batch；不要将其当运行队列；人工核对旧 IG 2 条方形+无文案、FB 重复提交、旧 NEEDS_MANUAL/UNVERIFIED。</li>
+    <li><b>代理/资源：</b>确认 127.0.0.1:8800 常驻；发布期间关闭空闲 Chrome/ApexSlide Agent；确认 WUDFHost/内存不再异常。</li>
+    <li><b>只做单平台小验证：</b>账号恢复后先用 TikTok/X 小批量验证调度和证据；不要直接跑 8 账号。</li>
+    <li><b>不要相信旧“2/2”：</b>旧 IG 2 条是方形+无 caption；以 v2.2/v2.3 证据为准。</li>
+  </ol>
+</section>
+
+<section id="s9">
+  <h2>九、验收顺序与停止规则</h2>
+  <table>
+    <tr><th>阶段</th><th>通过标准</th><th>不通过时的动作</th></tr>
+    <tr><td>Step 0 账号活性</td><td>5–10 分钟内出现 ONLINE；检查明细/错误可见；不再 0 ONLINE</td><td>停止，不建会话，不排 IG/FB/YT</td></tr>
+    <tr><td>Step 1 会话活性</td><td>RUNNING 会话 + materializedJobs&gt;0；lastMaterialized&gt;0</td><td>停止，检查会话/权限/时间窗</td></tr>
+    <tr><td>Step 2 单平台</td><td>TikTok/X 单条成功，evidence/coverage 可查</td><td>不进入多平台</td></tr>
+    <tr><td>Step 3 IG</td><td>2/2 成片 9:16、caption 可见、真实 permalink、crop 截图</td><td>不进入 FB/YT/8 账号</td></tr>
+    <tr><td>Step 4 FB</td><td>2/2 真实 permalink；无管理后台重定向；无重复</td><td>不进入 8 账号</td></tr>
+    <tr><td>Step 5 YT/本地化</td><td>限额预览跳过；版权码正确；ES/TH 无中文“第N集”</td><td>不影响 TikTok/X，但 8 账号不宣称完成</td></tr>
+    <tr><td>Step 6 干净 8 账号</td><td>单版本 2.2.13+buildHash；8/8 账号平台证据；覆盖率/清理一致；无人工 D1</td><td>保持半自动，不宣布全自动</td></tr>
+    <tr><td>Step 7 TH/AR 回归</td><td>TH 无不必要回退；AR IG 通过；FB 回读通过</td><td>继续修平台差异</td></tr>
+  </table>
+  <div class="callout">
+    <b>停止规则：</b>账号 0 ONLINE、无 RUNNING 会话、IG 成片非 9:16、caption 缺失、FB 无真实 permalink、YT 限额未前置、冷却/内存异常未处理、evidence 为空——任一条存在，都不能称“全自动运行中”。
+  </div>
+</section>
+
+<section id="s10">
+  <h2>十、两轮方案打磨记录</h2>
+  <h3>10.1 第一轮打磨：从“平台修复清单”提升为“活性 + 质量”两段</h3>
+  <ul>
+    <li>原 v2.2 以账号/平台问题为核心；第一轮把“0 active session / 无自动会话”提升为独立 P0，避免“账号修好了仍然不动”。</li>
+    <li>明确“先 Liveness、后 Truth”：账号/会话/物化不过关，平台修复无意义；平台修复未过关，账号恢复也不能宣称全自动。</li>
+    <li>将 <b>Agent 启动、心跳、周期 cron</b> 三条路径写进 FIX-23.1，避免只修 <code>wasOffline</code> 单点。</li>
+    <li>把 <b>构建身份</b> 从 P2 提到 P0，因为同版本双构建会直接破坏所有回归和验证结论。</li>
+  </ul>
+
+  <h3>10.2 第二轮打磨：从“能跑”提升为“可验证、可回滚、可停止”</h3>
+  <ul>
+    <li>把成功判定从 job.status 改为“平台证据 + 比例 + caption + permalink + 去重 postId + 截图”；删除 preview-aspect 任何成功路径。</li>
+    <li>增加 <b>停止规则</b> 和 <b>验收门</b>：每个阶段不通过就停，不允许“跑完再说”。</li>
+    <li>增加 <b>证据 API</b> 必验：本地截图不等于可审计；没有 API evidence 不能算闭环。</li>
+    <li>增加 <b>版本硬门禁</b>：2.2.13 + buildHash；旧 2.2.12 不允许再接单；避免旧构建再次产出“假成功”。</li>
+    <li>增加 <b>运营分工</b>：半自动先落地；全自动会话编排作为下一阶段，不在本次一并冒险。</li>
+  </ul>
+
+  <h3>10.3 v2.3 相对 v2.2 的最终增量</h3>
+  <table>
+    <tr><th>主题</th><th>v2.2</th><th>v2.3</th></tr>
+    <tr><td>账号恢复</td><td>FIX-22.1（不再只在 wasOffline + 周期建议）</td><td>FIX-23.1：心跳/周期/启动三路径 + 指标分离 + 退避 + 验收</td></tr>
+    <tr><td>会话</td><td>未单列</td><td>FIX-23.2：无 RUNNING 会话的死锁 + 半自动/全自动边界</td></tr>
+    <tr><td>版本</td><td>P2 版本递增</td><td>FIX-23.3：P0 构建身份 + buildHash + 旧版本硬拒绝</td></tr>
+    <tr><td>IG</td><td>FIX-22.2 DOM 探针/裁剪框</td><td>FIX-23.4：删除 preview-aspect，正确测量裁剪框，post 比例证据</td></tr>
+    <tr><td>文案</td><td>FIX-22.3 写入/分享前校验</td><td>FIX-23.5：实际 DOM 长度 + 分享后 caption 校验</td></tr>
+    <tr><td>FB</td><td>FIX-22.4 公共视图/超时</td><td>FIX-23.6：后台重定向切换 + 基线稳定性 + 真实 permalink</td></tr>
+    <tr><td>幂等</td><td>FIX-22.5</td><td>FIX-23.7：状态锁 + 每 attempt 已发检查 + 重复告警</td></tr>
+    <tr><td>YouTube</td><td>FIX-22.6</td><td>FIX-23.8：account quota cooldown + skip/defer 可观测</td></tr>
+    <tr><td>本地化</td><td>FIX-22.7</td><td>FIX-23.9：标题/caption 统一本地化 + CJK lint</td></tr>
+    <tr><td>证据/同步</td><td>FIX-22.8</td><td>FIX-23.10：evidence API 必验 + sync/health 指标</td></tr>
+    <tr><td>资源/代理</td><td>FIX-22.9</td><td>FIX-23.11：不消耗 attempt + 代理守护</td></tr>
+    <tr><td>清理/回归</td><td>FIX-22.10</td><td>FIX-23.12/13：状态对账 + 单版本干净 8 账号</td></tr>
+  </table>
+</section>
+
+<section id="s11">
+  <h2>附录：当前证据与代码位置</h2>
+  <h3>当前快照（2026-12-30 08:53 +08:00）</h3>
+  <ul>
+    <li>设备 1/1 在线；Agent 0.1.2；扩展 2.2.12；cron 00:53Z OK；<code>lastMaterialized=0</code>；<code>autoPause=false</code>；<code>offline=false</code>。</li>
+    <li>账号 26：25 OFFLINE + 1 NEEDS_LOGIN；<b>0 ONLINE</b>；ES/TH 账号 <code>lastCheckAt</code> 均为 2026-12-28；无 <code>CHECKING</code>。</li>
+    <li>活跃会话 0；残留 active batches 15；任务历史 36 SUCCESS / 27 NEEDS_MANUAL / 14 UNVERIFIED / 47 FAILED / 50 CANCELLED。</li>
+    <li>最后发布停在 2026-12-29T11:49Z；当前无新发布。</li>
+    <li>矩阵指标 <code>matrixActiveSeats=31/31</code> 与 0 ONLINE 矛盾：矩阵状态不是账号在线状态。</li>
+  </ul>
+
+  <h3>当前代码/构建</h3>
+  <ul>
+    <li>StreamX 最新提交：<code>2945861</code>（2026-12-30 00:31 +08:00，v2.1 可靠性修复）；v2.2 FIX-22.x 未实施。</li>
+    <li>扩展：2.2.12；运行目录 <code>D:\Code\StreamXData\extension</code>；构建 mtime 2026-12-30 00:29:53；同版本存在旧/新构建，无 buildHash。</li>
+    <li>当前源码仍含 <code>preview-aspect</code> 分支（约 374–391 行），但后续 <code>!cropInfo.original</code> 严格拒绝（约 434 行）；因此当前构建 IG 会停在 <code>E_ASPECT_NOT_ORIGINAL</code>。旧的 12-29 IG 2/2 成功来自旧构建，不能作为当前结果。</li>
+    <li><code>touchDevice()</code> 仅在 <code>wasOffline</code> 时排队检查（<code>apps/cloud/src/api-agent.ts:171-207</code>）；<code>index.ts</code> 的 cron 没有账号补检；<code>nextJob</code> 硬性要求账号 ONLINE。</li>
+    <li>IG caption <code>fill()</code> 仍是旧实现（约 201–225 行）；上面只有预期长度日志，没有实际 DOM 校验/分享前门禁/发布后 caption 校验。标题仍保留中文“第N集”。</li>
+    <li>FB 回读 URL 仍先走 <code>profile.php?...&amp;sk=reels</code>（约 291–309 行），实际页面出现管理后台重定向；v2.2 已指出。</li>
+    <li>job 详情 API 对旧 IG/FB 任务 <code>evidence: []</code>；本地 <code>D:\Code\StreamXData\evidence</code> 中存在截图，上报/查询链路未闭环。</li>
+  </ul>
+
+  <h3>结论边界</h3>
+  <ul>
+    <li>本报告基于 v2.2（480 行）三次阅读、当前 08:53 的云端/本机快照、当前代码/扩展构建、以及泰语/西班牙语历史任务。未修改任何代码。</li>
+    <li>没有进行新的发布测试，因为当前 0 ONLINE、0 active session；在此状态下去“跑一次”只会得到账号检查失败或无条件空转。</li>
+    <li>本报告的“FIX-23.x”是方案与验收标准，不是已完成的代码变更；实施前需按 Step 0 先恢复账号，按 Step 1 建立会话。</li>
+  </ul>
+
+  <h3>相关报告</h3>
+  <ul>
+    <li><code>StreamX-全链路深度诊断与修复方案-v2.2-20261230.html</code>：本次基线报告。</li>
+    <li><code>StreamX-全链路诊断与最佳修复方案-v2.1-20261229.html</code>：v2.1 修复前诊断（其中“IG 2/2 成功”已被 v2.2 纠正）。</li>
+    <li><code>StreamX-全链路诊断与最佳修复方案-v2.0-20261229.html</code>：ES 15 条任务与 5/8 账号基线。</li>
+    <li><code>StreamX-全链路实战修复报告-v1.6-20261228.html</code>、<code>StreamX-全链路实战诊断与修复方案-v1.7-20261228.html</code>：TH/AR 历史。</li>
+  </ul>
+</section>
+
+<footer>
+  StreamX 全链路深度诊断与修复方案 v2.3 · 生成于 2026-12-30 08:53 +08:00 · 本次仅诊断/方案，未修改生产代码 · 当前代码 2945861 / 扩展 2.2.12
+</footer>
+
+</div>
+</body>
+</html>

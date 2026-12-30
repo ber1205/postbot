@@ -31,6 +31,28 @@ export async function instagramPublish(ctx: any): Promise<any> {
     }
   };
   /** 按文档顺序选择真正支持视频的输入框（不带 video 的图片控件会导致选了视频无反应） */
+  const pickCaption = (): HTMLElement | null => {
+    const dialog = document.querySelector('[role="dialog"]');
+    const root: ParentNode = dialog || document;
+    const candidates = Array.from(root.querySelectorAll("[contenteditable='true'], textarea")) as HTMLElement[];
+    const visible = candidates.filter((el) => {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && !(el as HTMLTextAreaElement).disabled;
+    });
+    const score = (el: HTMLElement) => {
+      const label = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('placeholder') || ''} ${el.getAttribute('data-placeholder') || ''}`.toLowerCase();
+      let s = 0;
+      if (/caption|describe|write|说明|描述|配文|文字说明/.test(label)) s += 100;
+      if (/comment|评论|search|搜索|location|位置/.test(label)) s -= 100;
+      if (el.tagName === 'TEXTAREA') s += 20;
+      if (el.getAttribute('aria-label')) s += 10;
+      const r = el.getBoundingClientRect();
+      s += Math.min(30, Math.round(r.width / 20));
+      s += Math.min(30, Math.round(r.top / 40));
+      return s;
+    };
+    return visible.sort((a, b) => score(b) - score(a))[0] || query('caption');
+  };
   const anyFileInput = (): HTMLInputElement | null => {
     const selector = sel.fileInput || 'input[type=file]';
     try {
@@ -111,8 +133,18 @@ export async function instagramPublish(ctx: any): Promise<any> {
       const label = normLabel(el).toLowerCase();
       return clickable && (/选择[“"'']?裁剪/.test(label) || /select crop/i.test(label));
     });
-    // 优先外层 role=button（React 点击处理常在外层），不是里面的 svg/button。
-    return candidates.find((el) => el.getAttribute('role') === 'button') || candidates[0] || null;
+    // 2026-12 实测：React 的点击处理在内部 <button>，外层 role=button 的 click 无效果。
+    return candidates.find((el) => el.tagName === 'BUTTON') || candidates.find((el) => el.getAttribute('role') === 'button') || candidates[0] || null;
+  };
+  const findCropFrameControl = (): HTMLElement | null => {
+    const candidates = cropNodes().filter((el) => {
+      const clickable = el.tagName === 'BUTTON' || el.getAttribute('role') === 'button';
+      const label = normLabel(el).toLowerCase();
+      if (!clickable) return false;
+      if (/继续|返回|打开媒体库|continue|back|media library/.test(label)) return false;
+      return /原始|原版|展开|适应|全屏|完整|original|expand|fit|full/.test(label);
+    });
+    return candidates.find((el) => el.tagName === 'BUTTON') || candidates.find((el) => el.getAttribute('role') === 'button') || candidates[0] || null;
   };
   const findCropHeading = (): HTMLElement | null =>
     cropNodes().find((el) => {
@@ -144,18 +176,72 @@ export async function instagramPublish(ctx: any): Promise<any> {
     // 严格要求存在 Original/原版 控件；不再用几何比例或“任意裁剪项”替代选择。
     return { found: Boolean(original), original, labels };
   };
-  const readCropPreview = async (): Promise<{ width: number; height: number; aspect: string }> => {
-    const dialog = document.querySelector('[role="dialog"]');
+  type CropCandidate = {
+    source: string;
+    width: number;
+    height: number;
+    ratio: number;
+    area: number;
+    overflow: string;
+    position: string;
+    aria: string;
+    cls: string;
+  };
+  const readCropGeometry = async (): Promise<{
+    width: number;
+    height: number;
+    aspect: string;
+    videoWidth: number;
+    videoHeight: number;
+    candidates: CropCandidate[];
+    frame: CropCandidate | null;
+  }> => {
+    const dialog = document.querySelector('[role="dialog"]') as HTMLElement | null;
     const v = (dialog?.querySelector('video') || null) as HTMLVideoElement | null;
-    if (!v) return { width: 0, height: 0, aspect: '' };
-    if (v.videoWidth > 0 && v.videoHeight > 0) {
-      return { width: v.videoWidth, height: v.videoHeight, aspect: `${v.videoWidth}:${v.videoHeight}` };
+    if (!v) return { width: 0, height: 0, aspect: '', videoWidth: 0, videoHeight: 0, candidates: [], frame: null };
+    const vr = v.getBoundingClientRect();
+    const candidates: CropCandidate[] = [];
+    const seen = new Set<Element>();
+    const add = (el: Element | null, source: string) => {
+      if (!el || seen.has(el)) return;
+      const r = el.getBoundingClientRect();
+      if (r.width < 30 || r.height < 30) return;
+      const cs = getComputedStyle(el);
+      const area = r.width * r.height;
+      // 排除整页/整个 dialog 的背景，只保留与裁剪预览同量级的区域。
+      if (vr.width > 0 && vr.height > 0 && (area > vr.width * vr.height * 1.8 || area < vr.width * vr.height * 0.18)) return;
+      seen.add(el);
+      candidates.push({
+        source,
+        width: Math.round(r.width),
+        height: Math.round(r.height),
+        ratio: r.width / r.height,
+        area,
+        overflow: `${cs.overflowX || ''}/${cs.overflowY || ''}`,
+        position: cs.position || '',
+        aria: String((el as HTMLElement).getAttribute?.('aria-label') || ''),
+        cls: String((el as HTMLElement).className || '').slice(0, 100),
+      });
+    };
+    let el = v.parentElement;
+    while (el && el !== dialog) {
+      add(el, 'ancestor');
+      el = el.parentElement;
     }
-    const r = v.getBoundingClientRect();
-    if (r.width > 0 && r.height > 0) {
-      return { width: Math.round(r.width), height: Math.round(r.height), aspect: `${Math.round(r.width)}:${Math.round(r.height)}` };
-    }
-    return { width: 0, height: 0, aspect: '' };
+    dialog.querySelectorAll('[data-creation-media-press]').forEach((node) => add(node, 'press'));
+    // 真实裁剪框通常是 video 的 overflow:hidden 祖先，或 press 遮罩；不能读 videoWidth（它恒等于源片）。
+    const hiddenAncestors = candidates.filter((c) => /hidden|clip/.test(c.overflow)).sort((a, b) => a.area - b.area);
+    const press = candidates.filter((c) => c.source === 'press').sort((a, b) => a.area - b.area);
+    const frame = press[0] || hiddenAncestors[0] || candidates[0] || null;
+    return {
+      width: frame?.width || 0,
+      height: frame?.height || 0,
+      aspect: frame ? `${frame.width}:${frame.height}` : '',
+      videoWidth: Math.round(vr.width || 0),
+      videoHeight: Math.round(vr.height || 0),
+      candidates,
+      frame,
+    };
   };
   const readSourceMedia = async (file?: File): Promise<{ width: number; height: number; aspect: string }> => {
     if (file) {
@@ -195,33 +281,73 @@ export async function instagramPublish(ctx: any): Promise<any> {
   const click = async (el: HTMLElement | null, label: string) => {
     if (!el) throw Object.assign(new Error(`E_SELECTOR:${label}`), { code: 'E_SELECTOR' });
     el.scrollIntoView({ block: 'center' });
-    el.click();
+    // React 的 click 处理器常挂在内部 <button>；外层 role=button/文本 div 的 click 可能无效。
+    const inner = el.tagName !== 'BUTTON' ? (el.querySelector('button') as HTMLElement | null) : null;
+    (inner || el).click();
     await sleep(1000);
   };
-  const fill = async (el: HTMLElement, value: string) => {
-    el.focus();
-    if (el.isContentEditable) {
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      const selection = window.getSelection();
-      selection?.removeAllRanges();
-      selection?.addRange(range);
-      try {
-        document.execCommand('insertText', false, value);
-      } catch {
-        /* ignore */
+  const readFilled = (el: HTMLElement): string => {
+    const raw = 'value' in el
+      ? String((el as HTMLTextAreaElement).value || '')
+      : String((el as HTMLElement).innerText || el.textContent || '');
+    return raw.replace(/\u00a0/g, ' ').trim();
+  };
+  const fill = async (el: HTMLElement, value: string): Promise<string> => {
+    const expected = String(value || '');
+    let actual = '';
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      el.focus();
+      if ((el as HTMLTextAreaElement).isContentEditable) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        let cdpInserted = false;
+        try {
+          const ext = (globalThis as any).chrome;
+          if (ext?.runtime?.sendMessage) {
+            const res: any = await new Promise((resolve) => {
+              const timer = setTimeout(() => resolve({ ok: false, error: 'cdp-timeout' }), 8000);
+              try {
+                ext.runtime.sendMessage({ type: 'STREAMX_CDP_INSERT_TEXT', text: expected }, (resp: any) => {
+                  clearTimeout(timer);
+                  resolve(resp || { ok: false, error: 'cdp-empty' });
+                });
+              } catch (error: any) {
+                clearTimeout(timer);
+                resolve({ ok: false, error: String(error?.message || error) });
+              }
+            });
+            cdpInserted = Boolean(res?.ok);
+            log(`CDP Input.insertText：${cdpInserted ? '成功' : `失败(${String(res?.error || '').slice(0, 80)})`}`);
+          }
+        } catch {
+          /* fall back to execCommand */
+        }
+        if (!cdpInserted) {
+          try {
+            document.execCommand('delete', false);
+            document.execCommand('insertText', false, expected);
+          } catch {
+            /* ignore */
+          }
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: expected }));
+        }
+      } else if ('value' in el) {
+        const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(el, expected);
+        else (el as HTMLTextAreaElement).value = expected;
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: expected }));
       }
-      if (!(el.textContent || '').includes(value.slice(0, 16))) {
-        el.textContent = value;
-        el.dispatchEvent(new InputEvent('input', { bubbles: true, data: value }));
-      }
-    } else if ('value' in el) {
-      (el as HTMLTextAreaElement).value = value;
-      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      await sleep(500);
+      actual = readFilled(el);
+      log(`文案写入第 ${attempt} 次：实际 ${actual.length} / 预期 ${expected.length}`);
+      if (!expected || (actual.length >= Math.floor(expected.length * 0.95) && actual.includes(expected.slice(0, 24)))) break;
     }
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-    await sleep(400);
-    log(`已填写文案，长度 ${value.length}`);
+    return actual;
   };
   /** 页面内直接拉取本机/云端大文件容易受页面 CSP 与网络波动影响，优先由扩展后台代取 */
   const toFile = async (url: string, name: string, type: string): Promise<File> => {
@@ -352,67 +478,69 @@ export async function instagramPublish(ctx: any): Promise<any> {
       log(`页面预览尺寸：${pagePreview.width}×${pagePreview.height}（可能是平台裁剪预览，不能当源尺寸）`);
     }
 
-    // 必须先打开裁剪并明确选择 Original/原版，不能盲点 Next。
-    // 若找不到裁剪或没有 Original 选项，失败关闭，避免静默输出方形/非原版。
+    // v2.3 FIX-23.4：不再用 videoWidth（恒等于源片）做 preview-aspect 放行。
+    // 必须先点击真实裁剪控件，再读取裁剪框/遮罩几何，与源片比例相差 ≤1% 才继续。
     let cropInfo: any = null;
     let cropPanelOpened = false;
-    let cropMenuOpened = false;
-    const cropDeadline = Date.now() + 30000;
+    let lastGeometry: any = null;
+    let controlClicked = false;
+    let noticeClicks = 0;
+    const triedControls = new Set<string>();
+    const cropDeadline = Date.now() + 40000;
     while (Date.now() < cropDeadline) {
       if (query('caption')) break;
       const notice = byText(['OK', '确定', '好的']);
-      if (notice) {
+      if (notice && noticeClicks < 4) {
+        noticeClicks += 1;
         await click(notice, 'reelsNoticeOk');
-        log('已关闭 Reels 提示弹窗');
+        log(`已关闭 Reels 提示弹窗（${noticeClicks}/4）`);
         continue;
       }
       const found = findOriginalCrop();
       if (found.original) {
-        cropInfo = found;
+        cropInfo = { ...found, via: 'original-ui' };
         break;
       }
-      // 若当前平台 UI 没有 Original 文案，但裁剪预览的几何比例与源片一致，
-      // 可证明平台默认保留了原版；这比盲点 Next 更可靠。
-      const preview = await readCropPreview();
-      if (sourceMedia.width && sourceMedia.height && preview.width && preview.height) {
-        const srcRatio = sourceMedia.width / sourceMedia.height;
-        const prevRatio = preview.width / preview.height;
-        if (Math.abs(srcRatio - prevRatio) <= 0.015) {
-          cropInfo = {
-            found: true,
-            original: null,
-            labels: [`${preview.width}×${preview.height}`],
-            via: 'preview-aspect',
-            preview,
-          };
-          log(`裁剪预览保持原版比例：${preview.width}×${preview.height}（源 ${sourceMedia.width}×${sourceMedia.height}）`);
-          break;
-        }
+      const geom = await readCropGeometry();
+      lastGeometry = geom;
+      const srcRatio = sourceMedia.width > 0 && sourceMedia.height > 0 ? sourceMedia.width / sourceMedia.height : 0;
+      const frameRatio = geom.frame && geom.frame.width > 0 ? geom.frame.ratio : 0;
+      if (controlClicked && geom.frame && srcRatio > 0 && Math.abs(frameRatio - srcRatio) / srcRatio <= 0.01) {
+        cropInfo = {
+          found: true,
+          original: null,
+          via: 'crop-frame',
+          frame: geom.frame,
+          geometry: geom,
+          selectedLabel: `裁剪框 ${geom.frame.width}×${geom.frame.height}`,
+        };
+        log(`裁剪框保持原版比例：${geom.frame.width}×${geom.frame.height}（源 ${sourceMedia.width}×${sourceMedia.height}，候选 ${geom.candidates.length}）`);
+        break;
       }
-      // 流程：先点“选择裁剪”打开比例菜单；若还不在裁剪面板，先点裁剪切页/面板入口。
-      if (!cropMenuOpened) {
-        const selectCrop = findSelectCrop();
-        if (selectCrop) {
-          await click(selectCrop, 'selectCrop');
-          cropMenuOpened = true;
-          log('已点击“选择裁剪”，等待比例/原版选项');
-          await sleep(1200);
-          continue;
-        }
+      const controls = Array.from(new Set([
+        findCropFrameControl(),
+        findSelectCrop(),
+      ].filter(Boolean))) as HTMLElement[];
+      for (const control of controls) {
+        const label = normLabel(control) || String(control.getAttribute('aria-label') || '');
+        if (!label || triedControls.has(label)) continue;
+        triedControls.add(label);
+        controlClicked = true;
+        await click(control, 'cropOriginalIcon');
+        log(`已点击裁剪原版/展开控件：${label.slice(0, 80)}；等待真实裁剪框变化`);
+        await sleep(1300);
+        break;
       }
-      if (!cropPanelOpened) {
+      if (cropInfo) break;
+      if (!cropPanelOpened && !controls.length) {
         const heading = findCropHeading();
         if (heading) {
           await click(heading, 'openCrop');
           cropPanelOpened = true;
-          log('已进入裁剪页，等待“选择裁剪”/原版选项');
+          log('已进入裁剪页，等待裁剪控件');
           await sleep(1200);
           continue;
         }
-      }
-      if (found.found) {
-        cropInfo = found;
-        break;
       }
       await sleep(700);
     }
@@ -431,70 +559,88 @@ export async function instagramPublish(ctx: any): Promise<any> {
       cropScreenshot: false,
       at: new Date().toISOString(),
     };
-    if (!cropInfo || !cropInfo.original) {
-      return out('NEEDS_MANUAL', {
-        errorCode: 'E_ASPECT_NOT_ORIGINAL',
-        errorMessage: `裁剪页未找到 Original/原版/原始/原始尺寸选项（可见候选：${(cropInfo?.labels || []).slice(0, 8).join(' / ') || '无'}）；已停止，拒绝使用任意 Next 接受默认方形裁剪`,
-        media: { ...baseMedia, cropMode: cropInfo ? 'original-missing' : 'crop-not-found' },
-      });
-    }
-    await click(cropInfo.original, 'originalCrop');
-    await sleep(900);
-    if (!isSelected(cropInfo.original)) {
-      const alt =
-        (cropInfo.original.closest('[role="radio"], label, button') as HTMLElement | null) ||
-        cropInfo.original.parentElement ||
-        null;
-      if (alt && alt !== cropInfo.original) {
-        await click(alt, 'originalCropRetry');
-        await sleep(700);
-      }
-    }
-    if (!isSelected(cropInfo.original)) {
-      return out('NEEDS_MANUAL', {
-        errorCode: 'E_ASPECT_NOT_VERIFIED',
-        errorMessage: '已点击 Original，但未能确认选中态；停止，避免继续到方形/非原版裁剪',
-        media: { ...baseMedia, cropMode: 'original-unverified', selectedLabel: normLabel(cropInfo.original) },
-      });
-    }
-    const selectedLabel = normLabel(cropInfo.original);
-    log(`已选择 Original/原版裁剪并确认选中态：${selectedLabel}`);
-    const preview = await readCropPreview();
     const srcRatio = sourceMedia.width > 0 && sourceMedia.height > 0 ? sourceMedia.width / sourceMedia.height : 0;
-    const previewRatio = preview.width > 0 && preview.height > 0 ? preview.width / preview.height : 0;
-    if (srcRatio > 0 && previewRatio > 0 && Math.abs(previewRatio - srcRatio) / srcRatio > 0.02) {
+    const cropCandidates = (cropInfo?.geometry?.candidates || lastGeometry?.candidates || []).slice(0, 16);
+    if (!cropInfo) {
       return out('NEEDS_MANUAL', {
         errorCode: 'E_ASPECT_NOT_ORIGINAL',
-        errorMessage: `已点击 Original 但裁剪预览比例 ${preview.aspect} 与源片 ${sourceMedia.aspect} 不一致，疑似未保持原版比例`,
+        errorMessage: `未找到可验证的原版裁剪框（候选：${cropCandidates.slice(0, 6).map((c: any) => `${c.source}:${c.width}×${c.height}`).join(' / ') || '无'}）；已停止，拒绝盲点 Next 输出方形`,
+        media: { ...baseMedia, cropMode: 'crop-frame-not-found', cropCandidates },
+      });
+    }
+    let cropFrame: any = null;
+    let cropEvidence = 'crop-frame';
+    if (cropInfo.via === 'original-ui') {
+      if (!cropInfo.original) return out('NEEDS_MANUAL', { errorCode: 'E_ASPECT_NOT_ORIGINAL', errorMessage: '裁剪控件无效', media: baseMedia });
+      await click(cropInfo.original, 'originalCrop');
+      await sleep(900);
+      if (!isSelected(cropInfo.original)) {
+        const alt =
+          (cropInfo.original.closest('[role="radio"], label, button') as HTMLElement | null) ||
+          cropInfo.original.parentElement ||
+          null;
+        if (alt && alt !== cropInfo.original) {
+          await click(alt, 'originalCropRetry');
+          await sleep(700);
+        }
+      }
+      if (!isSelected(cropInfo.original)) {
+        return out('NEEDS_MANUAL', {
+          errorCode: 'E_ASPECT_NOT_VERIFIED',
+          errorMessage: '已点击 Original，但未能确认选中态；停止，避免继续到方形/非原版裁剪',
+          media: { ...baseMedia, cropMode: 'original-unverified', selectedLabel: normLabel(cropInfo.original), cropCandidates },
+        });
+      }
+      const geom = await readCropGeometry();
+      cropFrame = geom.frame;
+      cropEvidence = 'original-ui';
+      log(`已选择 Original/原版裁剪并确认选中态：${normLabel(cropInfo.original)}；裁剪框 ${cropFrame?.width || '?'}×${cropFrame?.height || '?'}`);
+    } else {
+      cropFrame = cropInfo.frame;
+    }
+    if (!cropFrame || !cropFrame.width || !cropFrame.height) {
+      return out('NEEDS_MANUAL', {
+        errorCode: 'E_ASPECT_NOT_ORIGINAL',
+        errorMessage: '找不到真实裁剪框，拒绝继续（不能把 videoWidth 当目标比例）',
+        media: { ...baseMedia, cropMode: 'crop-frame-missing', cropCandidates },
+      });
+    }
+    if (srcRatio > 0 && Math.abs(cropFrame.ratio - srcRatio) / srcRatio > 0.01) {
+      return out('NEEDS_MANUAL', {
+        errorCode: 'E_ASPECT_NOT_ORIGINAL',
+        errorMessage: `真实裁剪框比例 ${cropFrame.width}×${cropFrame.height} 与源片 ${sourceMedia.aspect} 不一致；拒绝执行 Next`,
         media: {
           ...baseMedia,
           cropSelected: true,
           cropVerified: false,
-          finalWidth: preview.width,
-          finalHeight: preview.height,
-          finalAspect: preview.aspect,
-          selectedLabel,
-          cropMode: 'original-ratio-mismatch',
+          finalWidth: cropFrame.width,
+          finalHeight: cropFrame.height,
+          finalAspect: `${cropFrame.width}:${cropFrame.height}`,
+          cropMode: 'crop-frame-ratio-mismatch',
+          cropCandidates,
         },
       });
     }
+    const selectedLabel = cropInfo.selectedLabel || (cropInfo.original ? normLabel(cropInfo.original) : `裁剪框 ${cropFrame.width}×${cropFrame.height}`);
     const cropSelected = true;
     const media: any = {
       ...baseMedia,
       cropSelected: true,
       cropVerified: true,
-      finalWidth: preview.width || sourceMedia.width,
-      finalHeight: preview.height || sourceMedia.height,
-      finalAspect: preview.aspect || sourceMedia.aspect || 'original',
+      finalWidth: cropFrame.width,
+      finalHeight: cropFrame.height,
+      finalAspect: `${cropFrame.width}:${cropFrame.height}`,
+      cropRect: { width: cropFrame.width, height: cropFrame.height, ratio: cropFrame.ratio },
+      cropCandidates,
       selectedLabel,
-      cropEvidence: 'original-ui',
+      cropEvidence,
     };
     // 裁剪页证据截图：由扩展后台抓取当前可见页并写入 evidence（失败不阻断，但记录到 media/log）
     try {
       const ext = (globalThis as any).chrome;
       if (ext?.runtime?.sendMessage) {
         const shot: any = await new Promise((resolve) => {
-          const timer = setTimeout(() => resolve({ ok: false, error: 'evidence-timeout' }), 9000);
+          const timer = setTimeout(() => resolve({ ok: false, error: 'evidence-timeout' }), 15000);
           try {
             ext.runtime.sendMessage(
               { type: 'STREAMX_CROP_EVIDENCE', jobId: ctx.jobId, platform: 'instagram' },
@@ -542,14 +688,48 @@ export async function instagramPublish(ctx: any): Promise<any> {
       }
     }
 
-    const caption = await waitFor(() => query('caption'), 120000, 'caption');
+    const caption = await waitFor(() => pickCaption(), 120000, 'caption');
+    try {
+      const editable = Array.from(document.querySelectorAll("[contenteditable='true'], textarea"))
+        .filter((el) => visible(el))
+        .map((el) => `${el.tagName}[aria=${el.getAttribute('aria-label') || ''}|ph=${el.getAttribute('placeholder') || ''}|text=${String(el.textContent || (el as HTMLTextAreaElement).value || '').slice(0, 80).replace(/\n/g, ' ')}]`);
+      log(`caption 目标：${caption.tagName} aria=${caption.getAttribute('aria-label') || ''} placeholder=${caption.getAttribute('placeholder') || ''} role=${caption.getAttribute('role') || ''} text=${String(caption.textContent || '').slice(0, 120).replace(/\n/g, ' ')}`);
+      log(`可见可编辑元素：${editable.slice(0, 8).join(' || ')}`);
+    } catch {
+      /* diagnostic only */
+    }
     const text = [ctx.title, ctx.description, ...(ctx.options?.tags || []).map((t: string) => `#${t}`)]
       .filter(Boolean)
       .join('\n')
       .slice(0, 2200);
-    if (text) await fill(caption, text);
+    const expectedCaption = text.trim();
+    let actualCaption = '';
+    if (expectedCaption) actualCaption = await fill(caption, expectedCaption);
+    const captionOk =
+      !expectedCaption ||
+      (actualCaption.length >= Math.floor(expectedCaption.length * 0.95) &&
+        actualCaption.includes(expectedCaption.slice(0, 24)));
+    media.captionExpectedLength = expectedCaption.length;
+    media.captionActualLength = actualCaption.length;
+    media.captionVerified = captionOk;
+    log(`分享前文案校验：实际 ${actualCaption.length} / 预期 ${expectedCaption.length}（${captionOk ? '通过' : '不通过'}）`);
+    if (!captionOk) {
+      const clipped = actualCaption.slice(0, 300);
+      return out('NEEDS_MANUAL', {
+        errorCode: 'E_CAPTION_NOT_FILLED',
+        errorMessage: `分享前文案未可靠写入（实际 ${actualCaption.length}/${expectedCaption.length}）：${clipped || '空'}`,
+        media,
+      });
+    }
 
     const share = byText(texts.share || ['Share', '分享']);
+    if (!share) {
+      return out('NEEDS_MANUAL', {
+        errorCode: 'E_SHARE_NOT_FOUND',
+        errorMessage: '未找到 Instagram 分享按钮，拒绝在文案未确认时提交',
+        media,
+      });
+    }
     await click(share, 'share');
     log('已点击分享');
     const deadline = Date.now() + 150000;
@@ -584,8 +764,21 @@ export async function instagramPublish(ctx: any): Promise<any> {
       }
       await sleep(1200);
     }
-    if (success) return out('SUCCESS', { resultUrl: location.href, media, message: '发布成功，等待漫画/主页回读确认' });
-    return out('UNVERIFIED', { resultUrl: location.href, media, message: '已提交，等待主页回读确认' });
+    const finalUrl = location.href;
+    const onPostPage = /\/(?:p|reel)\//.test(location.pathname);
+    const captionSeen = !expectedCaption || ((document.body?.innerText || '').includes(expectedCaption.slice(0, 24)) || (document.body?.innerText || '').includes(expectedCaption.slice(-24)));
+    media.captionAfterPublish = captionSeen;
+    media.captionAfterPublishChecked = onPostPage;
+    if (success && expectedCaption && onPostPage && !captionSeen) {
+      return out('NEEDS_MANUAL', {
+        resultUrl: finalUrl,
+        errorCode: 'E_CAPTION_MISSING_AFTER_PUBLISH',
+        errorMessage: '成片页面未读到分享前确认的文案，停止自动判定成功',
+        media,
+      });
+    }
+    if (success) return out('SUCCESS', { resultUrl: finalUrl, media, message: '发布成功，等待主页回读确认' });
+    return out('UNVERIFIED', { resultUrl: finalUrl, media, message: '已提交，等待主页回读确认' });
   } catch (error: any) {
     log(`执行失败：${error?.message || error}`);
     const code = error?.code || 'E_PUBLISHER';
@@ -641,6 +834,33 @@ export async function instagramVerify(ctx: any): Promise<any> {
     : null;
   const media = ctx?.media || null;
   const baselinePostCount = Number(ctx?.baseline?.postCount ?? (baseline ? baseline.size : 0)) || 0;
+  const expectedCaption = [ctx?.title, ctx?.description, ...(ctx?.options?.tags || []).map((t: string) => `#${t}`)]
+    .filter(Boolean)
+    .join('\n')
+    .trim();
+  const validatePostCaption = async (url: string): Promise<{ ok: boolean | null; detail: string }> => {
+    if (!expectedCaption) return { ok: true, detail: 'no-caption-expected' };
+    try {
+      const res = await fetch(url, { credentials: 'include' });
+      if (!res.ok) return { ok: null, detail: `fetch-${res.status}` };
+      const html = await res.text();
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      const desc =
+        doc.querySelector('meta[property="og:description"]')?.getAttribute('content') ||
+        doc.querySelector('meta[name="description"]')?.getAttribute('content') ||
+        '';
+      const norm = (s: string) => s.replace(/\s+/g, ' ').trim();
+      const needle = norm(expectedCaption).slice(0, 30);
+      if (!desc) return { ok: null, detail: 'no-og-description' };
+      const normalized = norm(desc);
+      if (/likes?|comments?|点赞|赞|评论/.test(normalized) && !normalized.includes(needle)) {
+        return { ok: null, detail: `og-description-is-stats / ${normalized.slice(0, 120)}` };
+      }
+      return { ok: normalized.includes(needle), detail: `${needle} / ${normalized.slice(0, 120)}` };
+    } catch (error: any) {
+      return { ok: null, detail: String(error?.message || error).slice(0, 120) };
+    }
+  };
   try {
     log(`开始回读 Instagram 主页：${location.href}（基线帖子数=${baseline ? baselinePostCount : '无'}）`);
     if (!baseline) {
@@ -669,13 +889,29 @@ export async function instagramVerify(ctx: any): Promise<any> {
       for (const url of unique) {
         if (baseline.has(url)) continue;
         log(`回读按基线发现新增 Instagram 内容：${url}（当前链接数 ${currentCount}，基线 ${baseline.size}）`);
+        const captionCheck = await validatePostCaption(url);
+        log(`发布后文案验证：${captionCheck.ok === null ? '不可用' : captionCheck.ok ? '通过' : '不通过'}（${captionCheck.detail}）`);
+        if (captionCheck.ok === false) {
+          return out('NEEDS_MANUAL', {
+            resultUrl: url,
+            media,
+            errorCode: 'E_CAPTION_MISSING_AFTER_PUBLISH',
+            errorMessage: '回读发现新帖，但成片页面文案与分享前内容不一致；请人工核对',
+            readbackMode: 'baseline+caption',
+            baselineCount: baseline.size,
+            postCount: currentCount,
+            captionVerification: captionCheck.detail,
+          });
+        }
         return out('SUCCESS', {
           resultUrl: url,
           media,
-          readbackMode: 'baseline',
+          readbackMode: 'baseline+caption',
           baselineCount: baseline.size,
           postCount: currentCount,
-          message: '发布成功，回读按基线确认新增内容',
+          captionVerified: captionCheck.ok === true,
+          captionVerification: captionCheck.detail,
+          message: '发布成功，回读按基线确认新增内容且文案一致',
         });
       }
       await sleep(1500);

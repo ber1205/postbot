@@ -96,6 +96,42 @@ export function startAgent() {
         sendResponse({ ok: true });
         return false;
       }
+      if (message?.type === 'STREAMX_CDP_INSERT_TEXT') {
+        const tabId = sender?.tab?.id;
+        const text = String(message.text || '');
+        if (!tabId) {
+          sendResponse({ ok: false, error: 'missing-tab' });
+          return false;
+        }
+        void (async () => {
+          try {
+            await new Promise<void>((resolve, reject) => {
+              chrome.debugger.attach({ tabId }, '1.3', () => {
+                const err = chrome.runtime.lastError;
+                if (err) reject(new Error(err.message || 'attach-failed'));
+                else resolve();
+              });
+            });
+            await new Promise<void>((resolve, reject) => {
+              chrome.debugger.sendCommand({ tabId }, 'Input.insertText', { text }, () => {
+                const err = chrome.runtime.lastError;
+                if (err) reject(new Error(err.message || 'insert-failed'));
+                else resolve();
+              });
+            });
+            await new Promise<void>((resolve) => chrome.debugger.detach({ tabId }, () => resolve()));
+            sendResponse({ ok: true });
+          } catch (error: any) {
+            try {
+              await new Promise<void>((resolve) => chrome.debugger.detach({ tabId }, () => resolve()));
+            } catch {
+              /* ignore */
+            }
+            sendResponse({ ok: false, error: String(error?.message || error).slice(0, 160) });
+          }
+        })();
+        return true;
+      }
       if (message?.type === 'STREAMX_CROP_EVIDENCE') {
         const jobId = String(message.jobId || '');
         const tabId = sender?.tab?.id;

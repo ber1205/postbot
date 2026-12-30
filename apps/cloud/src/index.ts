@@ -8,11 +8,12 @@
 import type { Env } from './env';
 import { ensureSchema } from './schema';
 import { handleAuth } from './api-auth';
-import { handleConsoleApi } from './api-console';
+import { handleConsoleApi, refreshBatch } from './api-console';
 import { handleAgentApi, recoverStale, serveRelayMedia } from './api-agent';
 import { materializePlans } from './planner';
 import { finalizeDoneSessions } from './sessions-engine';
 import { sweepMissedAtTimeJobs, sweepMissedNativeJobs } from './schedule';
+import { queueOfflineAccountChecks } from './account-health';
 import { json } from './util';
 
 export { Room } from './room';
@@ -120,6 +121,15 @@ export default {
       .run()
       .catch(() => undefined);
 
+    // v2.3 FIX-23.1：设备在线但账号 OFFLINE/CHECK_FAILED 时周期补检（5 分钟节流，真实 check，不伪造 ONLINE）
+    try {
+      const queued = await queueOfflineAccountChecks(env, { limit: 80, minAgeMs: 5 * 60 * 1000 });
+      if (queued) console.log(`[scheduled] account checks queued: ${queued}`);
+    } catch (error: any) {
+      tickErrors.push(`accountChecks: ${error?.message || error}`);
+      console.warn('[scheduled] queueOfflineAccountChecks failed', error);
+    }
+
     // 处理租约过期的任务/绑定/检测
     const owners = (await env.DB.prepare(`SELECT DISTINCT id AS owner_id FROM users`).all<{ owner_id: string }>()).results || [];
     for (const row of owners) {
@@ -158,6 +168,16 @@ export default {
       await finalizeDoneSessions(env);
     } catch (error) {
       console.warn('[scheduled] finalizeDoneSessions failed', error);
+    }
+
+    // v2.3 FIX-23.12：对账残留 active batch（旧批次没有活跃任务时应收口，不能污染 overview）
+    try {
+      const staleBatches = (await env.DB.prepare(
+        `SELECT id FROM batches WHERE status IN ('QUEUED','RUNNING') ORDER BY updated_at ASC LIMIT 80`
+      ).all<{ id: string }>()).results || [];
+      for (const b of staleBatches) await refreshBatch(env, b.id);
+    } catch (error) {
+      console.warn('[scheduled] refresh active batches failed', error);
     }
 
     // 过期的 R2 中转文件清理（如启用）
