@@ -19,6 +19,11 @@ binding = "DB"
 database_name = "streamx_control"
 database_id = "89da6643-915d-4334-96be-2aa994f5aa47"
 
+# 全局服务开关（外部 watchdog 维护）；必须在 D1/DO/R2 之前检查。
+[[kv_namespaces]]
+binding = "CONTROL_KV"
+id = "ba668b29d762452aa09ce093d27cae2b"
+
 # 租户实时通知 / 长轮询 Room
 [[durable_objects.bindings]]
 name = "ROOM"

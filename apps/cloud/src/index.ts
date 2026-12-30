@@ -15,6 +15,7 @@ import { finalizeDoneSessions } from './sessions-engine';
 import { sweepMissedAtTimeJobs, sweepMissedNativeJobs } from './schedule';
 import { queueOfflineAccountChecks } from './account-health';
 import { getCostGuard } from './cost-guard';
+import { checkServiceGate, serviceUnavailable } from './service-gate';
 import { json } from './util';
 
 export { Room } from './room';
@@ -29,6 +30,8 @@ function withSecurityHeaders(res: Response): Response {
 
 export default {
   async fetch(req: Request, env: Env, _ctx?: ExecutionContext): Promise<Response> {
+    const gate = await checkServiceGate(env);
+    if (!gate.ok) return serviceUnavailable(gate);
     const url = new URL(req.url);
     const path = url.pathname;
 
@@ -79,6 +82,11 @@ export default {
   },
 
   async scheduled(_event: ScheduledEvent, env: Env, _ctx: ExecutionContext): Promise<void> {
+    const gate = await checkServiceGate(env);
+    if (!gate.ok) {
+      console.warn('[service-gate] ' + (gate.message || gate.reason));
+      return;
+    }
     await ensureSchema(env);
     const now = new Date().toISOString();
     const nowMs = Date.now();

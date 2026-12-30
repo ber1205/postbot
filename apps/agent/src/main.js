@@ -277,6 +277,11 @@ export class Agent {
           await sleep(250);
         }
       } catch (error) {
+        if (error?.code === 'E_SERVICE_PAUSED' || error?.status === 503) {
+          this.log('云端已暂停服务，停止领取任务，等待人工恢复');
+          await sleep(5 * 60 * 1000);
+          continue;
+        }
         if (error?.status === 401 || error?.code === 'E_DEVICE_AUTH') {
           this.log(`设备凭证失效，已自动解除配对：${error?.message || ''}`);
           this.unpair(true);
@@ -354,6 +359,11 @@ export class Agent {
             capabilities: { relay: true, platforms: ['youtube', 'facebook', 'instagram', 'tiktok', 'x'] },
           });
         } catch (error) {
+          if (error?.code === 'E_SERVICE_PAUSED' || error?.status === 503) {
+            this.log('云端已暂停服务，停止心跳和任务拉取，等待人工恢复');
+            await sleep(5 * 60 * 1000);
+            continue;
+          }
           if (error?.status === 401) {
             this.log('心跳返回凭证无效，解除配对');
             this.unpair(true);

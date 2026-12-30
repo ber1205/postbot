@@ -1,5 +1,7 @@
 export interface Env {
   DB: D1Database;
+  /** 外部 watchdog 写入的 service:paused / service:lease_until；不依赖 D1。 */
+  CONTROL_KV: KVNamespace;
   ROOM: DurableObjectNamespace;
   ASSETS?: Fetcher;
   RELAY?: R2Bucket;
