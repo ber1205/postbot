@@ -5,6 +5,7 @@ import { ensureSchema, hashToken, newIdSafe } from './schema';
 import { isValidFacebookPageRow, isValidFacebookPageTarget, isValidFacebookTargetId } from './fb-target';
 
 import { MIN_EXTENSION_VERSION } from './version-gate';
+import { getCostGuard, setCostGuard } from './cost-guard';
 import { handlePlans, normalizeLanguages, parseAccountLanguages } from './planner';
 import { computeReconcile, getMatrixView, seedMatrix } from './account-matrix';
 import { handleMaterials, handleQuota, handleSessions } from './sessions';
@@ -229,6 +230,17 @@ export async function handleConsoleApi(
   const ownerId = user.id;
   const resource = parts[1] || '';
 
+  // v1.5 成本护栏：只给管理员设置运行开关与清理/检查/批次上限，不改变成功判定。
+  if (resource === 'maintenance' && parts.length === 3 && parts[2] === 'cost-guard') {
+    if (method === 'GET') return json({ ok: true, costGuard: await getCostGuard(env) });
+    if (method === 'POST') {
+      if (user.role && user.role !== 'admin') return fail(403, 'E_FORBIDDEN', '仅管理员可修改成本护栏');
+      const body = await readJson<any>(req).catch(() => ({}));
+      const costGuard = await setCostGuard(env, body || {}, user.username || 'admin');
+      return json({ ok: true, costGuard });
+    }
+  }
+
   // v1.4 FIX-14：历史归档清理（默认 dry-run；永不改动 SUCCESS 任务行）
   if (resource === 'maintenance' && parts.length === 3 && parts[2] === 'cleanup' && method === 'POST') {
     const body = await readJson<any>(req).catch(() => ({} as any));
@@ -407,6 +419,7 @@ export async function handleConsoleApi(
           latestExtensionVersion: extRow?.extension_version || '',
           latestExtensionBuildHash: extRow?.extension_build_hash || '',
           minExtensionVersion: MIN_EXTENSION_VERSION,
+          costGuard: await getCostGuard(env),
           deviceOnline: onlineDevices,
           autoPausePaused: autoPause.paused,
           autoPauseReasons: autoPause.reasons,

@@ -596,6 +596,19 @@ CREATE TABLE IF NOT EXISTS job_submissions (
 );
 CREATE INDEX IF NOT EXISTS idx_job_submissions_job ON job_submissions(job_id, attempt);
 CREATE INDEX IF NOT EXISTS idx_job_submissions_owner ON job_submissions(owner_id, created_at);
+
+-- v1.5 成本护栏：清理按 created_at、租约回收、批次对账、R2 清理的索引补齐。
+CREATE INDEX IF NOT EXISTS idx_job_events_created ON job_events(created_at);
+CREATE INDEX IF NOT EXISTS idx_evidence_created ON evidence(created_at);
+CREATE INDEX IF NOT EXISTS idx_job_submissions_created ON job_submissions(created_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_owner_status_lease ON jobs(owner_id, status, lease_expires_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_owner_status_success ON jobs(owner_id, status, account_id, content_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_owner_platform_error_finished ON jobs(owner_id, platform, error_code, finished_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_status_publish ON jobs(status, publish_at);
+CREATE INDEX IF NOT EXISTS idx_checks_owner_status_lease ON account_checks(owner_id, status, lease_expires_at);
+CREATE INDEX IF NOT EXISTS idx_bind_owner_status_expires ON bind_sessions(owner_id, status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_batches_status_updated ON batches(status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_contents_relay_updated ON contents(relay_status, updated_at);
 `;
 
 // 注意：不能缓存跨请求的 Promise（Workers 会报“promise created by a request that has since ended”），

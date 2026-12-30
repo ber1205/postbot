@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>StreamX Cloudflare 成本防护与免费额度最佳方案 v1.0（2026-12-30）</title>
+<style>
+  :root{
+    --bg:#f5f7fb; --card:#ffffff; --ink:#16202f; --muted:#5b6b82; --line:#e3e9f2;
+    --red:#c0392b; --redbg:#fdecea; --amber:#b26a00; --amberbg:#fff4e0;
+    --green:#1e7e34; --greenbg:#e8f5ec; --blue:#1f5fbf; --bluebg:#eaf1fc;
+    --code:#0f172a;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:"Segoe UI","Microsoft YaHei",system-ui,-apple-system,sans-serif;line-height:1.7;font-size:15px}
+  .wrap{max-width:1160px;margin:0 auto;padding:28px 22px 80px}
+  header.hero{background:linear-gradient(135deg,#0f2744,#1b4a7a);color:#fff;border-radius:16px;padding:30px 32px;box-shadow:0 10px 30px rgba(15,39,68,.18)}
+  header.hero h1{margin:0 0 8px;font-size:27px;letter-spacing:.3px}
+  header.hero .sub{opacity:.92;font-size:14px;line-height:1.8}
+  .meta{display:flex;flex-wrap:wrap;gap:10px;margin-top:16px}
+  .meta span{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.22);padding:4px 10px;border-radius:999px;font-size:12.5px}
+  section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px 24px;margin-top:18px;box-shadow:0 2px 10px rgba(20,40,70,.04)}
+  h2{font-size:20px;margin:0 0 14px;padding-bottom:8px;border-bottom:2px solid var(--line)}
+  h3{font-size:16.5px;margin:20px 0 8px;color:#16365c}
+  h4{font-size:14.5px;margin:14px 0 6px;color:#24476e}
+  p{margin:8px 0}
+  ul,ol{margin:8px 0 8px 20px;padding:0}
+  li{margin:4px 0}
+  table{width:100%;border-collapse:collapse;margin:10px 0 14px;font-size:13.5px}
+  th,td{border:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top}
+  th{background:#f0f4fa;font-weight:600;white-space:nowrap}
+  tr:nth-child(even) td{background:#fafbfe}
+  code{font-family:Consolas,"Cascadia Code",monospace;background:#eef2f8;color:#173a63;padding:1px 5px;border-radius:4px;font-size:12.8px;word-break:break-all}
+  pre{background:var(--code);color:#dbe7f5;padding:12px 14px;border-radius:10px;overflow:auto;font-size:12.5px;line-height:1.55}
+  .tag{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap}
+  .p0{background:var(--redbg);color:var(--red)}
+  .p1{background:var(--amberbg);color:var(--amber)}
+  .p2{background:var(--bluebg);color:var(--blue)}
+  .ok{background:var(--greenbg);color:var(--green)}
+  .bad{background:var(--redbg);color:var(--red)}
+  .warn{background:var(--amberbg);color:var(--amber)}
+  .callout{border-left:4px solid var(--red);background:var(--redbg);padding:12px 16px;border-radius:8px;margin:12px 0}
+  .callout.amber{border-left-color:var(--amber);background:var(--amberbg)}
+  .callout.blue{border-left-color:var(--blue);background:var(--bluebg)}
+  .callout.green{border-left-color:var(--green);background:var(--greenbg)}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin:12px 0}
+  .stat{border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:#fbfcff}
+  .stat .k{font-size:12px;color:var(--muted)}
+  .stat .v{font-size:20px;font-weight:700;margin-top:2px}
+  .stat .v.red{color:var(--red)} .stat .v.green{color:var(--green)} .stat .v.amber{color:var(--amber)}
+  .toc{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin:10px 0 0;font-size:13.5px}
+  .toc a{color:#1b4a7a;text-decoration:none;border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:#fafcff}
+  .toc a:hover{background:#eef5ff}
+  .small{font-size:12.5px;color:var(--muted)}
+  .mono{font-family:Consolas,monospace;font-size:12.5px}
+  .quote{background:#0f172a;color:#e7f0ff;border-radius:12px;padding:16px 20px;margin:14px 0;font-size:16px;font-weight:600;line-height:1.7}
+  .quote small{display:block;margin-top:6px;color:#aebedd;font-size:12px;font-weight:400}
+  footer{margin-top:22px;color:var(--muted);font-size:12.5px;text-align:center}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+  <h1>StreamX Cloudflare 成本防护与免费额度最佳方案</h1>
+  <div class="sub">基于《Cloudflare 账单深度调查报告-2026-12.html v1.3》两遍阅读、StreamX 当前代码/实时 D1 审计，回答：能否在保持质量的前提下把各项服务控制在 Cloudflare 免费/包含额度内，以及如何防止再次意外超值。<br><b>本次仅分析与方案，不修改任何业务代码。</b></div>
+  <div class="meta">
+    <span>报告时间：2026-12-30 11:05 +08:00</span>
+    <span>账单基线：v1.3 工单口径（2026-12-30）</span>
+    <span>StreamX：当前 v2.3 / 2.2.13</span>
+    <span>结论：账户不能降到 Free；$5 Paid + 修复 ApexSlide + StreamX 防护，目标 $5.00</span>
+  </div>
+</header>
+
+<section>
+  <h2>目录</h2>
+  <div class="toc">
+    <a href="#s1">一、先给结论</a>
+    <a href="#s2">二、两遍阅读 v1.3 的校准</a>
+    <a href="#s3">三、当前账单归因</a>
+    <a href="#s4">四、StreamX 当前成本审计</a>
+    <a href="#s5">五、能否控制在免费额度</a>
+    <a href="#s6">六、StreamX 可优化与防护环节</a>
+    <a href="#s7">七、最佳解决方案（账户级）</a>
+    <a href="#s8">八、StreamX 成本护栏与阈值</a>
+    <a href="#s9">九、下周期账本与实施顺序</a>
+    <a href="#s10">十、不要做的四件事</a>
+  </div>
+</section>
+
+<section id="s1">
+  <h2>一、先给结论</h2>
+  <div class="quote">
+    结论不是“把 Cloudflare 关掉省钱”，而是：<b>保留 $5 Workers Paid，先让 ApexSlide 的 D1 不再烧钱；StreamX 不是账单元凶，但要立刻加上成本护栏。</b>
+    <small>目标从本周期约 $240 降到下周期 $5.00；StreamX 目标账单 $0，并在纳入额度内保留质量。</small>
+  </div>
+  <ol>
+    <li><b>当前经济损失唯一主因是 ApexSlide 的 D1，不是 StreamX。</b>v1.3 工单确认：<code>DELETE FROM blobs</code> 的 NOT EXISTS 清理 16,851 次、247.6B 读行、99.9% 的 dramacps-db 读行；官方 D1 行金额 <b>$234.93</b>。StreamX 本周期 D1 28.6M 行、87,950 请求、639.3 CPU-s、DO 8,970 次，当前费用 <b>$0</b>。</li>
+    <li><b>整个账户不能降到 Free。</b>VCD 是 $5 锚点：CPU 均值约 10ms 已贴近 Free 10ms 硬上限，D1 约 1B 行远超 Free 5M/天，依赖 Paid 的长 CPU/能力；ApexSlide 即使修复，也依赖付费包含额度；降级会让多个 Worker 立即不可用。</li>
+    <li><b>StreamX 单独看，技术上“勉强”接近 Free，但不建议。</b>其 D1 约 0.95M/天（Free 5M/天）、请求约 2.9k/天、DO 约 299/天均在 Free 内；但 CPU 平均约 7.3ms 已接近 Free 10ms 硬顶，误差/峰值会超限。且账户 $5 已经为 VCD 支付，把 StreamX 搬到 Free 并不省固定费。</li>
+    <li><b>StreamX 有一个必须提前修的未来成本炸弹：</b>当前代码在每分钟 cron 里用 <code>DELETE FROM job_events WHERE created_at &lt;= ?</code> 和 <code>DELETE FROM evidence WHERE created_at &lt;= ?</code> 清理旧数据；现有索引是 <code>(job_id, created_at)</code>，<b>不能按 created_at 查找</b>。这和 ApexSlide 的案例是同一类“清理 SQL 扫描全表”的风险。当前行数仅 1,595 / 9，尚未造成费用；规模上来后可能成为下一起超值事故。</li>
+    <li><b>最佳方案：</b>保留 $5 → ApexSlide 先停无收益 DELETE、Worker 自持 GC 门禁、建 sections 索引、拆 cron → 删除 VCD 遗留 Queue → StreamX 加索引/保留期/成本护栏/修 DO 错误 → 目标账单 $5.00（而不是 $0）。</li>
+  </ol>
+</section>
+
+<section id="s2">
+  <h2>二、两遍阅读 v1.3 的校准</h2>
+  <h3>2.1 第一遍阅读：只抓事实与官方口径</h3>
+  <table>
+    <tr><th>事项</th><th>v1.3 事实</th><th>对本次方案的意义</th></tr>
+    <tr><td>账单损失</td><td>D1 主查询 <code>DELETE FROM blobs</code> 16,851 次，247.6B 读行；官方 D1 行 <b>$234.93</b>；本周期约 $240.01（含 $5 与 $0.08 队列）</td><td>先止血 ApexSlide；StreamX 不是当前损失源</td></tr>
+    <tr><td>根因</td><td><code>sections(blob_sha256)</code> 无索引；Worker 不写 <code>last_gc_at</code>，依赖 Agent；Agent 离线导致每 tick 重复 prune</td><td>不能只调 cron；必须先停 DELETE，再建索引和门禁</td></tr>
+    <tr><td>v1.1 错误</td><td>把 entitlements LIKE 当主因；该表实际仅 161 行，不在 Top 20</td><td>不按 v1.1 施工；但 P1 索引仍可保留</td></tr>
+    <tr><td>v1.2 修订</td><td>主因改为 DELETE FROM blobs；占比 94.3% 是当时快照</td><td>以 v1.3 工单 99.9% / $234.93 为准</td></tr>
+    <tr><td>账单告警</td><td>账户只有 $10 预算告警，12/13 才触发，太晚</td><td>增加 $5.50/$6/$8/$10/$20 多级；但告警不自动停用</td></tr>
+    <tr><td>12/29-30 下降</td><td>GPT 工单称“fix is showing”；但只是触发暂时停止</td><td>不能证明代码安全；必须补 Worker 门禁与索引</td></tr>
+  </table>
+
+  <h3>2.2 第二遍阅读：带到 StreamX 代码上复核</h3>
+  <p>第二遍不是重复金额，而是检查“同样的事故会不会在 StreamX 重演”。逐项对照后，得出四个关键判断：</p>
+  <ol>
+    <li><b>StreamX 的当前用量确实小：</b>28.6M D1 读、56,950 写、87,950 请求、639.3 CPU-s、8,970 DO 请求；在 Paid 包含额度内 $0。不能把它当账单替罪羊。</li>
+    <li><b>但 StreamX 的清理 SQL 存在同型索引缺口：</b><code>DELETE FROM evidence/job_events WHERE created_at &lt;= ?</code>，现有索引以 <code>job_id</code> 开头，无法命中；每分钟执行。当前 1,595 条事件/9 条证据，尚未危险；必须按 15k/50k 行级预估做防护。</li>
+    <li><b>StreamX 的 DDO/错误率是“质量+重试成本”风险：</b>Worker 错误 5,010/87,950（5.7%），Room DO 错误 3,910/8,970（43.6%）、44,779s wall。错误本身不一定直接计费，但会导致重试、更多请求/CPU/DO，并影响可靠性。</li>
+    <li><b>账户 CPU/DO 余量已经不大：</b>账户 CPU 19,795s/30,000s（66%），DO 请求 742,910/1,000,000（74%）。VCD 是主要消耗；StreamX 新增功能如果无上限增长，可能把账户推过线。</li>
+  </ol>
+</section>
+
+<section id="s3">
+  <h2>三、当前账单归因</h2>
+  <h3>3.1 官方口径与本周期金额</h3>
+  <div class="grid">
+    <div class="stat"><div class="k">官方 D1 行费用</div><div class="v red">$234.93</div><div class="small">本周期超量 234,926,712,564 行</div></div>
+    <div class="stat"><div class="k">Workers Paid</div><div class="v">$5.00</div><div class="small">账户级，VCD 依赖</div></div>
+    <div class="stat"><div class="k">Queues</div><div class="v amber">$0.08</div><div class="small">VCD 遗留 Queue，当前 0 producers</div></div>
+    <div class="stat"><div class="k">合计（待发票）</div><div class="v red">≈ $240.01</div><div class="small">发票未最终确定；暂无 credit</div></div>
+  </div>
+  <p class="small">金额以 Cloudflare 发票/控制台最终数字为准；v1.3 的 $240.01 是“$234.93 + $5 + $0.08”的工单口径，不是此前估算的 $243.7。截图里的 $20.94 是 12/12 越过预算线的中间告警，不是最终账单。</p>
+
+  <h3>3.2 当前 StreamX 在账单中的位置</h3>
+  <table>
+    <tr><th>项目</th><th class="num">StreamX 本周期</th><th class="num">占账户比例</th><th>判断</th></tr>
+    <tr><td>Workers 请求</td><td class="num">87,950</td><td class="num">3.65%</td><td>远低于 Paid 10M 包含</td></tr>
+    <tr><td>Workers CPU</td><td class="num">639.3 s</td><td class="num">3.23%</td><td>在 Paid 30k s 内；Free 10ms/req 是另一回事</td></tr>
+    <tr><td>D1 读行</td><td class="num">28,584,950</td><td class="num">0.0108%</td><td>远低于 25B 包含；不是账单主因</td></tr>
+    <tr><td>D1 写行</td><td class="num">56,950</td><td class="num">0.185%</td><td>安全；但账户写已用 62%，需看总量</td></tr>
+    <tr><td>D1 存储</td><td class="num">~4.28 MB</td><td class="num">0.33%</td><td>安全</td></tr>
+    <tr><td>DO 请求</td><td class="num">8,970</td><td class="num">1.21%</td><td>安全；但 DO 错误率高</td></tr>
+    <tr><td>R2 出网</td><td class="num">1.2 GB</td><td class="num">—</td><td>R2 出网免费，不构成费用</td></tr>
+    <tr><td>StreamX 费用</td><td class="num"><b>$0</b></td><td class="num">—</td><td>当前不产生直接账单</td></tr>
+  </table>
+  <div class="callout green">
+    <b>对“是否当前 StreamX 导致损失”的明确回答：</b>没有。当前经济损失在 ApexSlide D1；暂停 StreamX 不会消除 $234.93，反而降低业务可靠性。StreamX 要做的是成本防护和可靠性加固，不是先停掉。
+  </div>
+</section>
+
+<section id="s4">
+  <h2>四、StreamX 当前成本审计</h2>
+  <h3>4.1 实时数据库审计（只读，不修改数据）</h3>
+  <table>
+    <tr><th>对象</th><th class="num">当前值</th><th>观察</th></tr>
+    <tr><td>streamx_control 库大小</td><td class="num">5.32 MB</td><td>报告周期口径为 4.28MB，当前增长主要来自测试；距 5GB 仍极远</td></tr>
+    <tr><td>jobs</td><td class="num">182</td><td>历史任务量小</td></tr>
+    <tr><td>job_events</td><td class="num">1,595</td><td>v2.3 诊断事件增多；14 天保留；清理无 created_at 索引</td></tr>
+    <tr><td>evidence</td><td class="num">9 行 / 435KB</td><td>已开启云端证据；7 天保留；Base64 存 D1</td></tr>
+    <tr><td>job_submissions</td><td class="num">17</td><td>无明确保留期，长期需治理</td></tr>
+    <tr><td>account_checks</td><td class="num">324</td><td>近期补检产生；当前可接受</td></tr>
+    <tr><td>cron_runs</td><td class="num">3,270</td><td>每分钟记录；7 天保留；已有 started_at 索引</td></tr>
+    <tr><td>publish_sessions / batches</td><td class="num">24 / 89</td><td>当前已结束/清理；历史批次增长需保留策略</td></tr>
+  </table>
+  <p class="small">当前 DB 大小和行数来自只读 <code>wrangler d1 execute</code>；不代表账单，只用于判断增长风险。数据截至 2026-12-30 03:07Z 前后。</p>
+
+  <h3>4.2 已确认的 StreamX 成本风险（按优先级）</h3>
+  <table>
+    <tr><th>优先级</th><th>环节</th><th>当前代码/事实</th><th>风险</th><th>建议</th></tr>
+    <tr>
+      <td><span class="tag p0">P0</span></td>
+      <td><b>清理 DELETE 没有 created_at 索引</b></td>
+      <td><code>DELETE FROM job_events WHERE created_at &lt;= ?</code>、<code>DELETE FROM evidence WHERE created_at &lt;= ?</code> 每分钟执行；现有索引是 <code>job_events(job_id, created_at)</code>、<code>evidence(job_id, created_at)</code></td>
+      <td>与 ApexSlide 同一类事故：表长大后每次按 created_at 扫描全表；每分钟重复。<b>当前 1,595 行尚小，但这是潜在超值点</b></td>
+      <td>新增独立索引或改清理方式；单次清理限批；先看 <code>EXPLAIN QUERY PLAN</code>；将清理移出每分钟主循环</td>
+    </tr>
+    <tr>
+      <td><span class="tag p0">P0</span></td>
+      <td><b>每分钟 cron 的多查询闭包</b></td>
+      <td><code>index.ts</code> 每分钟执行 cleanup、recoverStale、queueOfflineAccountChecks、materialize、sweeps、finalize、refreshBatch、R2 cleanup、cron 记录</td>
+      <td>单 tick 行数当前不高，但清理/批处理表增长后会线性放大；没有成本熔断</td>
+      <td>拆成“每分钟轻量调度 + 5/15 分钟维护”；任何新增查询先做索引/行数估算；加开关</td>
+    </tr>
+    <tr>
+      <td><span class="tag p0">P0</span></td>
+      <td><b>job_events/evidence 增长</b></td>
+      <td>1,595 事件 / 9 证据；v2.3 日志和云端证据增加；14 天/7 天保留；evidence Base64 存 D1</td>
+      <td>高诊断量 + 长保留 = 更多行、存储和清理扫描；不是当前费用，但会变成本</td>
+      <td>日志分级/截断；保留期复评；证据可选迁 R2；job_submissions 设保留期</td>
+    </tr>
+    <tr>
+      <td><span class="tag p1">P1</span></td>
+      <td><b>recoverStale 查询缺 lease 索引</b></td>
+      <td>jobs 按 owner+active+lease_expires_at；account_checks 按 owner+status+lease；bind_sessions 按 owner+status+expires</td>
+      <td>当前小表无大碍；表增长后每次 cron 可能扫描</td>
+      <td>补 <code>jobs(owner_id,status,lease_expires_at)</code> 等索引；限制批大小</td>
+    </tr>
+    <tr>
+      <td><span class="tag p1">P1</span></td>
+      <td><b>refreshBatch 每分钟枚举 active batch</b></td>
+      <td>按 status 查 80 条 active batch；当前 active 2</td>
+      <td>旧批次/异常批次再多会每 tick 反复查询</td>
+      <td>增加 <code>batches(status, updated_at)</code> 索引；限制/关闭不再活动的批次</td>
+    </tr>
+    <tr>
+      <td><span class="tag p1">P1</span></td>
+      <td><b>contents R2 cleanup 扫描</b></td>
+      <td>每分钟按 relay_status/updated_at 查内容；无组合索引</td>
+      <td>内容增长后扫描；R2 list/delete</td>
+      <td>补索引；只在必要时/低频执行</td>
+    </tr>
+    <tr>
+      <td><span class="tag p1">P1</span></td>
+      <td><b>Room DO 错误/重试</b></td>
+      <td>DO 8,970 请求，3,910 错误；44,779s wall</td>
+      <td>错误放大重试，影响可靠性和配额</td>
+      <td>修 Room/心跳/重连；设置重试与退避；不要用轮询替代稳定连接</td>
+    </tr>
+    <tr>
+      <td><span class="tag p1">P1</span></td>
+      <td><b>Worker 5.7% 错误</b></td>
+      <td>5,010/87,950 错误</td>
+      <td>重试与用户重复操作增加请求/CPU/D1；质量隐患</td>
+      <td>按错误码排查；客户端退避；避免写操作自动重放</td>
+    </tr>
+    <tr>
+      <td><span class="tag p2">P2</span></td>
+      <td><b>无成本看板/自动化</b></td>
+      <td>账户只有 $10 告警；无 per-service 预算；无 kill switch</td>
+      <td>下次异常不能及时止血</td>
+      <td>多级预算 + D1 Insights 每周看板 + 代码级熔断开关</td>
+    </tr>
+  </table>
+
+  <h3>4.3 当前 StreamX 的功能成本特征</h3>
+  <ul>
+    <li><b>单设备、串行执行：</b>一次只发布/检测一个任务，单次 D1 读写量可控；这是当前没有费用暴涨的重要结构优势。</li>
+    <li><b>长轮询而非高频轮询：</b>Agent 使用 <code>/api/agent/sync</code> 长等待；UI 20 秒刷新；当前请求 87,950/月，不是成本源。</li>
+    <li><b>无 Queue/Workflows 绑定：</b>StreamX 没有付费队列操作；账户 $0.08 全部来自 VCD 遗留 Queue。</li>
+    <li><b>R2 主要用于中转：</b>42.3MB 存储、1.2GB 出网；R2 出网免费，不是主成本。</li>
+    <li><b>DO 用于房间：</b>请求量小，但错误率高；不是账单源，是质量/重试风险。</li>
+  </ul>
+</section>
+
+<section id="s5">
+  <h2>五、能否控制在 Cloudflare 免费额度</h2>
+  <h3>5.1 先区分两个概念</h3>
+  <table>
+    <tr><th>方案</th><th>含义</th><th>对当前账户的结论</th></tr>
+    <tr><td>Workers Free（$0）</td><td>账户级免费：100k 请求/天、单次 CPU 10ms 硬上限、D1 5M 读/天、100k 写/天、Queues/Workflows 不可用</td><td><b>不可行</b>：VCD 依赖 Paid；ApexSlide 即使修也要付费包含；StreamX CPU 7.3ms 接近 10ms</td></tr>
+    <tr><td>Workers Paid（$5）/月</td><td>包含 25B D1 读、50M 写、5GB；30k CPU-s；10M 请求；1M DO 请求等；超出按量</td><td><b>可行且推荐</b>：修复 ApexSlide 后，StreamX 和其余业务都在包含额度内；目标 $5.00</td></tr>
+    <tr><td>每项服务都做到“免费/包含”</td><td>Cloudflare 的 D1/请求等额度是<b>账户级共享</b>，不是按 Worker 独立</td><td>不能只看单个 Worker；要同时看账户合计 + 单服务护栏</td></tr>
+  </table>
+
+  <h3>5.2 如果单独把 StreamX 拿出来做 Free</h3>
+  <table>
+    <tr><th>指标</th><th class="num">StreamX 实测/月</th><th class="num">Free 限制</th><th>判断</th></tr>
+    <tr><td>Workers 请求</td><td class="num">87,950 / 月<br>≈2,932/天</td><td class="num">100,000/天</td><td><span class="tag ok">2.9%</span></td></tr>
+    <tr><td>Worker CPU</td><td class="num">639.3 s / 月<br>均值 7.3ms/请求</td><td class="num">10ms/请求硬上限</td><td><span class="tag warn">接近上限；峰值可能超</span></td></tr>
+    <tr><td>D1 读行</td><td class="num">28.58M / 月<br>≈953k/天</td><td class="num">5M/天</td><td><span class="tag ok">19.1%</span></td></tr>
+    <tr><td>D1 写行</td><td class="num">56,950 / 月<br>≈1,898/天</td><td class="num">100k/天</td><td><span class="tag ok">1.9%</span></td></tr>
+    <tr><td>DO 请求</td><td class="num">8,970 / 月<br>≈299/天</td><td class="num">100k/天</td><td><span class="tag ok">0.3%</span></td></tr>
+    <tr><td>R2</td><td class="num">42.3MB；1.2GB 出网</td><td class="num">10GB；出网免费</td><td><span class="tag ok">0.4%</span></td></tr>
+    <tr><td>结论</td><td colspan="3"><b>技术上大部分指标在 Free 内，但 CPU 只有约 2.7ms 余量，且失去 SLA/长任务能力；不值得为了不省钱的迁移承担质量风险。</b></td></tr>
+  </table>
+
+  <h3>5.3 为什么全账户 Free 不可行</h3>
+  <table>
+    <tr><th>Worker</th><th>Free 可行性</th><th>阻塞点</th></tr>
+    <tr><td>vcd-v33</td><td><span class="tag bad">不可行</span></td><td>CPU 均值约 10ms、D1 1B/月≈33M/天、Queues/Workflows 付费专属</td></tr>
+    <tr><td>apexslide</td><td><span class="tag bad">修复后仍不可直接 Free</span></td><td>当前 20B/天；修复后仍有 assets/landing/其他查询，需付费包含额度</td></tr>
+    <tr><td>streamx</td><td><span class="tag warn">边缘，不建议</span></td><td>CPU 7.3ms 接近 10ms；账户迁移无成本收益</td></tr>
+    <tr><td>bubbles</td><td><span class="tag warn">技术可行</span></td><td>D1 写已用约 60% Free 日额度；增长风险</td></tr>
+    <tr><td>scrapling / gaokao / tokai</td><td><span class="tag ok">可行</span></td><td>体量小；但账户总请求已约 80k/天，Free 的 100k/天总余量不足</td></tr>
+  </table>
+  <div class="callout amber">
+    <b>回答核心问题：</b>在“保证最佳质量”的前提下，<b>不可能让整个账户都落在 Cloudflare Free 内</b>；但可以在保留 $5 Workers Paid 的情况下，让 <b>StreamX 和其余业务都保持在包含额度内</b>，并把总账单从约 $240 压回 $5.00。对 StreamX 单个服务，技术上有接近 Free 的空间，但质量上不推荐迁移到 Free。
+  </div>
+</section>
+
+<section id="s6">
+  <h2>六、StreamX 可优化与防护环节</h2>
+  <h3>6.1 必须先修的“同型事故”风险</h3>
+  <h4>① 清理 DELETE 的 created_at 索引</h4>
+  <p>当前索引是：</p>
+  <pre><code>idx_job_events_job  ON job_events(job_id, created_at)
+idx_evidence_job    ON evidence(job_id, created_at)
+</code></pre>
+  <p>清理查询却是：</p>
+  <pre><code>DELETE FROM job_events WHERE created_at &lt;= ?
+DELETE FROM evidence WHERE created_at &lt;= ?
+</code></pre>
+  <p>按 created_at 单独查询无法使用上述组合索引，等同于全表扫描。当前 1,595/9 行尚小，但保留 14/7 天且每分钟执行，是 ApexSlide 事故的同型隐患。建议：新增 <code>job_events(created_at)</code>、<code>evidence(created_at)</code>（或按保留期/批量删除改写），并在前瞻上把清理移到低频维护分支。</p>
+
+  <h4>② 清理/回收入口统一加索引与限批</h4>
+  <table>
+    <tr><th>查询</th><th>建议索引/改造</th><th>原因</th></tr>
+    <tr><td><code>job_events WHERE created_at &lt;= ?</code></td><td><code>CREATE INDEX idx_job_events_created ON job_events(created_at)</code></td><td>避免每分钟扫全表</td></tr>
+    <tr><td><code>evidence WHERE created_at &lt;= ?</code></td><td><code>CREATE INDEX idx_evidence_created ON evidence(created_at)</code></td><td>避免每分钟扫全表</td></tr>
+    <tr><td><code>jobs owner+active+lease_expires_at</code></td><td><code>idx_jobs_owner_status_lease(owner_id,status,lease_expires_at)</code></td><td>recoverStale 每分钟</td></tr>
+    <tr><td><code>account_checks owner+status+lease_expires_at</code></td><td><code>idx_checks_owner_status_lease(owner_id,status,lease_expires_at)</code></td><td>recoverStale 每分钟</td></tr>
+    <tr><td><code>bind_sessions owner+status+expires_at</code></td><td><code>idx_bind_owner_status_expires(owner_id,status,expires_at)</code></td><td>绑定回收</td></tr>
+    <tr><td><code>batches WHERE status IN ... ORDER BY updated_at</code></td><td><code>idx_batches_status_updated(status,updated_at)</code></td><td>每分钟对账；当前 active 2，未来增长</td></tr>
+    <tr><td><code>contents WHERE relay_status IN ... AND updated_at &lt;= ?</code></td><td><code>idx_contents_relay_updated(relay_status,updated_at)</code></td><td>R2 中转清理</td></tr>
+    <tr><td><code>jobs WHERE status='PENDING' AND publish_at ...</code></td><td><code>idx_jobs_status_publish(status,publish_at)</code></td><td>schedule 扫描</td></tr>
+    <tr><td><code>jobs WHERE owner_id=? AND platform='youtube' AND error_code...</code></td><td><code>idx_jobs_owner_platform_error_finished(owner_id,platform,error_code,finished_at)</code></td><td>YouTube 配额预检/复盘</td></tr>
+  </table>
+  <p class="small">索引不是越多越好；以“新建查询前先 EXPLAIN”为原则，避免为每列盲目加索引影响写放大。</p>
+
+  <h3>6.2 定时任务与保留策略</h3>
+  <ul>
+    <li><b>cron 仍是每分钟</b>：对发布时效最好，但清理/回垃圾/对账不应全部在每分钟主循环中执行。建议保留 1 分钟“任务领取/物化/状态推进”的轻量分支，将 evidence/job_events 清理、R2 清理、active batch 对账移到 5/15 分钟分支；任何分支失败不应阻塞发布。</li>
+    <li><b>限制每 tick 的处理数量</b>：active batch 最多 80、每个清理批最多 200/500 行，避免单 tick 长事务和写锁。</li>
+    <li><b>保留期分档</b>：job_events 建议 7 天（当前 14），evidence 7 天，cron_runs 7 天；job_submissions 当前无保留期，建议 30–90 天；publish_records/coverage 保留，但要有归档/清理。</li>
+    <li><b>日志截断</b>：single message/异常堆栈限制 500–1000 字符；不要让 debug 日志永久进入 job_events；高频诊断只在调试开关打开时写。</li>
+  </ul>
+
+  <h3>6.3 D1、证据与存储</h3>
+  <ul>
+    <li><b>证据图片优先 R2</b>：R2 10GB 免费、出网免费，当前 D1 存 Base64 虽只有 435KB/9 行，但长期应把二进制放 R2，D1 只存 key/元数据；短期保留 D1 API 可以，但要设单任务 12 条、80KB、7 天、总量告警。</li>
+    <li><b>job_events 诊断降噪</b>：v2.3 为排障增加的 COOK 信息有用，但应按“info/错误重试/关键状态”分层；不要让每条预期内部日志都变成 D1 行。</li>
+    <li><b>D1 只存控制面</b>：大媒体/截图不进入 D1；当前 R2 relay 方向正确。</li>
+    <li><b>导出/备份</b>：D1 体积当前 5.32MB；设置 100MB/500MB 预警；定期导出，不把备份查询放在每分钟。</li>
+  </ul>
+
+  <h3>6.4 Workers 请求、CPU 与 UI/Agent</h3>
+  <ul>
+    <li><b>请求不是当前问题</b>：87,950/月；保留长轮询，不要为省请求改成秒级轮询（那会反向增加请求和 CPU）。</li>
+    <li><b>CPU 才是 Free 风险</b>：平均 7.3ms；不要为了“免费”删除监控/日志/校验而换来错误率；保持 Paid 的 30s CPU 余量更符合最佳质量。</li>
+    <li><b>UI 20s 轮询</b>：合理；多标签页/隐藏标签页已有 document.hidden 保护；不建议再加大频率。</li>
+    <li><b>避免请求放大</b>：所有写接口必须幂等；重试只用于幂等/查询接口；任务提交和确认不得自动重试，避免错误风暴。</li>
+  </ul>
+
+  <h3>6.5 Durable Object / R2 / 其他</h3>
+  <ul>
+    <li><b>DO Room 错误优先于成本</b>：3,910/8,970（43.6%）错误、44,779s wall；先修 WebSocket 生命周期、心跳、重连与错误关闭，减少重试。DO 请求账户已用 74%，不要新增高频心跳。</li>
+    <li><b>R2</b>：当前 42.3MB/1.2GB，费用 $0；保留中转清理，但设置对象生命周期；避免把 R2 当 D1 主存储。</li>
+    <li><b>KV/Queues/Workflows</b>：StreamX 不依赖；不要为了“优化”新增 Queue/Workflow，增加付费项和一致性复杂度。</li>
+  </ul>
+</section>
+
+<section id="s7">
+  <h2>七、最佳解决方案（账户级）</h2>
+  <h3>7.1 账户策略：保留 $5，不是降级</h3>
+  <table>
+    <tr><th>优先级</th><th>动作</th><th>目标/结果</th></tr>
+    <tr><td><span class="tag p0">P0</span></td><td>保留 Workers Paid $5，不取消订阅、不新建第二个付费账户</td><td>保留 25B D1、30k CPU-s、Queues/Workflows、SLA；固定成本 $5</td></tr>
+    <tr><td><span class="tag p0">P0</span></td><td>ApexSlide：先停/禁用 <code>DELETE FROM blobs</code> 清理（kill switch）</td><td>立即停掉 99.9% 读行；不等索引</td></tr>
+    <tr><td><span class="tag p0">P0</span></td><td>ApexSlide：Worker 自己写 <code>last_gc_at</code>/<code>last_gc_day</code>，加同 tick 锁</td><td>Agent 离线不复发</td></tr>
+    <tr><td><span class="tag p0">P0</span></td><td>ApexSlide：<code>sections(blob_sha256)</code> 索引，EXPLAIN 验证 SEARCH 替代 SCAN</td><td>清理不再每行扫 sections</td></tr>
+    <tr><td><span class="tag p0">P0</span></td><td>ApexSlide：prune 移出 2 分钟主循环，低频批量；删 VCD 0-producer Queue/DLQ</td><td>总账单回到 $5.00</td></tr>
+    <tr><td><span class="tag p1">P1</span></td><td>StreamX：保留业务；加索引、保留期、成本护栏、修 Room DO 错误</td><td>StreamX 维持 $0；未来增长可防</td></tr>
+    <tr><td><span class="tag p1">P1</span></td><td>账户：多级预算 $5.50/$6/$8/$10/$20；D1 日读 &gt;500M 或单查询均值 &gt;1M 人工停重任务</td><td>提前发现，不靠 $10 迟告警</td></tr>
+    <tr><td><span class="tag p2">P2</span></td><td>证书/发票：发票出来后按 IN- 号回复工单 02517274；不假设 credit 成功</td><td>费用回收；不作为修复替代</td></tr>
+  </table>
+
+  <h3>7.2 为什么不是“全部 Free”</h3>
+  <ul>
+    <li><b>免费账户会同时把 VCD 推下悬崖</b>：CPU 均值约 10ms、D1 33M/天、Queues/Workflows 不可用；核心业务停摆。</li>
+    <li><b>省 $5 的代价是丧失 25B 读行等包含额度</b>：ApexSlide 即使修复，正常使用也可能落在 Free 5M/天外；StreamX 的 7.3ms CPU 也没有安全余量。</li>
+    <li><b>创建第二个 Free 账户不省固定费</b>：VCD 仍需 $5；多账户还会带来数据/权限/配额割裂和额外运维。</li>
+    <li><b>最佳质量</b>意味着保留 Paid 的 CPU 余量、D1 包含额度与 Queues/Workflows；省钱的杠杆是修复代码，而不是降级。</li>
+  </ul>
+</section>
+
+<section id="s8">
+  <h2>八、StreamX 成本护栏与阈值</h2>
+  <p class="small">下面是为了“防止意外超值”的内控阈值，不是 Cloudflare 官方限额；阈值应按实际业务调整。所有阈值都应有告警 + 可人工关闭的 kill switch，不能只配预算邮件。</p>
+  <table>
+    <tr><th>指标</th><th class="num">当前 StreamX</th><th class="num">建议预警</th><th class="num">建议硬停/人工熔断</th><th>说明</th></tr>
+    <tr><td>D1 读行/日</td><td class="num">≈953k</td><td class="num">2M</td><td class="num">4M</td><td>Free 日限 5M；超过 4M 先查清理/全表扫描</td></tr>
+    <tr><td>D1 写行/日</td><td class="num">≈1.9k</td><td class="num">20k</td><td class="num">60k</td><td>Free 日限 100k；任务/证据暴涨先查</td></tr>
+    <tr><td>Workers 请求/日</td><td class="num">≈2.9k</td><td class="num">40k</td><td class="num">80k</td><td>Free 日限 100k；当前请求不是风险</td></tr>
+    <tr><td>Workers CPU/月</td><td class="num">639s</td><td class="num">2,000s</td><td class="num">4,000s</td><td>Free 是 10ms/请求，不是月度；付费包含 30k</td></tr>
+    <tr><td>DO 请求/月</td><td class="num">8,970</td><td class="num">100k</td><td class="num">200k</td><td>账户 DO 已用 74%，StreamX 不应放大</td></tr>
+    <tr><td>R2 存储</td><td class="num">42.3MB</td><td class="num">2GB</td><td class="num">5GB</td><td>免费 10GB；保留中转清理</td></tr>
+    <tr><td>D1 存储</td><td class="num">5.32MB</td><td class="num">100MB</td><td class="num">500MB</td><td>包含 5GB；先防 size 增长</td></tr>
+    <tr><td>job_events 行数</td><td class="num">1,595</td><td class="num">20k</td><td class="num">50k</td><td>清理索引 + 保留期</td></tr>
+    <tr><td>evidence 数量/体积</td><td class="num">9 / 435KB</td><td class="num">1,000 / 100MB</td><td class="num">5,000 / 500MB</td><td>7 天 / 12 条每任务 / 80KB</td></tr>
+    <tr><td>Room DO 错误率</td><td class="num">43.6%</td><td class="num">5%</td><td class="num">20%</td><td>先作为质量门，不是账单门</td></tr>
+    <tr><td>Worker 错误率</td><td class="num">5.7%</td><td class="num">1%</td><td class="num">3%</td><td>避免重试风暴</td></tr>
+  </table>
+
+  <h3>8.1 代码级 kill switch 设计建议（本轮不实施）</h3>
+  <ul>
+    <li><code>cost_guard</code> / <code>maintenance_enabled</code> 设置：可关闭清理、对账、证据上传、cron 重任务，但保留基本发布/查询。</li>
+    <li>按 cron 分支的独立开关：正常停止重任务不应让任务无法领取；关闭后 UI 要显示“维护模式”。</li>
+    <li>高危 SQL 只允许白名单调用；新增/修改查询必须在 CI 跑 EXPLAIN，出现大表 SCAN 就阻止合并。</li>
+    <li>错误风暴保护：对写操作/提交/确认不自动重试；查询重试有限次退避；Room DO 重连次数封顶。</li>
+    <li>部署后 24h 观察：D1 Insights Top 5、DAO 请求/错误、Worker CPU、R2；不达标不入下一轮。</li>
+  </ul>
+</section>
+
+<section id="s9">
+  <h2>九、下周期账本与实施顺序</h2>
+  <h3>9.1 目标账本</h3>
+  <table>
+    <tr><th>项目</th><th class="num">本周期/当前</th><th class="num">修复后目标</th><th>说明</th></tr>
+    <tr><td>Workers Paid</td><td class="num">$5.00</td><td class="num">$5.00</td><td>账户级固定；VCD 锚点</td></tr>
+    <tr><td>D1 读行费用</td><td class="num">$234.93</td><td class="num">$0</td><td>ApexSlide prune 停掉；账户保持 &lt;25B/月</td></tr>
+    <tr><td>D1 写行/存储</td><td class="num">$0</td><td class="num">$0</td><td>账户写 30.8M/50M（62%）；StreamX 极小</td></tr>
+    <tr><td>Queues</td><td class="num">$0.08</td><td class="num">$0</td><td>删除 VCD 0-producer 遗留队列</td></tr>
+    <tr><td>Workers 请求/CPU</td><td class="num">$0</td><td class="num">$0</td><td>保留 Paid 包含额度；关注 CPU 余量</td></tr>
+    <tr><td>StreamX</td><td class="num">$0</td><td class="num">$0</td><td>当前不是成本源；加护栏</td></tr>
+    <tr><td><b>合计</b></td><td class="num"><b>≈$240.01</b></td><td class="num"><b>$5.00</b></td><td>发票为准；不承诺 credit</td></tr>
+  </table>
+
+  <h3>9.2 建议实施顺序（仅方案，本轮不改）</h3>
+  <ol>
+    <li><b>今天：</b>先关 ApexSlide 的 <code>DELETE FROM blobs</code> / maintenance kill switch；确认 D1 日读回落到 &lt;50M；VCD 队列确认后删除。</li>
+    <li><b>1–2 天：</b>ApexSlide Worker GC 门禁 + sections 索引 + cron 拆分/批处理；EXPLAIN 验证。</li>
+    <li><b>同期：</b>StreamX P0 索引：job_events/evidence created_at、recoverStale lease、batches status、contents relay；补保留期和批大小。</li>
+    <li><b>1 周内：</b>StreamX 成本 kill switch、Room DO 错误修复、Worker 错误率治理、证据 R2 方案评估。</li>
+    <li><b>每周期：</b>D1 Insights Top 5、CPU/DO/请求、预算阈值；StreamX D1/请求/存储周报。</li>
+    <li><b>发票后：</b>按 IN- 发票号回复 02517274 申请复核；继续以 $5.00 目标验证。</li>
+  </ol>
+</section>
+
+<section id="s10">
+  <h2>十、不要做的四件事</h2>
+  <ol>
+    <li><b>不要为了省 $5 取消 Workers Paid / 把全账户迁到 Free。</b>VCD 的 CPU、D1、长任务能力会直接失效；ApexSlide 也会受影响。</li>
+    <li><b>不要先修 ApexSlide 的 entitlements LIKE</b>——v1.1 已证明那不是主因；先停掉无收益 DELETE，再给 sections(blob_sha256) 建索引。</li>
+    <li><b>不要因为 StreamX 报错/不是账单元凶就先停 StreamX。</b>它当前 $0；先修 ApexSlide，再修 StreamX 的可靠性与成本护栏。</li>
+    <li><b>不要只靠预算告警。</b>Cloudflare 预算不会自动停用；必须有代码级 kill switch、索引规范、EXPLAIN 门禁和每周期看板。</li>
+  </ol>
+  <div class="callout green">
+    <b>最终答复：</b>可以在保证质量的前提下把<strong>账单</strong>压到最低可行值 <b>$5.00/月</b>，但不可能把整个账户压到 <b>$0 Free</b>。StreamX 现在没有直接费用；应保留并按护栏加固。当前真正必须立即处理的是 ApexSlide 的 D1；StreamX 的清理 DELETE 索引缺口是“下一次同类事故”的预防重点。
+  </div>
+</section>
+
+<footer>
+  StreamX Cloudflare 成本防护与免费额度最佳方案 v1.0 · 2026-12-30 11:05 +08:00<br>
+  依据：《Cloudflare 账单深度调查报告-2026-12.html v1.3》两遍阅读 + StreamX 当前代码/实时 D1 只读审计；本次未修改任何业务代码。
+</footer>
+
+</div>
+</body>
+</html>

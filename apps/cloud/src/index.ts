@@ -14,6 +14,7 @@ import { materializePlans } from './planner';
 import { finalizeDoneSessions } from './sessions-engine';
 import { sweepMissedAtTimeJobs, sweepMissedNativeJobs } from './schedule';
 import { queueOfflineAccountChecks } from './account-health';
+import { getCostGuard } from './cost-guard';
 import { json } from './util';
 
 export { Room } from './room';
@@ -81,6 +82,9 @@ export default {
     await ensureSchema(env);
     const now = new Date().toISOString();
     const nowMs = Date.now();
+    const guard = await getCostGuard(env);
+    const heavyTick = new Date(nowMs).getUTCMinutes() % 5 === 0;
+    const heavyEnabled = guard.heavyMaintenanceEnabled && heavyTick;
     const runId = `cron_${nowMs}_${Math.random().toString(36).slice(2, 8)}`;
     let materializedCount = 0;
     const tickErrors: string[] = [];
@@ -89,18 +93,29 @@ export default {
       .run()
       .catch(() => undefined);
 
-    // 过期会话、配对码、绑定会话
-    await env.DB.prepare(`DELETE FROM sessions WHERE expires_at <= ?`).bind(now).run().catch(() => undefined);
-    await env.DB.prepare(`DELETE FROM pairing_codes WHERE expires_at <= ? AND created_at <= ?`)
-      .bind(new Date(nowMs - 24 * 60 * 60 * 1000).toISOString(), now)
-      .run()
-      .catch(() => undefined);
+    // 过期会话、配对码、绑定会话；清理/保留期只在 5 分钟重任务 tick 且 cost_guard 允许时执行。
+    if (heavyEnabled && guard.cleanupEnabled) {
+      await env.DB.prepare(`DELETE FROM sessions WHERE expires_at <= ?`).bind(now).run().catch(() => undefined);
+      await env.DB.prepare(`DELETE FROM pairing_codes WHERE expires_at <= ? AND created_at <= ?`)
+        .bind(new Date(nowMs - 24 * 60 * 60 * 1000).toISOString(), now)
+        .run()
+        .catch(() => undefined);
 
-    // 过期证据（保留 7 天）与旧事件（保留 14 天），控制 D1 体积
-    const evidenceCutoff = new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString();
-    const eventCutoff = new Date(nowMs - 14 * 24 * 60 * 60 * 1000).toISOString();
-    await env.DB.prepare(`DELETE FROM evidence WHERE created_at <= ?`).bind(evidenceCutoff).run().catch(() => undefined);
-    await env.DB.prepare(`DELETE FROM job_events WHERE created_at <= ?`).bind(eventCutoff).run().catch(() => undefined);
+      // 过期证据 / 旧事件 / 旧提交：先索引再按 row 限批，避免 ApexSlide 式整表扫描和长 DELETE。
+      const evidenceCutoff = new Date(nowMs - guard.evidenceRetentionDays * 24 * 60 * 60 * 1000).toISOString();
+      const eventCutoff = new Date(nowMs - guard.eventRetentionDays * 24 * 60 * 60 * 1000).toISOString();
+      const submissionCutoff = new Date(nowMs - guard.jobSubmissionRetentionDays * 24 * 60 * 60 * 1000).toISOString();
+      const limit = guard.maxCleanupRows;
+      await env.DB.prepare(
+        `DELETE FROM evidence WHERE id IN (SELECT id FROM evidence WHERE created_at <= ? LIMIT ?)`
+      ).bind(evidenceCutoff, limit).run().catch(() => undefined);
+      await env.DB.prepare(
+        `DELETE FROM job_events WHERE id IN (SELECT id FROM job_events WHERE created_at <= ? LIMIT ?)`
+      ).bind(eventCutoff, limit).run().catch(() => undefined);
+      await env.DB.prepare(
+        `DELETE FROM job_submissions WHERE id IN (SELECT id FROM job_submissions WHERE created_at <= ? LIMIT ?)`
+      ).bind(submissionCutoff, limit).run().catch(() => undefined);
+    }
 
     // 长时间离线的设备标记为 OFFLINE
     const offlineCutoff = new Date(nowMs - 90 * 1000).toISOString();
@@ -122,12 +137,14 @@ export default {
       .catch(() => undefined);
 
     // v2.3 FIX-23.1：设备在线但账号 OFFLINE/CHECK_FAILED 时周期补检（5 分钟节流，真实 check，不伪造 ONLINE）
-    try {
-      const queued = await queueOfflineAccountChecks(env, { limit: 80, minAgeMs: 5 * 60 * 1000 });
-      if (queued) console.log(`[scheduled] account checks queued: ${queued}`);
-    } catch (error: any) {
-      tickErrors.push(`accountChecks: ${error?.message || error}`);
-      console.warn('[scheduled] queueOfflineAccountChecks failed', error);
+    if (heavyEnabled && guard.accountChecksEnabled) {
+      try {
+        const queued = await queueOfflineAccountChecks(env, { limit: guard.maxChecksPerSweep, minAgeMs: 5 * 60 * 1000 });
+        if (queued) console.log(`[scheduled] account checks queued: ${queued}`);
+      } catch (error: any) {
+        tickErrors.push(`accountChecks: ${error?.message || error}`);
+        console.warn('[scheduled] queueOfflineAccountChecks failed', error);
+      }
     }
 
     // 处理租约过期的任务/绑定/检测
@@ -170,18 +187,20 @@ export default {
       console.warn('[scheduled] finalizeDoneSessions failed', error);
     }
 
-    // v2.3 FIX-23.12：对账残留 active batch（旧批次没有活跃任务时应收口，不能污染 overview）
-    try {
-      const staleBatches = (await env.DB.prepare(
-        `SELECT id FROM batches WHERE status IN ('QUEUED','RUNNING') ORDER BY updated_at ASC LIMIT 80`
-      ).all<{ id: string }>()).results || [];
-      for (const b of staleBatches) await refreshBatch(env, b.id);
-    } catch (error) {
-      console.warn('[scheduled] refresh active batches failed', error);
+    // v2.3 FIX-23.12：对账残留 active batch；5 分钟 tick + 数量上限，避免每分钟扫全量批次。
+    if (heavyEnabled && guard.batchReconcileEnabled) {
+      try {
+        const staleBatches = (await env.DB.prepare(
+          `SELECT id FROM batches WHERE status IN ('QUEUED','RUNNING') ORDER BY updated_at ASC LIMIT ?`
+        ).bind(guard.maxActiveBatches).all<{ id: string }>()).results || [];
+        for (const b of staleBatches) await refreshBatch(env, b.id);
+      } catch (error) {
+        console.warn('[scheduled] refresh active batches failed', error);
+      }
     }
 
-    // 过期的 R2 中转文件清理（如启用）
-    if (env.RELAY) {
+    // 过期的 R2 中转文件清理（如启用）；与清理同为 5 分钟重任务，受成本护栏控制。
+    if (env.RELAY && heavyEnabled && guard.cleanupEnabled) {
       try {
         const stale = (await env.DB.prepare(
           `SELECT id FROM contents WHERE relay_status IN ('UPLOADING','READY','FAILED') AND updated_at <= ? LIMIT 20`
@@ -219,9 +238,11 @@ export default {
       )
       .run()
       .catch(() => undefined);
-    await env.DB.prepare(`DELETE FROM cron_runs WHERE started_at <= ?`)
-      .bind(new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString())
-      .run()
-      .catch(() => undefined);
+    if (heavyEnabled && guard.cleanupEnabled) {
+      await env.DB.prepare(`DELETE FROM cron_runs WHERE started_at <= ?`)
+        .bind(new Date(nowMs - 7 * 24 * 60 * 60 * 1000).toISOString())
+        .run()
+        .catch(() => undefined);
+    }
   },
 };

@@ -1574,6 +1574,7 @@ function renderSystemBody(section) {
           <dl class="kv">
             <dt>cron 最近运行</dt><dd>${esc(fmtTime(h.cronLastRun))} → ${esc(fmtTime(h.cronFinishedAt))} · 状态 ${badge(h.cronStatus)} · 物化 ${esc(h.lastMaterialized ?? 0)}${h.cronError ? `<div class="small" style="color:#fecaca">${esc(h.cronError)}</div>` : ''}</dd>
             <dt>cron 要求</dt><dd>每分钟 tick；>&gt;3 分钟无心跳需检查 Worker cron</dd>
+            <dt>成本护栏</dt><dd>${h.costGuard ? `${h.costGuard.heavyMaintenanceEnabled ? '重任务开' : '<span style="color:#fecaca">重任务关</span>'} · 清理 ${h.costGuard.cleanupEnabled ? '开' : '关'} · 批次对账 ${h.costGuard.batchReconcileEnabled ? '开' : '关'} · 账号补检 ${h.costGuard.accountChecksEnabled ? '开' : '关'} · 清理批 ${esc(h.costGuard.maxCleanupRows)} · 批次 ${esc(h.costGuard.maxActiveBatches)}` : '默认护栏'}</dd>
             <dt>运行中会话</dt><dd>${esc(h.activeSessions ?? 0)} 个 RUNNING</dd>
             <dt>设备在线</dt><dd>${esc(h.deviceOnline ?? 0)} / ${esc(state.overview?.devices?.total ?? '-')}</dd>
             <dt>矩阵席位</dt><dd>ACTIVE ${esc(h.matrixActiveSeats ?? '-')} / 总 ${esc(h.matrixSeats ?? '-')} · UNBOUND ${esc(h.unboundSeats ?? 0)} · 待审 ${esc(h.pendingReviewSeats ?? 0)} · 校验失败 ${esc(h.checkFailedSeats ?? 0)}</dd>
