@@ -853,10 +853,14 @@ export async function instagramVerify(ctx: any): Promise<any> {
       const needle = norm(expectedCaption).slice(0, 30);
       if (!desc) return { ok: null, detail: 'no-og-description' };
       const normalized = norm(desc);
-      if (/likes?|comments?|点赞|赞|评论/.test(normalized) && !normalized.includes(needle)) {
-        return { ok: null, detail: `og-description-is-stats / ${normalized.slice(0, 120)}` };
+      const htmlNorm = norm(html);
+      // Reels 的 og:description 常是点赞/评论统计，caption 位于页面 JSON；两者都没有才判定缺失。
+      const inDescription = normalized.includes(needle);
+      const inHtml = htmlNorm.includes(needle);
+      if (inDescription || inHtml) {
+        return { ok: true, detail: `${inDescription ? 'og-description' : 'html-json'} / ${normalized.slice(0, 120)}` };
       }
-      return { ok: normalized.includes(needle), detail: `${needle} / ${normalized.slice(0, 120)}` };
+      return { ok: false, detail: `caption-not-found / ${normalized.slice(0, 120)}` };
     } catch (error: any) {
       return { ok: null, detail: String(error?.message || error).slice(0, 120) };
     }
@@ -891,7 +895,7 @@ export async function instagramVerify(ctx: any): Promise<any> {
         log(`回读按基线发现新增 Instagram 内容：${url}（当前链接数 ${currentCount}，基线 ${baseline.size}）`);
         const captionCheck = await validatePostCaption(url);
         log(`发布后文案验证：${captionCheck.ok === null ? '不可用' : captionCheck.ok ? '通过' : '不通过'}（${captionCheck.detail}）`);
-        if (captionCheck.ok === false) {
+        if (captionCheck.ok !== true) {
           return out('NEEDS_MANUAL', {
             resultUrl: url,
             media,

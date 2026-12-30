@@ -567,10 +567,13 @@ export async function facebookVerify(ctx: any): Promise<any> {
       const needle = norm(expectedCaption).slice(0, 30);
       if (!desc) return { ok: null, detail: 'no-og-description' };
       const normalized = norm(desc);
-      if (/likes?|comments?|点赞|赞|评论/.test(normalized) && !normalized.includes(needle)) {
-        return { ok: null, detail: `og-description-is-stats / ${normalized.slice(0, 120)}` };
+      const htmlNorm = norm(html);
+      const inDescription = normalized.includes(needle);
+      const inHtml = htmlNorm.includes(needle);
+      if (inDescription || inHtml) {
+        return { ok: true, detail: `${inDescription ? 'og-description' : 'html-json'} / ${normalized.slice(0, 120)}` };
       }
-      return { ok: normalized.includes(needle), detail: `${needle} / ${normalized.slice(0, 120)}` };
+      return { ok: false, detail: `caption-not-found / ${normalized.slice(0, 120)}` };
     } catch (error: any) {
       return { ok: null, detail: String(error?.message || error).slice(0, 120) };
     }
@@ -625,7 +628,7 @@ export async function facebookVerify(ctx: any): Promise<any> {
         log(`回读按基线发现新增 Facebook 网格内容：${freshGrid}（当前链接数 ${allLinks.size}，基线 ${baselineLinks.size}）`);
         const captionCheck = await validateFbCaption(freshGrid);
         log(`发布后 Facebook 文案验证：${captionCheck.ok === null ? '不可用' : captionCheck.ok ? '通过' : '不通过'}（${captionCheck.detail}）`);
-        if (captionCheck.ok === false) {
+        if (captionCheck.ok !== true) {
           return out('NEEDS_MANUAL', {
             resultUrl: freshGrid,
             errorCode: 'E_CAPTION_MISSING_AFTER_PUBLISH',
